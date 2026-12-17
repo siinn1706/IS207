@@ -37,6 +37,79 @@ class InventoryAndFixesTest extends TestCase
             $this->h)->assertCreated()->json('id');
     }
 
+    private function stockOut(array $qtys): array
+    {
+        $id = $this->postJson('/stock/out', ['warehouse_code' => 'K1', 'recipient' => 'KH', 'purpose' => 'Nội bộ', 'date' => '2026-03-02',
+            'items' => array_map(fn ($q) => ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => $q, 'unit' => 'ram'], $qtys)],
+            $this->h)->assertCreated()->json('id');
+
+        return array_column(Legacy::json(DB::table('stock_out_records')->find($id)->items), 'cost');
+    }
+
+    public function test_fifo_consumes_earlier_layers(): void
+    {
+        $this->stockIn(10, 100);
+        $this->stockIn(10, 150);
+        $this->assertEquals([100.0], $this->stockOut([5]));          // 5 of layer 1
+        $this->assertEquals([125.0], $this->stockOut([10]));         // 5@100 + 5@150
+        $this->assertEquals([150.0], $this->stockOut([5]));          // rest of layer 2
+    }
+
+    public function test_fifo_counts_earlier_lines_of_same_voucher_and_ignores_cancelled(): void
+    {
+        $this->stockIn(4, 100);
+        $this->stockIn(10, 200);
+        $this->assertEquals([100.0, 200.0], $this->stockOut([4, 3]));
+        $id = DB::table('stock_out_records')->value('id');
+        $this->deleteJson("/stock/out/$id", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        // the cancelled voucher no longer consumes layer 1
+        $this->assertEquals([100.0], $this->stockOut([4]));
+    }
+
+    public function test_fifo_falls_back_to_list_price_beyond_vouchers(): void
+    {
+        $this->stockIn(2, 100);
+        DB::table('items')->where('id', 1)->update(['quantity' => 10]); // stock added outside vouchers
+        $this->assertEquals([(2 * 100 + 2 * 999) / 4], $this->stockOut([4]));
+    }
+
+    public function test_fifo_cancelling_an_earlier_issue_frees_only_its_own_layers(): void
+    {
+        $this->stockIn(10, 100);
+        $this->stockIn(10, 150);
+        $this->assertEquals([100.0], $this->stockOut([10]));         // A takes layer 1
+        $first = DB::table('stock_out_records')->orderBy('created_at')->value('id');
+        $this->assertEquals([150.0], $this->stockOut([10]));         // B takes layer 2
+        $this->deleteJson("/stock/out/$first", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        // layer 1 is back; B still holds layer 2
+        $this->assertEquals([100.0], $this->stockOut([10]));
+    }
+
+    public function test_fifo_list_priced_units_do_not_consume_later_receipts(): void
+    {
+        DB::table('items')->where('id', 1)->update(['quantity' => 10]); // stock added outside vouchers
+        $this->assertEquals([999.0], $this->stockOut([10]));         // no layer yet: list price
+        $this->stockIn(10, 100);
+        $this->assertEquals([100.0], $this->stockOut([5]));
+    }
+
+    public function test_fifo_replays_stock_outs_saved_without_an_allocation(): void
+    {
+        DB::table('items')->where('id', 1)->update(['quantity' => 10]);
+        $this->stockOut([10]);
+        // a voucher written before allocations were stored
+        $legacy = DB::table('stock_out_records')->first();
+        $items = array_map(function ($i) {
+            unset($i['fifo']);
+
+            return $i;
+        }, Legacy::json($legacy->items));
+        DB::table('stock_out_records')->where('id', $legacy->id)->update(['items' => Legacy::toJson($items)]);
+
+        $this->stockIn(10, 100);
+        $this->assertEquals([100.0], $this->stockOut([5]));
+    }
+
     public function test_items_include_quantity(): void
     {
         $this->stockIn(7, 100);

@@ -9,9 +9,8 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Port of inventory_service.py. Behaviour is kept 1:1, including the known
- * FIFO defect (calculate_fifo_cost ignores quantities already issued by earlier
- * stock-outs); fixing COGS is a separate, approved business change.
+ * Port of inventory_service.py. Behaviour is kept 1:1 except FIFO costing (fifoLayers()/fifoIssue()),
+ * which now accounts for units already issued (the FastAPI version did not).
  */
 class InventoryService
 {
@@ -131,38 +130,89 @@ class InventoryService
         return [$requested, null];
     }
 
-    /** Kept as-is from the FastAPI version (see class docblock). */
-    public static function fifoCost(int $itemId, string $warehouseCode, int $quantity): float
+    /**
+     * Remaining FIFO layers of an item in a warehouse, oldest first, keyed "<stock-in id>#<line>":
+     * each ['qty' => int, 'price' => float].
+     *
+     * Built by replaying completed vouchers in creation order:
+     * - a stock-in line adds a layer (cancelled stock-ins add none);
+     * - a stock-out line that stored its allocation ('fifo') removes exactly the units it took
+     *   from those layers, so cancelling an earlier stock-out frees precisely what it used and
+     *   later stock-outs keep theirs;
+     * - an older stock-out line without an allocation is consumed FIFO from the layers that
+     *   existed when it was created.
+     * Units priced at list price (no layer left at the time) never consume a layer received later.
+     *
+     * The FastAPI version restarted from the oldest layer on every issue, so every
+     * stock-out was costed at the first purchase price (see contract-matrix.md).
+     */
+    public static function fifoLayers(int $itemId, string $warehouseCode): array
     {
-        $total = 0.0;
-        $remaining = $quantity;
-        $records = DB::table('stock_in_records')
-            ->where('warehouse_code', $warehouseCode)->where('status', 'completed')
-            ->orderBy('created_at')->get();
-        foreach ($records as $record) {
-            if ($remaining <= 0) {
-                break;
-            }
-            foreach (Legacy::json($record->items) ?: [] as $it) {
-                if ($remaining <= 0) {
-                    break;
+        $events = [];
+        foreach (['stock_in_records' => 0, 'stock_out_records' => 1] as $table => $kind) {
+            $records = DB::table($table)->where('warehouse_code', $warehouseCode)
+                ->where('status', 'completed')->get(['id', 'created_at', 'items']);
+            foreach ($records as $record) {
+                foreach (Legacy::json($record->items) ?: [] as $line => $it) {
+                    $qty = (int) ($it['quantity'] ?? 0);
+                    if ((string) ($it['item_id'] ?? '') === (string) $itemId && $qty > 0) {
+                        $events[] = [(string) $record->created_at, $kind, (string) $record->id, $line, $qty, $it];
+                    }
                 }
-                if ((string) ($it['item_id'] ?? '') !== (string) $itemId) {
-                    continue;
-                }
-                $take = min((int) ($it['quantity'] ?? 0), $remaining);
-                $total += $take * (float) ($it['price'] ?? 0);
-                $remaining -= $take;
             }
         }
-        if ($remaining > 0) {
-            $item = DB::table('items')->find($itemId);
-            if ($item) {
-                $total += $remaining * (float) ($item->price ?: 0);
+        // creation order; on a tie a stock-in comes before a stock-out
+        usort($events, fn ($a, $b) => [$a[0], $a[1], $a[2], $a[3]] <=> [$b[0], $b[1], $b[2], $b[3]]);
+
+        $layers = [];
+        foreach ($events as [, $kind, $id, $line, $qty, $it]) {
+            if ($kind === 0) {
+                $layers["$id#$line"] = ['qty' => $qty, 'price' => (float) ($it['price'] ?? 0)];
+            } elseif (is_array($it['fifo'] ?? null)) {
+                foreach ($it['fifo'] as $part) {
+                    $key = $part['layer'] ?? null;
+                    if ($key !== null && isset($layers[$key])) {
+                        $layers[$key]['qty'] = max(0, $layers[$key]['qty'] - (int) ($part['qty'] ?? 0));
+                    }
+                }
+            } else {
+                self::fifoIssue($layers, $qty, 0.0);
             }
         }
 
-        return (float) $total;
+        return array_filter($layers, fn ($l) => $l['qty'] > 0);
+    }
+
+    /**
+     * Take $quantity units from $layers (oldest first, updated in place). Units beyond the
+     * layers are priced at $listPrice and recorded with layer null, so they consume nothing.
+     *
+     * @return array{0: float, 1: list<array{layer: ?string, qty: int, price: float}>} total cost, allocation
+     */
+    public static function fifoIssue(array &$layers, int $quantity, float $listPrice): array
+    {
+        $total = 0.0;
+        $parts = [];
+        $remaining = $quantity;
+        foreach ($layers as $key => $layer) {
+            if ($remaining <= 0) {
+                break;
+            }
+            $take = min($layer['qty'], $remaining);
+            if ($take <= 0) {
+                continue;
+            }
+            $layers[$key]['qty'] -= $take;
+            $total += $take * $layer['price'];
+            $parts[] = ['layer' => (string) $key, 'qty' => $take, 'price' => $layer['price']];
+            $remaining -= $take;
+        }
+        if ($remaining > 0) {
+            $total += $remaining * $listPrice;
+            $parts[] = ['layer' => null, 'qty' => $remaining, 'price' => $listPrice];
+        }
+
+        return [$total, $parts];
     }
 
     // ---------- create ----------
@@ -219,6 +269,7 @@ class InventoryService
         $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
             $payload = [];
             $audit = [];
+            $layers = []; // FIFO layers per item, shared by the lines of this voucher
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
                 $available = (int) ($item->quantity ?: 0);
@@ -232,9 +283,11 @@ class InventoryService
                 if ($note) {
                     $audit[] = $note;
                 }
-                $fifo = self::fifoCost((int) $item->id, $data['warehouse_code'], $it['quantity']);
+                $layers[$item->id] ??= self::fifoLayers((int) $item->id, $data['warehouse_code']);
+                [$fifo, $allocation] = self::fifoIssue($layers[$item->id], $it['quantity'], (float) ($item->price ?: 0));
                 $avg = $it['quantity'] > 0 ? $fifo / $it['quantity'] : 0;
-                $payload[] = self::payload($item, $it['quantity'], $it['unit'], $price, $avg);
+                // 'fifo' is stored only (Serializers::stockOut does not return it)
+                $payload[] = self::payload($item, $it['quantity'], $it['unit'], $price, $avg) + ['fifo' => $allocation];
                 DB::table('stock_transactions')->insert([
                     'type' => 'out', 'item_id' => $item->id, 'quantity' => $it['quantity'], 'note' => $data['note'] ?: '',
                     'timestamp' => $now, 'warehouse_code' => $data['warehouse_code'], 'voucher_id' => $recordId,
