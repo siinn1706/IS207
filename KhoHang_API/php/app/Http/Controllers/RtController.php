@@ -21,7 +21,7 @@ class RtController
         return DB::table('rt_conversation_members')->where('conversation_id', $conversationId)->where('user_id', $userId)->first();
     }
 
-    private static function conversationDto(object $conv, int $unread): array
+    private static function conversationDto(object $conv, int $unread, ?array $last): array
     {
         return [
             'id' => $conv->id,
@@ -32,7 +32,7 @@ class RtController
             'createdAt' => Legacy::isoZ($conv->created_at),
             'updatedAt' => Legacy::isoZ($conv->updated_at),
             'members' => Dto::members($conv->id, [Legacy::class, 'iso']),
-            'lastMessage' => Dto::lastMessage($conv->id),
+            'lastMessage' => $last,
             'unreadCount' => $unread,
         ];
     }
@@ -48,7 +48,8 @@ class RtController
         $out = [];
         foreach ($convs as $conv) {
             $unread = 0;
-            if (Dto::lastMessage($conv->id)) {
+            $last = Dto::lastMessage($conv->id);
+            if ($last) {
                 $lastReadAt = DB::table('rt_message_receipts as r')
                     ->join('rt_messages as m', 'm.id', '=', 'r.message_id')
                     ->where('r.user_id', $uid)->whereNotNull('r.read_at')->where('m.conversation_id', $conv->id)
@@ -59,7 +60,7 @@ class RtController
                 }
                 $unread = $q->count();
             }
-            $out[] = self::conversationDto($conv, $unread);
+            $out[] = self::conversationDto($conv, $unread, $last);
         }
 
         return Http::json($out);
@@ -79,7 +80,7 @@ class RtController
                 ->whereNotExists(fn ($q) => $q->from('rt_message_receipts as r')->whereColumn('r.message_id', 'm.id')
                     ->where('r.user_id', $uid)->whereNotNull('r.read_at'))
                 ->count();
-            $out[] = self::conversationDto($conv, $unread);
+            $out[] = self::conversationDto($conv, $unread, Dto::lastMessage($conv->id));
         }
 
         return Http::json($out);
