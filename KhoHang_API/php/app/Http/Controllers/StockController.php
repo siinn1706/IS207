@@ -359,17 +359,22 @@ class StockController
             'unit' => (string) $it['unit'], 'total_in' => 0, 'total_out' => 0, 'current_stock' => 0,
             'damaged' => 0, 'missing' => 0, 'min_stock' => $min, 'status' => 'normal',
         ];
-        foreach (DB::table('stock_in_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get() as $rec) {
-            foreach (Legacy::json($rec->items) ?: [] as $it) {
-                $key = (string) $it['item_id'];
-                if (! isset($stats[$key])) {
-                    $info = DB::table('items')->find((int) $key);
-                    $stats[$key] = $blank($it, $info ? (int) $info->min_stock : 10);
-                }
-                $stats[$key]['total_in'] += (int) $it['quantity'];
-            }
+        $inLines = [];
+        foreach (DB::table('stock_in_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get(['items']) as $rec) {
+            array_push($inLines, ...(Legacy::json($rec->items) ?: []));
         }
-        foreach (DB::table('stock_out_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get() as $rec) {
+        // one query for every item's min_stock instead of one per item
+        $ids = array_values(array_unique(array_map(fn ($it) => (int) $it['item_id'], $inLines)));
+        $minStock = $ids ? DB::table('items')->whereIn('id', $ids)->pluck('min_stock', 'id')->all() : [];
+        foreach ($inLines as $it) {
+            $key = (string) $it['item_id'];
+            if (! isset($stats[$key])) {
+                $id = (int) $key;
+                $stats[$key] = $blank($it, array_key_exists($id, $minStock) ? (int) $minStock[$id] : 10);
+            }
+            $stats[$key]['total_in'] += (int) $it['quantity'];
+        }
+        foreach (DB::table('stock_out_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get(['items']) as $rec) {
             foreach (Legacy::json($rec->items) ?: [] as $it) {
                 $key = (string) $it['item_id'];
                 $stats[$key] ??= $blank($it, 10);

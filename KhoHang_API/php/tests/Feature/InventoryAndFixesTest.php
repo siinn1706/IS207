@@ -126,6 +126,16 @@ class InventoryAndFixesTest extends TestCase
         $this->getJson('/chat/messages/bot_u1', $this->h)->assertOk()->assertJsonCount(1);
     }
 
+    public function test_inventory_uses_each_items_min_stock(): void
+    {
+        DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1]);
+        $this->stockIn(3, 100);   // item 1 has min_stock 5
+        $this->getJson('/warehouses/1/inventory')->assertOk()
+            ->assertJsonPath('items.0.min_stock', 5)
+            ->assertJsonPath('items.0.status', 'low_stock')
+            ->assertJsonPath('items.0.missing', 2);
+    }
+
     public function test_inventory_ignores_cancelled_vouchers(): void
     {
         DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1]);
