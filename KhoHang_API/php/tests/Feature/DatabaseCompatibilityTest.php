@@ -27,6 +27,11 @@ class DatabaseCompatibilityTest extends TestCase
         $indexes = array_column(DB::select("select name from sqlite_master where type='index'"), 'name');
         $this->assertContains('idx_rt_messages_sender_client', $indexes);
         $this->assertContains('ix_items_sku', $indexes);
+        // lookup indexes added by the PHP backend (indexes only, tables unchanged)
+        foreach (['ix_rt_conversation_members_user_id', 'ix_rt_message_receipts_user_id',
+            'ix_rt_messages_conversation_created', 'ix_stock_transactions_item_id'] as $ix) {
+            $this->assertContains($ix, $indexes);
+        }
     }
 
     public function test_migration_is_idempotent_and_keeps_existing_rows(): void
