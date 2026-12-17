@@ -5,10 +5,16 @@ namespace App\Support;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 
 /** Port of auth_middleware.get_current_user and main.require_passkey. */
 class Auth
 {
+    /** Wrong passkeys allowed per user before a lock of PASSKEY_LOCK_SECONDS. */
+    private const PASSKEY_MAX_FAILURES = 5;
+
+    private const PASSKEY_LOCK_SECONDS = 300;
+
     /** @return array{id:string,username:string,email:string,role:?string} */
     public static function user(Request $request): array
     {
@@ -75,9 +81,17 @@ class Auth
         if (! $hash) {
             Http::fail(403, 'User chưa thiết lập passkey');
         }
+        // A passkey can be as short as 4 digits: without a limit, a stolen token could try them all.
+        $key = 'passkey:'.$user['id'];
+        if (RateLimiter::tooManyAttempts($key, self::PASSKEY_MAX_FAILURES)) {
+            $wait = RateLimiter::availableIn($key);
+            Http::fail(429, "Too many attempts. Please wait $wait seconds", ['Retry-After' => (string) $wait]);
+        }
         if (! Passwords::verify((string) $provided, $hash)) {
+            RateLimiter::hit($key, self::PASSKEY_LOCK_SECONDS);
             Http::fail(403, 'Passkey không hợp lệ');
         }
+        RateLimiter::clear($key);
 
         return $user;
     }

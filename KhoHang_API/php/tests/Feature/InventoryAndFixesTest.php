@@ -136,6 +136,25 @@ class InventoryAndFixesTest extends TestCase
         $this->assertNotSame($keep, $drop);
     }
 
+    public function test_passkey_locks_after_repeated_failures(): void
+    {
+        $first = $this->stockIn(5, 100);
+        $second = $this->stockIn(5, 100);
+        $wrong = $this->h + ['X-Passkey' => '000000'];
+        $right = $this->h + ['X-Passkey' => '246810'];
+        // a correct passkey resets the count
+        for ($i = 0; $i < 4; $i++) {
+            $this->deleteJson("/stock/in/$first", [], $wrong)->assertForbidden();
+        }
+        $this->deleteJson("/stock/in/$first", [], $right)->assertOk();
+        for ($i = 0; $i < 5; $i++) {
+            $this->deleteJson("/stock/in/$second", [], $wrong)->assertForbidden();
+        }
+        // after 5 failures in a row even the correct passkey has to wait
+        $this->deleteJson("/stock/in/$second", [], $right)->assertStatus(429)->assertHeader('Retry-After');
+        $this->assertSame('completed', DB::table('stock_in_records')->where('id', $second)->value('status'));
+    }
+
     public function test_change_password(): void
     {
         $body = ['email' => 'admin@example.com', 'old_password' => 'admin123', 'new_password' => 'newpass1'];

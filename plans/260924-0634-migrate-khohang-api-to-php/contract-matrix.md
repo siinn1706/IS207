@@ -79,6 +79,7 @@ Quirk `reqId` của bản Python được giữ (client đang chạy với chún
 | 15 | `POST /auth/change-password` | Không tồn tại (trang Đổi mật khẩu luôn 404) | Route mới: cần JWT, email phải của chính mình, kiểm mật khẩu cũ, rate limit | Hoàn thiện tính năng client đã có |
 | 16 | `POST /auth/logout` | Không tồn tại (client gọi khi đăng xuất, nhận 404) | Trả `{"message": "Logged out"}` (JWT không trạng thái) | |
 | 17 | Giá vốn FIFO (`cost` trong JSON phiếu xuất) | Mỗi lần xuất đều tính lại từ lô nhập **đầu tiên** → giá vốn sai từ lần xuất thứ hai | Mỗi dòng phiếu xuất lưu phân bổ lô (`fifo`: lô nào, bao nhiêu, giá nào); tồn lô được tính bằng cách replay các phiếu chưa huỷ theo thời gian. Huỷ phiếu xuất chỉ trả lại đúng các lô nó đã lấy; phần vượt lô tính theo giá niêm yết và không tiêu thụ lô nhập sau đó. Phiếu xuất cũ chưa có `fifo` được replay FIFO theo thời điểm tạo | Thay đổi nghiệp vụ, nhánh riêng `claude/fifo-cogs`. Không có API/báo cáo nào đọc `cost` nên không đổi response; chỉ đổi dữ liệu lưu và ghi chú khi huỷ phiếu xuất |
+| 18 | Nhập sai passkey nhiều lần (mọi route `JWT+PK`, `JWT+PK*`) | Không giới hạn: passkey 4 chữ số dò được hết bằng token bị lộ | Sai 5 lần liên tiếp → 429 `Too many attempts. Please wait N seconds` + `Retry-After` trong 5 phút, kể cả khi nhập đúng; nhập đúng trước đó thì bộ đếm về 0 | Sửa lỗ hổng bảo mật; luồng dùng đúng passkey không đổi |
 
 ## Hành vi giữ nguyên dù là lỗi
 
