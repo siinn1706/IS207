@@ -146,23 +146,10 @@ class InventoryService
      * The FastAPI version restarted from the oldest layer on every issue, so every
      * stock-out was costed at the first purchase price (see contract-matrix.md).
      */
-    public static function fifoLayers(int $itemId, string $warehouseCode): array
+    public static function fifoLayers(int $itemId, string $warehouseCode, ?array $lines = null): array
     {
-        $events = [];
-        foreach (['stock_in_records' => 0, 'stock_out_records' => 1] as $table => $kind) {
-            $records = DB::table($table)->where('warehouse_code', $warehouseCode)
-                ->where('status', 'completed')->get(['id', 'created_at', 'items']);
-            foreach ($records as $record) {
-                foreach (Legacy::json($record->items) ?: [] as $line => $it) {
-                    $qty = (int) ($it['quantity'] ?? 0);
-                    if ((string) ($it['item_id'] ?? '') === (string) $itemId && $qty > 0) {
-                        $events[] = [(string) $record->created_at, $kind, (string) $record->id, $line, $qty, $it];
-                    }
-                }
-            }
-        }
-        // creation order; on a tie a stock-in comes before a stock-out
-        usort($events, fn ($a, $b) => [$a[0], $a[1], $a[2], $a[3]] <=> [$b[0], $b[1], $b[2], $b[3]]);
+        $lines ??= self::fifoLines($warehouseCode);
+        $events = $lines[(string) $itemId] ?? [];
 
         $layers = [];
         foreach ($events as [, $kind, $id, $line, $qty, $it]) {
@@ -181,6 +168,36 @@ class InventoryService
         }
 
         return array_filter($layers, fn ($l) => $l['qty'] > 0);
+    }
+
+    /**
+     * Voucher lines of completed vouchers in a warehouse, grouped by item id, in creation
+     * order (on a tie a stock-in comes before a stock-out). Each line:
+     * [created_at, kind (0 = in, 1 = out), voucher id, line index, quantity, line].
+     * Read once per stock-out voucher and shared by all of its lines.
+     */
+    private static function fifoLines(string $warehouseCode): array
+    {
+        $events = [];
+        foreach (['stock_in_records' => 0, 'stock_out_records' => 1] as $table => $kind) {
+            $records = DB::table($table)->where('warehouse_code', $warehouseCode)
+                ->where('status', 'completed')->get(['id', 'created_at', 'items']);
+            foreach ($records as $record) {
+                foreach (Legacy::json($record->items) ?: [] as $line => $it) {
+                    $qty = (int) ($it['quantity'] ?? 0);
+                    if ($qty > 0) {
+                        $events[] = [(string) $record->created_at, $kind, (string) $record->id, $line, $qty, $it];
+                    }
+                }
+            }
+        }
+        usort($events, fn ($a, $b) => [$a[0], $a[1], $a[2], $a[3]] <=> [$b[0], $b[1], $b[2], $b[3]]);
+        $byItem = [];
+        foreach ($events as $e) {
+            $byItem[(string) ($e[5]['item_id'] ?? '')][] = $e;
+        }
+
+        return $byItem;
     }
 
     /**
@@ -269,6 +286,7 @@ class InventoryService
         $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
             $payload = [];
             $audit = [];
+            $lines = null; // voucher lines of this warehouse, read once for the whole voucher
             $layers = []; // FIFO layers per item, shared by the lines of this voucher
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
@@ -283,7 +301,8 @@ class InventoryService
                 if ($note) {
                     $audit[] = $note;
                 }
-                $layers[$item->id] ??= self::fifoLayers((int) $item->id, $data['warehouse_code']);
+                $lines ??= self::fifoLines($data['warehouse_code']);
+                $layers[$item->id] ??= self::fifoLayers((int) $item->id, $data['warehouse_code'], $lines);
                 [$fifo, $allocation] = self::fifoIssue($layers[$item->id], $it['quantity'], (float) ($item->price ?: 0));
                 $avg = $it['quantity'] > 0 ? $fifo / $it['quantity'] : 0;
                 // 'fifo' is stored only (Serializers::stockOut does not return it)
