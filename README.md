@@ -282,7 +282,7 @@ Xuất 15x @ 200k
 → Lợi nhuận = (15×200k) - 1,750k = 1,250k ✓
 ```
 
-Mỗi phiếu xuất lưu giá vốn FIFO theo từng dòng hàng (trường `cost`): lượng đã xuất bởi các phiếu trước (chưa huỷ) được trừ khỏi các lô nhập cũ nhất trước khi tính. Hiện chưa có màn hình/báo cáo lợi nhuận nào đọc giá trị này.
+Mỗi phiếu xuất lưu giá vốn FIFO theo từng dòng hàng (trường `cost`): mỗi dòng cũng lưu phân bổ lô đã lấy (trường `fifo`), nên huỷ một phiếu xuất chỉ trả lại đúng các lô của phiếu đó, và phần tính theo giá niêm yết (khi hết lô) không tiêu thụ lô nhập về sau. Hiện chưa có màn hình/báo cáo lợi nhuận nào đọc giá trị này.
 
 ## 🤝 Đóng góp
 - Fork dự án

@@ -73,6 +73,43 @@ class InventoryAndFixesTest extends TestCase
         $this->assertEquals([(2 * 100 + 2 * 999) / 4], $this->stockOut([4]));
     }
 
+    public function test_fifo_cancelling_an_earlier_issue_frees_only_its_own_layers(): void
+    {
+        $this->stockIn(10, 100);
+        $this->stockIn(10, 150);
+        $this->assertEquals([100.0], $this->stockOut([10]));         // A takes layer 1
+        $first = DB::table('stock_out_records')->orderBy('created_at')->value('id');
+        $this->assertEquals([150.0], $this->stockOut([10]));         // B takes layer 2
+        $this->deleteJson("/stock/out/$first", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        // layer 1 is back; B still holds layer 2
+        $this->assertEquals([100.0], $this->stockOut([10]));
+    }
+
+    public function test_fifo_list_priced_units_do_not_consume_later_receipts(): void
+    {
+        DB::table('items')->where('id', 1)->update(['quantity' => 10]); // stock added outside vouchers
+        $this->assertEquals([999.0], $this->stockOut([10]));         // no layer yet: list price
+        $this->stockIn(10, 100);
+        $this->assertEquals([100.0], $this->stockOut([5]));
+    }
+
+    public function test_fifo_replays_stock_outs_saved_without_an_allocation(): void
+    {
+        DB::table('items')->where('id', 1)->update(['quantity' => 10]);
+        $this->stockOut([10]);
+        // a voucher written before allocations were stored
+        $legacy = DB::table('stock_out_records')->first();
+        $items = array_map(function ($i) {
+            unset($i['fifo']);
+
+            return $i;
+        }, Legacy::json($legacy->items));
+        DB::table('stock_out_records')->where('id', $legacy->id)->update(['items' => Legacy::toJson($items)]);
+
+        $this->stockIn(10, 100);
+        $this->assertEquals([100.0], $this->stockOut([5]));
+    }
+
     public function test_items_include_quantity(): void
     {
         $this->stockIn(7, 100);

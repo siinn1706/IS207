@@ -78,7 +78,7 @@ Quirk `reqId` của bản Python được giữ (client đang chạy với chún
 | 14 | `GET /warehouses/{id}/inventory` | Cộng cả phiếu đã huỷ | Bỏ phiếu đã huỷ | Sửa lỗi số liệu |
 | 15 | `POST /auth/change-password` | Không tồn tại (trang Đổi mật khẩu luôn 404) | Route mới: cần JWT, email phải của chính mình, kiểm mật khẩu cũ, rate limit | Hoàn thiện tính năng client đã có |
 | 16 | `POST /auth/logout` | Không tồn tại (client gọi khi đăng xuất, nhận 404) | Trả `{"message": "Logged out"}` (JWT không trạng thái) | |
-| 17 | Giá vốn FIFO (`cost` trong JSON phiếu xuất) | Mỗi lần xuất đều tính lại từ lô nhập **đầu tiên** → giá vốn sai từ lần xuất thứ hai | Bỏ qua lượng đã xuất bởi các phiếu xuất chưa huỷ (và các dòng trước trong cùng phiếu); phần vượt lô tính theo giá niêm yết | Thay đổi nghiệp vụ, nhánh riêng `claude/fifo-cogs`. Không có API/báo cáo nào đọc `cost` nên không đổi response; chỉ đổi dữ liệu lưu và ghi chú khi huỷ phiếu xuất |
+| 17 | Giá vốn FIFO (`cost` trong JSON phiếu xuất) | Mỗi lần xuất đều tính lại từ lô nhập **đầu tiên** → giá vốn sai từ lần xuất thứ hai | Mỗi dòng phiếu xuất lưu phân bổ lô (`fifo`: lô nào, bao nhiêu, giá nào); tồn lô được tính bằng cách replay các phiếu chưa huỷ theo thời gian. Huỷ phiếu xuất chỉ trả lại đúng các lô nó đã lấy; phần vượt lô tính theo giá niêm yết và không tiêu thụ lô nhập sau đó. Phiếu xuất cũ chưa có `fifo` được replay FIFO theo thời điểm tạo | Thay đổi nghiệp vụ, nhánh riêng `claude/fifo-cogs`. Không có API/báo cáo nào đọc `cost` nên không đổi response; chỉ đổi dữ liệu lưu và ghi chú khi huỷ phiếu xuất |
 
 ## Hành vi giữ nguyên dù là lỗi
 
