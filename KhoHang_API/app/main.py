@@ -54,19 +54,15 @@ def _verify_user_passkey(
     current_user: AuthUserModel,
     db: Session,
     header_passkey: Optional[str],
-    passkey: Optional[str],
-    allow_query: bool = True,
 ) -> AuthUserModel:
-    provided = header_passkey or (passkey if allow_query else None)
-    if not provided:
-        detail = "Thiếu passkey (X-Passkey hoặc ?passkey=)" if allow_query else "Thiếu passkey (X-Passkey)"
-        raise HTTPException(status_code=400, detail=detail)
+    if not header_passkey:
+        raise HTTPException(status_code=400, detail="Thiếu passkey (X-Passkey)")
 
     user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
     if not user or not user.passkey_hash:
         raise HTTPException(status_code=403, detail="User chưa thiết lập passkey")
 
-    if len(provided.encode("utf-8")) > 72 or not verify_password(provided, user.passkey_hash):
+    if len(header_passkey.encode("utf-8")) > 72 or not verify_password(header_passkey, user.passkey_hash):
         raise HTTPException(status_code=403, detail="Passkey không hợp lệ")
 
     return current_user
@@ -76,28 +72,25 @@ def require_passkey(
     current_user: AuthUserModel = Depends(require_auth),
     db: Session = Depends(get_db),
     header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
-    passkey: Optional[str] = Query(None),
 ) -> AuthUserModel:
-    """Validate user's passkey for destructive operations."""
-    return _verify_user_passkey(current_user, db, header_passkey, passkey, allow_query=True)
+    """Validate user's passkey from X-Passkey header for destructive operations."""
+    return _verify_user_passkey(current_user, db, header_passkey)
 
 
 def require_manager_passkey(
     current_user: AuthUserModel = Depends(require_manager),
     db: Session = Depends(get_db),
     header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
-    passkey: Optional[str] = Query(None),
 ) -> AuthUserModel:
-    return _verify_user_passkey(current_user, db, header_passkey, passkey, allow_query=True)
+    return _verify_user_passkey(current_user, db, header_passkey)
 
 
 def require_admin_passkey(
     current_user: AuthUserModel = Depends(require_admin),
     db: Session = Depends(get_db),
     header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
-    passkey: Optional[str] = Query(None),
 ) -> AuthUserModel:
-    return _verify_user_passkey(current_user, db, header_passkey, passkey, allow_query=False)
+    return _verify_user_passkey(current_user, db, header_passkey)
 from .db_helpers import (
     supplier_model_to_schema, supplier_schema_to_dict,
     item_model_to_schema, item_schema_to_dict,

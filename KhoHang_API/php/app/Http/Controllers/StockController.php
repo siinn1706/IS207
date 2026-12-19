@@ -318,7 +318,7 @@ class StockController
     /** Requires manager+ role and caller's real passkey in X-Passkey. */
     public function updateWarehouse(Request $r, string $warehouseId)
     {
-        Auth::passkey($r, 'manager', allowQuery: false);
+        Auth::passkey($r, 'manager');
         [$data, $set] = Validate::body($r, [
             'name' => ['?str', 'default' => null], 'code' => ['?str', 'default' => null],
             'address' => ['?str', 'default' => null], 'phone' => ['?str', 'default' => null],
@@ -359,7 +359,7 @@ class StockController
     /** Requires admin role and caller's real passkey in X-Passkey. */
     public function deleteWarehouse(Request $r, string $warehouseId)
     {
-        Auth::passkey($r, 'admin', allowQuery: false);
+        Auth::passkey($r, 'admin');
         $id = Http::pathInt($warehouseId, 'warehouse_id');
         DB::transaction(function () use ($id) {
             $w = DB::table('warehouses')->find($id);

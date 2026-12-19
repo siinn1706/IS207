@@ -93,18 +93,15 @@ class Auth
     }
 
     /**
-     * Destructive operations: header X-Passkey (or legacy ?passkey=) must match
-     * the authenticated user's bcrypt passkey hash. The value is never logged.
+     * Destructive operations: header X-Passkey must match the authenticated
+     * user's bcrypt passkey hash. The value is never logged.
      */
-    public static function passkey(Request $request, ?string $minRole = null, bool $allowQuery = true): array
+    public static function passkey(Request $request, ?string $minRole = null): array
     {
         $user = $minRole !== null ? self::requireRole($request, $minRole) : self::user($request);
         $provided = $request->headers->get('X-Passkey');
-        if ((! is_string($provided) || $provided === '') && $allowQuery) {
-            $provided = $request->query('passkey');
-        }
         if (! is_string($provided) || $provided === '') {
-            Http::fail(400, $allowQuery ? 'Thiếu passkey (X-Passkey hoặc ?passkey=)' : 'Thiếu passkey (X-Passkey)');
+            Http::fail(400, 'Thiếu passkey (X-Passkey)');
         }
         $hash = DB::table('users')->where('id', $user['id'])->value('passkey_hash');
         if (! $hash) {
