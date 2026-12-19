@@ -7,6 +7,8 @@
 import { useState, FormEvent, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { authService } from '../../app/auth_service';
+import { ApiError } from '../../app/api_client';
+import { useAuthStore } from '../../state/auth_store';
 import Icon from '../../components/ui/Icon';
 import { showToast } from '../../utils/toast';
 
@@ -83,8 +85,8 @@ export default function Change_Passkey_Page() {
       setStep(2);
       setResendCountdown(60);
     } catch (err: any) {
-      if (err.message.includes('401') || err.message.includes('Authentication')) {
-        setError('Mật khẩu không đúng hoặc phiên đăng nhập hết hạn.');
+      if (err instanceof ApiError && err.status === 401) {
+        setError(err.message || 'Mật khẩu không đúng hoặc phiên đăng nhập hết hạn.');
       } else {
         setError(err.message || 'Không thể gửi OTP. Vui lòng thử lại.');
       }
@@ -109,8 +111,8 @@ export default function Change_Passkey_Page() {
       return;
     }
 
-    if (newPasskey.length < 6) {
-      setError('Passkey phải có ít nhất 6 ký tự');
+    if (!/^\d{6}$/.test(newPasskey)) {
+      setError('Passkey phải gồm đúng 6 chữ số');
       return;
     }
 
@@ -123,12 +125,16 @@ export default function Change_Passkey_Page() {
     
     try {
       await authService.passkeyConfirm(otpCode, newPasskey);
+      const currentUser = useAuthStore.getState().user;
+      if (currentUser) {
+        useAuthStore.getState().refreshUser({ ...currentUser, has_passkey: true });
+      }
       showToast.success('Đổi passkey thành công!');
-      navigate('/dashboard'); // or navigate to settings
+      navigate('/dashboard');
     } catch (err: any) {
-      if (err.message.includes('401') || err.message.includes('Authentication')) {
+      if (err instanceof ApiError && err.status === 401) {
         setError('Phiên đăng nhập hết hạn. Vui lòng đăng nhập lại.');
-        setTimeout(() => navigate('/login'), 2000);
+        navigate('/login', { replace: true });
       } else {
         setError(err.message || 'Đổi passkey thất bại. Vui lòng thử lại.');
       }
@@ -138,7 +144,9 @@ export default function Change_Passkey_Page() {
   };
 
   const handleResendOtp = async () => {
-    if (resendCountdown > 0) return;
+    if (resendCountdown > 0 || loading) return;
+    setLoading(true);
+    setError('');
     
     try {
       await authService.passkeyRequestOTP(currentPassword);
@@ -147,6 +155,8 @@ export default function Change_Passkey_Page() {
       setOtp(['', '', '', '', '', '']);
     } catch (err: any) {
       setError(err.message || 'Không thể gửi lại OTP. Vui lòng thử lại.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -266,7 +276,8 @@ export default function Change_Passkey_Page() {
                     <button
                       type="button"
                       onClick={handleResendOtp}
-                      className="text-[#007AFF] hover:text-[#4da3ff] font-semibold transition-colors"
+                      disabled={loading}
+                      className="text-[#007AFF] hover:text-[#4da3ff] font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Gửi lại mã OTP
                     </button>
@@ -276,14 +287,16 @@ export default function Change_Passkey_Page() {
 
               <div>
                 <label className="block text-sm font-medium text-zinc-300 mb-2 ml-1">
-                  Passkey mới
+                  Passkey mới (6 chữ số)
                 </label>
                 <div className="relative">
                   <input
                     type={showPasskey ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
                     value={newPasskey}
-                    onChange={(e) => setNewPasskey(e.target.value)}
-                    placeholder="Nhập passkey mới"
+                    onChange={(e) => setNewPasskey(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Nhập 6 chữ số"
                     className={`${inputClass} pr-12`}
                     disabled={loading}
                   />
@@ -299,14 +312,16 @@ export default function Change_Passkey_Page() {
 
               <div>
                 <label className="block text-sm font-medium text-zinc-300 mb-2 ml-1">
-                  Xác nhận passkey
+                  Xác nhận passkey (6 chữ số)
                 </label>
                 <div className="relative">
                   <input
                     type={showPasskey ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
                     value={confirmPasskey}
-                    onChange={(e) => setConfirmPasskey(e.target.value)}
-                    placeholder="Nhập lại passkey mới"
+                    onChange={(e) => setConfirmPasskey(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Nhập lại 6 chữ số"
                     className={`${inputClass} pr-12`}
                     disabled={loading}
                   />

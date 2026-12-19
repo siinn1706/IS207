@@ -8,13 +8,13 @@ import { useState, FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../state/auth_store';
 import { resetUserSession } from '../../app/auth_service';
-import { BASE_URL } from '../../app/api_client';
+import { apiFetch, BASE_URL, throwApiError } from '../../app/api_client';
 import { showToast } from '../../utils/toast';
 import Icon from '../../components/ui/Icon';
 
 export default function Change_Password_Page() {
   const navigate = useNavigate();
-  const { user, token } = useAuthStore();
+  const { user } = useAuthStore();
   
   // Form state
   const [email, setEmail] = useState(user?.email || '');
@@ -70,12 +70,8 @@ export default function Change_Password_Page() {
     setLoading(true);
     
     try {
-      const response = await fetch(`${BASE_URL}/auth/change-password`, {
+      const response = await apiFetch(`${BASE_URL}/auth/change-password`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
         body: JSON.stringify({
           email,
           old_password: oldPassword,
@@ -84,8 +80,7 @@ export default function Change_Password_Page() {
       });
 
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.detail || 'Có lỗi xảy ra');
+        await throwApiError(response, 'Đổi mật khẩu thất bại');
       }
 
       // Server already revoked the old token on 200 OK; clear local session immediately

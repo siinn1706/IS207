@@ -26,6 +26,7 @@ export default function Register_Page() {
   const [otp, setOtp] = useState(['', '', '', '', '', '']);
   const [otpError, setOtpError] = useState('');
   const [verifyingOtp, setVerifyingOtp] = useState(false);
+  const [resendingOtp, setResendingOtp] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
 
   const inputClass = `w-full px-4 py-3 rounded-xl focus:outline-none focus:ring-1 focus:ring-primary/30 transition-all hover:scale-[1.02] shadow-ios ${
@@ -145,7 +146,9 @@ export default function Register_Page() {
   };
 
   const handleResendOtp = async () => {
-    if (resendCountdown > 0) return;
+    if (resendCountdown > 0 || resendingOtp || verifyingOtp) return;
+    setResendingOtp(true);
+    setOtpError('');
     
     try {
       await authService.registerRequestOTP(username, email, displayName, password);
@@ -155,6 +158,8 @@ export default function Register_Page() {
       setOtpError('');
     } catch (err: any) {
       setOtpError(err.message || 'Không thể gửi lại OTP. Vui lòng thử lại.');
+    } finally {
+      setResendingOtp(false);
     }
   };
 
@@ -336,11 +341,18 @@ export default function Register_Page() {
 
       {/* OTP Modal */}
       {showOtpModal && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-zinc-900 border border-white/10 rounded-[32px] p-8 shadow-2xl max-w-md w-full">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Xác thực OTP"
+          className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50"
+        >
+          <div className="relative bg-zinc-900 border border-white/10 rounded-[32px] p-8 shadow-2xl max-w-md w-full">
             <button
+              type="button"
               onClick={() => setShowOtpModal(false)}
-              className="absolute top-4 right-4 text-zinc-400 hover:text-white transition-colors"
+              disabled={verifyingOtp || resendingOtp}
+              className="absolute top-4 right-4 text-zinc-400 hover:text-white transition-colors disabled:opacity-50"
             >
               <Icon name="close" size="lg" />
             </button>
@@ -394,10 +406,12 @@ export default function Register_Page() {
                 </p>
               ) : (
                 <button
+                  type="button"
                   onClick={handleResendOtp}
-                  className="text-[#007AFF] hover:text-[#4da3ff] font-semibold transition-colors"
+                  disabled={resendingOtp || verifyingOtp}
+                  className="text-[#007AFF] hover:text-[#4da3ff] font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  Gửi lại mã OTP
+                  {resendingOtp ? 'Đang gửi lại...' : 'Gửi lại mã OTP'}
                 </button>
               )}
             </div>
