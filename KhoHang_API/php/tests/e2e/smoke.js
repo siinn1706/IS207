@@ -158,10 +158,17 @@ const SAMPLE_PNG_B64 =
   await page.getByRole('button', { name: 'Đóng' }).last().click();
   await settle();
 
-  // ---- 5. WebSocket /ws/rt receives inventory:updated & AuthenticatedMedia chat image + lightbox ----
+  // ---- 5. WebSocket /ws/rt receives inventory:updated & AuthenticatedMedia chat image + lightbox + chronological order ----
   const adminToken = await readAuthToken();
   const wsResult = await page.evaluate(async ({ apiUrl, wsUrl, token, pngB64 }) => {
-    const out = { inventoryUpdated: false, uploadedUrl: '', convId: '', ackReceived: false };
+    const out = {
+      inventoryUpdated: false,
+      uploadedUrl: '',
+      convId: '',
+      ackImg: false,
+      ackOrd1: false,
+      ackOrd2: false,
+    };
     const authHeaders = { Authorization: `Bearer ${token}` };
 
     const convRes = await fetch(`${apiUrl}/rt/conversations`, { headers: authHeaders });
@@ -179,9 +186,10 @@ const SAMPLE_PNG_B64 =
 
     await new Promise((resolve) => {
       const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(token)}`);
-      const timer = setTimeout(() => { try { ws.close(); } catch {} resolve(); }, 8000);
+      const timer = setTimeout(() => { try { ws.close(); } catch {} resolve(); }, 10000);
       const doneIfReady = () => {
-        if (out.inventoryUpdated && (!out.convId || out.ackReceived)) {
+        const chatDone = !out.convId || (out.ackImg && out.ackOrd1 && out.ackOrd2);
+        if (out.inventoryUpdated && chatDone) {
           clearTimeout(timer);
           try { ws.close(); } catch {}
           resolve();
@@ -191,7 +199,9 @@ const SAMPLE_PNG_B64 =
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'inventory:updated') out.inventoryUpdated = true;
-          if (msg.type === 'msg:ack' && msg.reqId === 'e2e-img-1') out.ackReceived = true;
+          if (msg.type === 'msg:ack' && msg.reqId === 'e2e-img-1') out.ackImg = true;
+          if (msg.type === 'msg:ack' && msg.reqId === 'e2e-ord-1') out.ackOrd1 = true;
+          if (msg.type === 'msg:ack' && msg.reqId === 'e2e-ord-2') out.ackOrd2 = true;
           doneIfReady();
         } catch {}
       };
@@ -214,6 +224,28 @@ const SAMPLE_PNG_B64 =
               }],
             },
           }));
+          await new Promise(r => setTimeout(r, 40));
+          ws.send(JSON.stringify({
+            type: 'msg:send',
+            reqId: 'e2e-ord-1',
+            data: {
+              conversationId: out.convId,
+              clientMessageId: `e2e-ord1-${Date.now()}`,
+              content: 'Tin nhắn thứ nhất [1]',
+              contentType: 'text',
+            },
+          }));
+          await new Promise(r => setTimeout(r, 40));
+          ws.send(JSON.stringify({
+            type: 'msg:send',
+            reqId: 'e2e-ord-2',
+            data: {
+              conversationId: out.convId,
+              clientMessageId: `e2e-ord2-${Date.now()}`,
+              content: 'Tin nhắn thứ hai [2]',
+              contentType: 'text',
+            },
+          }));
         }
         await fetch(`${apiUrl}/stock/in`, {
           method: 'POST',
@@ -232,7 +264,11 @@ const SAMPLE_PNG_B64 =
 
   check('WebSocket /ws/rt receives inventory:updated broadcast', wsResult.inventoryUpdated);
 
-  // Open ChatWidget and inspect <AuthenticatedMedia> bubble image + lightbox
+  // Reload so ChatWidget hydrates fresh from GET /rt/conversations/{id}/messages?limit=50
+  await page.reload();
+  await settle();
+
+  // Open ChatWidget and inspect <AuthenticatedMedia> bubble image + lightbox + chronological message order
   await page.locator('button[title="Mở chat"]').click();
   await settle();
   await page.locator('[role="dialog"] button', { hasText: /staff@example\.com|staff/i }).first().click();
@@ -242,6 +278,14 @@ const SAMPLE_PNG_B64 =
   const bubbleLoaded = await chatImg.evaluate(el => el.src.startsWith('blob:') && el.complete && el.naturalWidth > 0);
   check('AuthenticatedMedia renders chat bubble image via blob URL', bubbleLoaded);
 
+  const msg1 = page.locator('[role="dialog"]', { hasText: 'Tin nhắn thứ nhất [1]' }).locator('text=Tin nhắn thứ nhất [1]').last();
+  const msg2 = page.locator('[role="dialog"]', { hasText: 'Tin nhắn thứ hai [2]' }).locator('text=Tin nhắn thứ hai [2]').last();
+  await msg1.waitFor({ timeout: 5000 });
+  await msg2.waitFor({ timeout: 5000 });
+  const box1 = await msg1.boundingBox();
+  const box2 = await msg2.boundingBox();
+  check('hydrated chat messages render in ascending chronological order', Boolean(box1 && box2 && box1.y < box2.y));
+
   await chatImg.click();
   const lightboxImg = page.locator('[role="dialog"] img[alt="Full size"]').first();
   await lightboxImg.waitFor({ timeout: 5000 });
@@ -249,6 +293,51 @@ const SAMPLE_PNG_B64 =
   check('AuthenticatedMedia renders lightbox image via blob URL', lightboxLoaded);
   await page.locator('[role="dialog"] div.bg-black\\/90 button').first().click();
   await page.locator('[role="dialog"] button[title="Đóng"]').first().click().catch(() => {});
+  await settle();
+
+  // ---- 5b. 3-item non-sale stock-out voucher PDF export ----
+  const transferOut = await page.evaluate(async ({ apiUrl, token }) => {
+    const res = await fetch(`${apiUrl}/stock/out`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        warehouse_code: 'K1',
+        recipient: 'Kho chi nhánh',
+        purpose: 'Chuyển kho',
+        date: '2026-11-26',
+        items: [
+          { item_id: '1', item_code: 'A4', item_name: 'Giấy A4', quantity: 1, unit: 'ram' },
+          { item_id: '2', item_code: 'BB', item_name: 'Bút bi', quantity: 1, unit: 'cây' },
+          { item_id: '3', item_code: 'MS', item_name: 'Chuột', quantity: 1, unit: 'cái' },
+        ],
+      }),
+    });
+    const body = res.ok ? await res.json() : null;
+    return { status: res.status, note: body?.note ?? null };
+  }, { apiUrl: API, token: adminToken });
+  check('3-item non-sale stock-out creates clean voucher without audit note', transferOut.status === 201 && transferOut.note === '');
+
+  await open(APP + '/stock/out');
+  await page.locator('tbody tr', { hasText: 'Chuyển kho' }).first().getByRole('button', { name: 'Chi tiết' }).click();
+  await page.getByRole('button', { name: /Xuất PDF/ }).waitFor({ timeout: 5000 });
+  if (!process.env.CDP_URL) {
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 15000 }),
+      page.getByRole('button', { name: /Xuất PDF/ }).click(),
+    ]);
+    const suggested = download.suggestedFilename();
+    const dlPath = await download.path();
+    const header = dlPath ? fs.readFileSync(dlPath).subarray(0, 5).toString('ascii') : '';
+    check('3-item non-sale PX browser PDF export downloads valid %PDF- file', suggested.endsWith('.pdf') && header === '%PDF-');
+  } else {
+    const [pdfRes] = await Promise.all([
+      page.waitForResponse(r => r.url().includes('/export/pdf') && r.status() === 200, { timeout: 15000 }),
+      page.getByRole('button', { name: /Xuất PDF/ }).click(),
+    ]);
+    const buf = await pdfRes.body();
+    check('3-item non-sale PX PDF export returns valid %PDF- bytes', buf.subarray(0, 5).toString('ascii') === '%PDF-');
+  }
+  await page.getByRole('button', { name: 'Đóng' }).last().click();
   await settle();
 
   // ---- 6. Warehouse passkey check ----

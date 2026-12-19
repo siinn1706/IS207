@@ -128,8 +128,21 @@ EXPECTED_DIFF_CHECKS = {
         _check_php_error({409}),
     ),
     "otp.reset.resend_within_60s": (
-        "When SMTP is unconfigured, failed OTP cleanup may differ from resend throttle",
-        _check_php_error({429, 500}),
+        "When SMTP is unconfigured, failed OTP cleanup may return 500 while cooldown returns generic 200",
+        lambda _p, h: (
+            (
+                _http_status(h) == 200
+                and isinstance(_http_body(h), dict)
+                and _http_body(h).get("message")
+                == "If the account exists, an OTP has been sent to the registered email"
+            )
+            or (
+                _http_status(h) == 500
+                and isinstance(_http_body(h), dict)
+                and "detail" in _http_body(h)
+            ),
+            f"expected generic 200 or 500 error with detail on PHP, got {h!r}",
+        ),
     ),
     "register.retry_after_mail_failure": (
         "Failed OTP mail cleans up unverified attempt so retries return 500 rather than 400",
@@ -138,10 +151,6 @@ EXPECTED_DIFF_CHECKS = {
     "register.confirm.nootp": (
         "Cleaned-up failed registration returns 404 User not found on PHP",
         _check_php_error({400, 404}),
-    ),
-    "export.too_many": (
-        "Template max-row limit error message formatting may differ",
-        _check_php_error({400, 500}),
     ),
     "ws.badtoken": (
         "WebSocket handshake rejection reason formatting differs across ASGI/Workerman",
@@ -197,6 +206,26 @@ MANDATORY_PHP_CHECKS = {
     "export.pdf": lambda h: (
         _http_status(h) == 200 and _http_body(h) == "<pdf:%PDF->",
         f"export.pdf must return 200 with %PDF- magic bytes, got {h!r}",
+    ),
+    "export.too_many": lambda h: (
+        _http_status(h) == 400 and isinstance(_http_body(h), dict) and "detail" in _http_body(h),
+        f"export.too_many must return 400 with detail, got {h!r}",
+    ),
+    "export.pdf.too_many": lambda h: (
+        _http_status(h) == 400 and isinstance(_http_body(h), dict) and "detail" in _http_body(h),
+        f"export.pdf.too_many must return 400 with detail, got {h!r}",
+    ),
+    "stockout.transfer_no_price": lambda h: (
+        _http_status(h) == 201 and isinstance(_http_body(h), dict) and _http_body(h).get("note") == "",
+        f"non-sale stock-out must return 201 with clean note, got {h!r}",
+    ),
+    "stockin.too_many_items_422": lambda h: (
+        _http_status(h) == 422,
+        f"stock-in with >200 items must return 422, got {_http_status(h)}",
+    ),
+    "ws.revoked_after_logout": lambda h: (
+        h == "closed:4401",
+        f"active WS must close with 4401 after logout, got {h!r}",
     ),
     "warehouse.delete.in_use_409": lambda h: (
         _http_status(h) == 409,
@@ -352,6 +381,12 @@ def script(s: Session):
     yield "users.search.wildcard", c("GET", "/users?search=%25", who="staff")
     yield "users.search.empty", c("GET", "/users", who="staff")
     yield "users.search.422", c("GET", "/users?search=&limit=0", who="staff")
+    yield "users.patch.manager_unicode", c(
+        "PATCH", "/users/me", who="manager", json={"display_name": "Đặng Nguyễn Quản Lý"}
+    )
+    yield "users.search.unicode_staff", c("GET", "/users?search=%C4%91%E1%BA%B7ng&limit=5", who="staff")
+    yield "users.search.unicode_admin_all", c("GET", "/users?all=true&search=NGUY%E1%BB%84N&limit=5", who="admin")
+    yield "users.search.unverified_hidden", c("GET", "/users?search=pending&limit=5", who="staff")
     yield "register.taken", c(
         "POST",
         "/auth/register/request-otp",
@@ -392,6 +427,9 @@ def script(s: Session):
     yield "supplier.update", c("PUT", "/suppliers/1", who="manager", json={"notes": "ghi chú", "phone": None})
     yield "supplier.update.404", c("PUT", "/suppliers/99", who="admin", json={"notes": "x"})
     yield "supplier.update.badid", c("PUT", "/suppliers/abc", who="admin", json={"notes": "x"})
+    yield "supplier.create.blank", c("POST", "/suppliers", who="manager", json={"name": "   "})
+    yield "supplier.update.blank", c("PUT", "/suppliers/1", who="manager", json={"name": "   "})
+    yield "supplier.update.null_name", c("PUT", "/suppliers/1", who="manager", json={"name": None})
     yield "supplier.list", c("GET", "/suppliers", who="staff")
     yield "supplier.list.q", c("GET", "/suppliers?q=ncc&page=1&page_size=1", who="staff")
     yield "supplier.list.422", c("GET", "/suppliers?page=0&page_size=500", who="staff")
@@ -418,11 +456,18 @@ def script(s: Session):
     ]
     for i, it in enumerate(items):
         yield f"item.create{i}", c("POST", "/items", who="manager", json=it)
+    yield "item.create.min_stock_zero", c(
+        "POST",
+        "/items",
+        who="manager",
+        json={"name": "Băng keo", "sku": "TAPE0", "unit": "cuộn", "price": 12000, "category": "Văn phòng phẩm", "min_stock": 0},
+    )
     yield "item.dup", c("POST", "/items", who="admin", json=items[0])
     yield "item.update_qty.forbidden_manager", c("PUT", "/items/3", who="manager", json={"quantity": 99})
     yield "item.update", c("PUT", "/items/3", who="admin", json={"category": "Thiết bị", "quantity": 7})
     yield "item.update.dupsku", c("PUT", "/items/3", who="admin", json={"sku": "A4"})
     yield "item.list", c("GET", "/items", who="staff")
+    yield "item.list.low_stock", c("GET", "/items?low_stock=true", who="staff")
     yield "item.list.filters", c(
         "GET", "/items?q=b&category=Văn phòng phẩm&low_stock=true&sort=name_desc&page=1&page_size=10", who="staff"
     )
@@ -451,6 +496,11 @@ def script(s: Session):
     )
     yield "warehouse.update.dupcode", c(
         "PUT", "/warehouses/2", who="admin", json={"code": "K1"}, headers={"X-Passkey": "246810"}
+    )
+    yield "warehouse.create.blank_name", c("POST", "/warehouses", who="admin", json={"name": "   ", "code": "KB"})
+    yield "warehouse.create.blank_code", c("POST", "/warehouses", who="admin", json={"name": "Kho Blank", "code": "   "})
+    yield "warehouse.update.blank_code", c(
+        "PUT", "/warehouses/2", who="admin", json={"code": "   "}, headers={"X-Passkey": "246810"}
     )
 
     # ---- stock in/out ----
@@ -557,6 +607,27 @@ def script(s: Session):
             "items": [{"item_id": "1", "item_code": "BB01", "item_name": "Bút", "quantity": 5, "unit": "cây", "sell_price": 5100}],
         },
     )
+    yield "stockout.transfer_no_price", c(
+        "POST",
+        "/stock/out",
+        who="staff",
+        json={
+            **base,
+            "recipient": "Kho 2",
+            "purpose": "Chuyển kho",
+            "items": [{"item_id": "1", "item_code": "BB01", "item_name": "Bút", "quantity": 2, "unit": "cây"}],
+        },
+    )
+    yield "stockin.too_many_items_422", c(
+        "POST",
+        "/stock/in",
+        who="staff",
+        json={
+            **base,
+            "supplier": "NCC A",
+            "items": [{"item_id": "4", "item_code": "LCD", "item_name": "LCD", "quantity": 1, "unit": "cái"}] * 201,
+        },
+    )
     yield "stockin.list", c("GET", "/stock/in", who="staff")
     yield "stockin.list.filters", c(
         "GET", "/stock/in?q=lô&warehouse_code=K1&date_from=2026-03-01&date_to=2026-03-10&page=1", who="staff"
@@ -600,6 +671,12 @@ def script(s: Session):
     yield "tx.create.forbidden_staff", c("POST", "/stock/transactions", who="staff", json={"type": "in", "item_id": 4, "quantity": 1})
     yield "tx.create.forbidden_manager", c("POST", "/stock/transactions", who="manager", json={"type": "in", "item_id": 4, "quantity": 1})
     yield "tx.create", c("POST", "/stock/transactions", who="admin", json={"type": "in", "item_id": 4, "quantity": 3, "note": "manual"})
+    yield "tx.create.zero_min_wh", c(
+        "POST",
+        "/stock/transactions",
+        who="admin",
+        json={"type": "in", "item_id": 5, "quantity": 2, "warehouse_code": "K1", "note": "manual zero min"},
+    )
     yield "tx.create.out_insufficient", c("POST", "/stock/transactions", who="admin", json={"type": "out", "item_id": 4, "quantity": 30})
     yield "tx.create.badtype", c("POST", "/stock/transactions", who="admin", json={"type": "x", "item_id": 4, "quantity": 1})
     yield "tx.create.404", c("POST", "/stock/transactions", who="admin", json={"type": "x", "item_id": 404, "quantity": 1})
@@ -641,6 +718,7 @@ def script(s: Session):
 
     # ---- preferences & bot chat ----
     yield "prefs.get", c("GET", "/user/preferences", who="staff")
+    yield "prefs.get.again", c("GET", "/user/preferences", who="staff")
     yield "prefs.put", c(
         "PUT",
         "/user/preferences",
@@ -703,6 +781,7 @@ def script(s: Session):
     yield "rt.pending.admin", c("GET", "/rt/conversations/pending", who="admin")
     yield "rt.lookup", c("GET", "/rt/users/lookup?email=Admin@Example.com", who="staff")
     yield "rt.lookup.404", c("GET", "/rt/users/lookup?email=no@example.com", who="staff")
+    yield "rt.lookup.unverified_404", c("GET", "/rt/users/lookup?email=pending@example.com", who="staff")
     yield "rt.lookup.422", c("GET", "/rt/users/lookup?email=bad", who="staff")
 
     # Upload real rt_files for both staff (owned) and admin (foreign to staff)
@@ -865,6 +944,30 @@ def ws_script(s: Session, ws_url):
         out.append(("rest.reject.accepted_403", s.call("POST", f"/rt/conversations/{conv}/reject", who="admin", json={"delete_history": True})))
         out.append(("rest.list.after_reject", s.call("GET", "/rt/conversations", who="staff")))
 
+        # Active WebSocket session must be evicted with 4401 when the user logs out
+        async with websockets.connect(f"{ws_url}?token={s.tokens['staff']}") as rev_sock:
+            await rev_sock.send(json.dumps({"type": "client:hello", "reqId": "r-rev-0", "data": {}}))
+            await recv_all(rev_sock, 0.4)
+            out.append(("ws.logout_trigger", s.call("POST", "/auth/logout", who="staff")))
+            close_code = None
+            try:
+                for _ in range(10):
+                    try:
+                        raw_msg = await asyncio.wait_for(rev_sock.recv(), 0.3)
+                        parsed = json.loads(raw_msg)
+                        if parsed.get("type") == "ping":
+                            continue
+                    except (asyncio.TimeoutError, TimeoutError):
+                        await rev_sock.send(json.dumps({"type": "client:hello", "reqId": "r-rev-1", "data": {}}))
+            except websockets.exceptions.ConnectionClosed as exc:
+                close_code = exc.code
+            out.append(("ws.revoked_after_logout", f"closed:{close_code}"))
+
+        st_r, body_r, h_r = s.call("POST", "/auth/login", json={"username_or_email": "staff", "password": "staff123"})
+        if st_r == 200:
+            s.tokens["staff"] = body_r["access_token"]
+        out.append(("ws.staff_relogin", (st_r, body_r, h_r)))
+
     asyncio.run(run())
     return out
 
@@ -885,6 +988,9 @@ def tail(s: Session):
     yield "export.excel", c("POST", "/export/excel", who="staff", json=voucher)
     yield "export.pdf", c("POST", "/export/pdf", who="staff", json={**voucher, "voucher_type": "PX"})
     yield "export.too_many", c("POST", "/export/excel", who="staff", json={**voucher, "items": voucher["items"] * 19})
+    yield "export.pdf.too_many", c(
+        "POST", "/export/pdf", who="staff", json={**voucher, "voucher_type": "PX", "items": voucher["items"] * 19}
+    )
     yield "export.422", c("POST", "/export/pdf", who="staff", json={"voucher_type": "PN"})
     yield "ai.no_key", c("POST", "/ai/chat", who="staff", json={"prompt": "hi"})
     yield "ai.md.no_key", c("POST", "/ai/chat-md", who="staff", json={"prompt": "hi"})

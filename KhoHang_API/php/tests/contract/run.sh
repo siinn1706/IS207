@@ -17,6 +17,9 @@ if [ "${#JWT_SECRET}" -lt 32 ]; then
   exit 1
 fi
 
+echo "--- python cli & sqlite invariants ---"
+"$PY" "$HERE/test_python_invariants.py"
+
 rm -rf "$WORK/py" "$WORK/php" "$WORK/rollback"
 mkdir -p "$WORK/py/data" "$WORK/php" "$WORK/php/cache" "$WORK/rollback/data"
 "$PY" "$HERE/seed_fixture.py" "$WORK/py/data/data.db" >/dev/null
