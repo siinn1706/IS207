@@ -11,7 +11,7 @@ import { useChatStore, Message } from "../../state/chat_store";
 import { useAuthStore } from "../../state/auth_store";
 import { useChatSync } from "../../hooks/useChatSync";
 import { apiChat, apiUploadChatbotFile } from "../../app/api_client";
-import { isImageMimeType, type Attachment, type UploadProgress } from "../../types/attachment";
+import { ALLOWED_CHATBOT_FILE_EXTS, isImageMimeType, type Attachment, type UploadProgress } from "../../types/attachment";
 import { showError } from "../../utils/toast";
 import Icon from "../ui/Icon";
 
@@ -437,7 +437,7 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
           )}
           
           <div className="flex items-center gap-3 p-4">
-            <AttachmentPicker onFilesSelected={handleFilesSelected} />
+            <AttachmentPicker onFilesSelected={handleFilesSelected} allowedExts={ALLOWED_CHATBOT_FILE_EXTS} />
             <button className={`p-2.5 rounded-full transition-all duration-150 hover:scale-105 ${
               isDarkMode ? "text-zinc-400 hover:bg-zinc-800/50" : "text-gray-600 hover:bg-gray-200/50"
             }`} title="Ghi âm" style={{ display: 'none' }}><Icon name="microphone" size="md" /></button>

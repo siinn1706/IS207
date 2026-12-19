@@ -44,7 +44,7 @@ export interface VoucherExportData {
 // HELPER FUNCTIONS
 // ============================================
 
-function sanitizeFilename(rawName: string, fallback: string): string {
+export function sanitizeFilename(rawName: string, fallback: string): string {
   const base = rawName.split(/[\\/]/).pop() || '';
   const cleaned = base
     .replace(/[\x00-\x1f<>:"|?*]/g, '')
@@ -53,7 +53,7 @@ function sanitizeFilename(rawName: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-function extractFilename(contentDisposition: string | null, defaultName: string): string {
+export function extractFilename(contentDisposition: string | null, defaultName: string): string {
   const safeDefault = sanitizeFilename(defaultName, 'voucher');
   if (!contentDisposition) return safeDefault;
 
@@ -87,7 +87,48 @@ function triggerBrowserDownload(arrayBuffer: ArrayBuffer, filename: string, mime
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+}
+
+export interface SaveBinaryFileOptions {
+  dialogTitle?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+  successToastPrefix?: string;
+}
+
+export async function saveBinaryFile(
+  arrayBuffer: ArrayBuffer,
+  suggestedFilename: string,
+  mimeType: string,
+  options: SaveBinaryFileOptions = {}
+): Promise<boolean> {
+  const safeName = sanitizeFilename(suggestedFilename, 'download');
+  const dialogTitle = options.dialogTitle || 'Lưu tệp';
+
+  if (isTauriEnvironment()) {
+    const [{ save }, { writeFile }] = await Promise.all([
+      import('@tauri-apps/plugin-dialog'),
+      import('@tauri-apps/plugin-fs'),
+    ]);
+
+    const filePath = await save({
+      defaultPath: safeName,
+      ...(options.filters && options.filters.length > 0 ? { filters: options.filters } : {}),
+      title: dialogTitle,
+    });
+
+    if (!filePath) {
+      return false;
+    }
+
+    await writeFile(filePath, new Uint8Array(arrayBuffer));
+    showToast.success(`${options.successToastPrefix || 'Đã lưu file thành công'}: ${filePath}`);
+    return true;
+  }
+
+  triggerBrowserDownload(arrayBuffer, safeName, mimeType);
+  showToast.success(`Đã tải xuống file: ${safeName}`);
+  return true;
 }
 
 async function saveExportedFile(
@@ -98,30 +139,11 @@ async function saveExportedFile(
   extension: string,
   dialogTitle: string
 ): Promise<boolean> {
-  if (isTauriEnvironment()) {
-    const [{ save }, { writeFile }] = await Promise.all([
-      import('@tauri-apps/plugin-dialog'),
-      import('@tauri-apps/plugin-fs'),
-    ]);
-
-    const filePath = await save({
-      defaultPath: suggestedFilename,
-      filters: [{ name: filterName, extensions: [extension] }],
-      title: dialogTitle,
-    });
-
-    if (!filePath) {
-      return false;
-    }
-
-    await writeFile(filePath, new Uint8Array(arrayBuffer));
-    showToast.success(`Đã xuất file thành công: ${filePath}`);
-    return true;
-  }
-
-  triggerBrowserDownload(arrayBuffer, suggestedFilename, mimeType);
-  showToast.success(`Đã tải xuống file: ${suggestedFilename}`);
-  return true;
+  return saveBinaryFile(arrayBuffer, suggestedFilename, mimeType, {
+    dialogTitle,
+    filters: [{ name: filterName, extensions: [extension] }],
+    successToastPrefix: 'Đã xuất file thành công',
+  });
 }
 
 // ============================================

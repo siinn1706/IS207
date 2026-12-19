@@ -13,24 +13,32 @@ import { formatFileSize } from "../../types/attachment";
 import { resolveMediaUrl, resolveDownloadUrl, sanitizeExternalUrl } from "../../utils/mediaUrl";
 import { showToast } from "../../utils/toast";
 import { apiFetchRaw, BASE_URL, isBackendOrigin, throwApiError } from "../../app/api_client";
+import { extractFilename, sanitizeFilename, saveBinaryFile } from "../../app/exportApi";
 
 async function downloadAttachmentWithAuth(attachment: Attachment): Promise<void> {
   const fileName = attachment.name || 'download';
-  const parsedUrl = new URL(attachment.url, BASE_URL);
-  const pathSegments = parsedUrl.pathname.split('/').filter(Boolean);
-  const uploadsIdx = pathSegments.indexOf('uploads');
-  const folder =
-    uploadsIdx >= 0 ? pathSegments[uploadsIdx + 1] : pathSegments[pathSegments.length - 2];
-  const file =
-    uploadsIdx >= 0 ? pathSegments[uploadsIdx + 2] : pathSegments[pathSegments.length - 1];
+  let downloadUrl: string | null = null;
+  try {
+    const resolvedSource = resolveMediaUrl(attachment.url);
+    if (resolvedSource && isBackendOrigin(resolvedSource)) {
+      const parsedUrl = new URL(resolvedSource);
+      const pathSegments = parsedUrl.pathname.split('/').filter(Boolean);
+      const uploadsIdx = pathSegments.indexOf('uploads');
+      const folder =
+        uploadsIdx >= 0 ? pathSegments[uploadsIdx + 1] : pathSegments[pathSegments.length - 2];
+      const file =
+        uploadsIdx >= 0 ? pathSegments[uploadsIdx + 2] : pathSegments[pathSegments.length - 1];
+      downloadUrl =
+        folder && file
+          ? `${BASE_URL}/download/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`
+          : resolveDownloadUrl(attachment.url);
+    }
+  } catch {
+    downloadUrl = null;
+  }
 
-  const downloadUrl =
-    folder && file
-      ? `${BASE_URL}/download/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`
-      : resolveDownloadUrl(attachment.url);
-
-  if (!downloadUrl) {
-    throw new Error(`URL tải xuống không hợp lệ cho ${fileName}`);
+  if (!downloadUrl || !isBackendOrigin(downloadUrl)) {
+    throw new Error('Chỉ hỗ trợ tải tệp đính kèm từ máy chủ hệ thống');
   }
 
   const res = await apiFetchRaw(downloadUrl);
@@ -38,19 +46,16 @@ async function downloadAttachmentWithAuth(attachment: Attachment): Promise<void>
     await throwApiError(res, `Không thể tải xuống ${fileName}`);
   }
 
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  try {
-    const link = document.createElement('a');
-    link.href = objectUrl;
-    link.download = fileName;
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-  }
+  const preferredName = attachment.name?.trim() ? sanitizeFilename(attachment.name.trim(), '') : '';
+  const resolvedName =
+    preferredName || extractFilename(res.headers.get('Content-Disposition'), 'download');
+  const buf = await res.arrayBuffer();
+  await saveBinaryFile(
+    buf,
+    resolvedName,
+    res.headers.get('Content-Type') || attachment.mime_type || 'application/octet-stream',
+    { dialogTitle: 'Lưu tệp đính kèm' }
+  );
 }
 
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "😡"];

@@ -10,7 +10,7 @@ import { useRTChatStore, MessageUI } from "../../state/rt_chat_store";
 import { useAuthStore } from "../../state/auth_store";
 import { rtWSClient } from "../../services/rt_ws_client";
 import { AttachmentPicker, AttachmentPreview } from "../chat/AttachmentPicker";
-import { isImageMimeType, type Attachment, type UploadProgress } from "../../types/attachment";
+import { ALLOWED_RT_FILE_EXTS, isImageMimeType, type Attachment, type UploadProgress } from "../../types/attachment";
 import { showError } from "../../utils/toast";
 import { isNearBottom } from "../../utils/chatHelpers";
 import ChatBackground from "../chat/ChatBackground";
@@ -532,7 +532,7 @@ export default function RealtimeChatRoom({ conversationId, sidebarCollapsed, onE
         )}
         
         <div className="flex items-center gap-3 p-4">
-          <AttachmentPicker onFilesSelected={handleFilesSelected} />
+          <AttachmentPicker onFilesSelected={handleFilesSelected} allowedExts={ALLOWED_RT_FILE_EXTS} />
           <input
             ref={inputRef}
             type="text"
