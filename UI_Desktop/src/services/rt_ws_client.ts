@@ -5,7 +5,6 @@
  */
 
 import { useAuthStore } from '../state/auth_store';
-import { BASE_URL } from '../app/api_client';
 
 /**
  * Backend PHP chạy WebSocket (Workerman) ở tiến trình/cổng riêng (mặc định 8001),
@@ -17,7 +16,8 @@ function resolveWsEndpoint(): string {
   if (explicit) {
     base = explicit.replace(/\/+$/, '');
   } else {
-    const url = new URL(BASE_URL);
+    const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000';
+    const url = new URL(apiBase);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.port = import.meta.env.VITE_WS_PORT ?? '8001';
     base = url.origin;
