@@ -172,12 +172,9 @@ class CoreController
             Http::fail(500, config('app.debug') ? 'Error uploading avatar: '.$e->getMessage() : 'Error uploading avatar');
         }
 
-        if ($oldUrl) {
-            $old = realpath(config('khohang.data_dir').'/'.ltrim($oldUrl, '/'));
-            $base = realpath(config('khohang.uploads_dir').'/chatbot');
-            if ($old && $base && dirname($old) === $base && is_file($old) && $old !== realpath($target)) {
-                @unlink($old);
-            }
+        if ($oldUrl && $oldUrl !== $url) {
+            $refs = DB::table('chatbot_config')->where('avatar_url', $oldUrl)->count();
+            Images::safeUnlinkUpload($oldUrl, 'chatbot', '/^chatbot_avatar_[0-9a-f]{32}\.(?:webp|png|jpe?g|gif)$/i', $refs);
         }
 
         return Http::json(['success' => true, 'avatar_url' => $url, 'message' => 'Chatbot avatar updated successfully']);

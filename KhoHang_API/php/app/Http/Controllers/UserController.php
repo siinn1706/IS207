@@ -11,6 +11,7 @@ use App\Support\Validate;
 use App\Support\ValidationFailed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\RateLimiter;
 
 /** user_routes.py (/users/*), /user/preferences and bot chat history (/chat/messages). */
 class UserController
@@ -19,7 +20,14 @@ class UserController
 
     public function search(Request $r)
     {
-        Auth::user($r);
+        $cu = Auth::user($r);
+        $rateKey = 'users-search:'.$cu['id'];
+        if (RateLimiter::tooManyAttempts($rateKey, 30)) {
+            $wait = max(1, RateLimiter::availableIn($rateKey));
+            Http::fail(429, "Too many attempts. Please wait $wait seconds", ['Retry-After' => (string) $wait]);
+        }
+        RateLimiter::hit($rateKey, 60);
+
         $q = Validate::query($r, [
             'search' => ['?str', 'default' => null, 'min' => 1],
             'limit' => ['int', 'default' => 10, 'ge' => 1, 'le' => 50],
@@ -70,14 +78,21 @@ class UserController
             'display_name' => ['?str', 'default' => null, 'min' => 1, 'max' => 100],
             'avatar_url' => ['?str', 'default' => null],
         ]);
+        if ($d['avatar_url'] !== null && ! preg_match('#^https?://#i', $d['avatar_url'])) {
+            Http::fail(400, 'Invalid avatar_url: only http(s) URLs are allowed');
+        }
         $user = DB::table('users')->find($cu['id']);
         if (! $user) {
             Http::fail(404, 'User not found');
         }
+        $oldAvatar = $user->avatar_url;
         $update = array_filter($d, fn ($v) => $v !== null);
         if ($update) {
             DB::table('users')->where('id', $user->id)->update($update + ['updated_at' => Legacy::now()]);
             $user = DB::table('users')->find($user->id);
+            if (array_key_exists('avatar_url', $update) && $oldAvatar !== $user->avatar_url) {
+                self::deleteOwnAvatarFile($oldAvatar);
+            }
         }
 
         return Http::json([
@@ -148,22 +163,21 @@ class UserController
 
     private static function deleteOwnAvatarFile(?string $url): void
     {
-        if ($url && str_starts_with($url, '/uploads/avatars/')) {
-            $name = basename($url);
-            $path = config('khohang.uploads_dir').'/avatars/'.$name;
-            if ($name !== '' && is_file($path)) {
-                @unlink($path);
-            }
+        if (! $url) {
+            return;
         }
+        $refs = DB::table('users')->where('avatar_url', $url)->count();
+        Images::safeUnlinkUpload($url, 'avatars', '/^[0-9a-f-]{36}\.webp$/i', $refs);
     }
 
     public function deleteAvatar(Request $r)
     {
         $user = self::current($r);
+        $oldUrl = $user->avatar_url;
+        DB::table('users')->where('id', $user->id)->update(['avatar_url' => null, 'updated_at' => Legacy::now()]);
         // FastAPI resolved this path against the process CWD and never found the
         // file; the PHP port deletes the real file under data/uploads/avatars.
-        self::deleteOwnAvatarFile($user->avatar_url);
-        DB::table('users')->where('id', $user->id)->update(['avatar_url' => null, 'updated_at' => Legacy::now()]);
+        self::deleteOwnAvatarFile($oldUrl);
 
         return Http::json(['message' => 'Avatar deleted successfully']);
     }
@@ -265,6 +279,11 @@ class UserController
         self::guard($m['conversation_id'], $user);
         $existing = DB::table('chat_messages')->find($m['id']);
         if ($existing) {
+            self::guard($existing->conversation_id, $user);
+            if ($existing->conversation_id !== $m['conversation_id']) {
+                Http::fail(409, 'Message id already exists in another conversation');
+            }
+
             return Http::json(S::chatMessage($existing), 201);
         }
         $now = Legacy::now();

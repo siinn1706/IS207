@@ -49,4 +49,32 @@ class Images
             throw new \RuntimeException('WebP encoding failed');
         }
     }
+
+    /** Safely unlink a local uploaded file only when path, filename pattern, and refCount == 0 match. */
+    public static function safeUnlinkUpload(?string $url, string $folder, string $namePattern, int $refCount = 0): void
+    {
+        if (! $url || $refCount > 0) {
+            return;
+        }
+        $prefix = "/uploads/$folder/";
+        if (! str_starts_with($url, $prefix)) {
+            return;
+        }
+        $name = substr($url, strlen($prefix));
+        if ($name === '' || str_contains($name, '/') || str_contains($name, '\\') || ! preg_match($namePattern, $name)) {
+            return;
+        }
+        $base = realpath(config('khohang.uploads_dir').'/'.$folder);
+        if ($base === false) {
+            return;
+        }
+        $target = $base.DIRECTORY_SEPARATOR.$name;
+        if (is_link($target)) {
+            return;
+        }
+        $full = realpath($target);
+        if ($full !== false && dirname($full) === $base && is_file($full)) {
+            @unlink($full);
+        }
+    }
 }
