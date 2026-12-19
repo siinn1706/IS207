@@ -627,7 +627,8 @@ class RtServer
             DB::transaction(function () use ($mid, $cid, $uid, $clientId, $content, $contentType, $attachments, $replyTo, $now, $memberIds) {
                 DB::table('rt_messages')->insert([
                     'id' => $mid, 'conversation_id' => $cid, 'sender_id' => $uid, 'client_message_id' => $clientId,
-                    'content' => $content, 'content_type' => $contentType, 'attachments_json' => Legacy::toJson($attachments),
+                    'content' => $content, 'content_type' => $contentType,
+                    'attachments_json' => $attachments === null ? null : Legacy::toJson($attachments),
                     'reply_to_id' => $replyTo, 'created_at' => $now,
                 ]);
                 if ($memberIds) {

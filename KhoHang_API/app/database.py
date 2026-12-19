@@ -399,7 +399,7 @@ class RTMessageModel(Base):
     client_message_id = Column(String, nullable=False)  # For idempotency
     content = Column(Text, nullable=False)
     content_type = Column(String, default="text")  # 'text', 'image', 'file', 'system'
-    attachments_json = Column(JSON, nullable=True)
+    attachments_json = Column(JSON(none_as_null=True), nullable=True)
     reply_to_id = Column(String, ForeignKey("rt_messages.id"), nullable=True)  # Message being replied to
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
     edited_at = Column(DateTime, nullable=True)

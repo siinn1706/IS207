@@ -930,7 +930,7 @@ async def create_transaction(
         else:
             raise HTTPException(status_code=400, detail="Loại giao dịch phải là 'in' hoặc 'out'")
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         db_item.quantity = new_qty
         db_item.updated_at = now
 
@@ -1512,8 +1512,7 @@ def create_warehouse(
 
         db.add(db_warehouse)
         db.flush()
-        result = warehouse_model_to_schema(db_warehouse)
-    return result
+    return warehouse_model_to_schema(db_warehouse)
 
 
 @app.put("/warehouses/{warehouse_id}", response_model=schemas.Warehouse)
@@ -1571,10 +1570,9 @@ def update_warehouse(
                 synchronize_session=False,
             )
 
-        db_warehouse.updated_at = datetime.now(timezone.utc)
+        db_warehouse.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.flush()
-        result = warehouse_model_to_schema(db_warehouse)
-    return result
+    return warehouse_model_to_schema(db_warehouse)
 
 
 @app.delete("/warehouses/{warehouse_id}")
@@ -2242,28 +2240,27 @@ def update_user_preferences(
             prefs.dark_mode_pattern_size_px = dt.pattern_size_px
             prefs.dark_mode_pattern_tint = dt.pattern_tint
 
-        prefs.updated_at = datetime.now(timezone.utc)
+        prefs.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.flush()
-        result = schemas.UserPreferences(
-            id=prefs.id,
-            user_id=prefs.user_id,
-            accent_id=prefs.accent_id,
-            light_mode_theme=schemas.ChatThemeConfig(
-                gradient_id=prefs.light_mode_gradient_id,
-                pattern_id=prefs.light_mode_pattern_id,
-                pattern_opacity=prefs.light_mode_pattern_opacity,
-                pattern_size_px=prefs.light_mode_pattern_size_px,
-                pattern_tint=prefs.light_mode_pattern_tint,
-            ),
-            dark_mode_theme=schemas.ChatThemeConfig(
-                gradient_id=prefs.dark_mode_gradient_id,
-                pattern_id=prefs.dark_mode_pattern_id,
-                pattern_opacity=prefs.dark_mode_pattern_opacity,
-                pattern_size_px=prefs.dark_mode_pattern_size_px,
-                pattern_tint=prefs.dark_mode_pattern_tint,
-            ),
-            created_at=prefs.created_at,
-            updated_at=prefs.updated_at,
-        )
 
-    return result
+    return schemas.UserPreferences(
+        id=prefs.id,
+        user_id=prefs.user_id,
+        accent_id=prefs.accent_id,
+        light_mode_theme=schemas.ChatThemeConfig(
+            gradient_id=prefs.light_mode_gradient_id,
+            pattern_id=prefs.light_mode_pattern_id,
+            pattern_opacity=prefs.light_mode_pattern_opacity,
+            pattern_size_px=prefs.light_mode_pattern_size_px,
+            pattern_tint=prefs.light_mode_pattern_tint,
+        ),
+        dark_mode_theme=schemas.ChatThemeConfig(
+            gradient_id=prefs.dark_mode_gradient_id,
+            pattern_id=prefs.dark_mode_pattern_id,
+            pattern_opacity=prefs.dark_mode_pattern_opacity,
+            pattern_size_px=prefs.dark_mode_pattern_size_px,
+            pattern_tint=prefs.dark_mode_pattern_tint,
+        ),
+        created_at=prefs.created_at,
+        updated_at=prefs.updated_at,
+    )
