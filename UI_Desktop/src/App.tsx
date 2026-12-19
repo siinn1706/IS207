@@ -3,8 +3,8 @@
 import { useEffect } from 'react';
 import { BrowserRouter } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
-import { useUIStore } from './state/ui_store';
 import { useThemeStore } from './theme/themeStore';
+import { useAuthStore } from './state/auth_store';
 import { useCompanyStore } from './state/company_store';
 import { useThemeSync } from './hooks/useThemeSync';
 import { useAuthSync } from './hooks/useAuthSync';
@@ -15,11 +15,12 @@ import './styles/index.css';
 
 export default function App() {
   const { isDarkMode } = useThemeStore();
+  const isAuthenticated = useAuthStore((s) => Boolean(s.isAuthenticated && s.token && s.user));
   const { initialize } = useCompanyStore();
 
   // Sync theme preferences với server khi đăng nhập
   useThemeSync();
-  
+
   // Sync user data với server khi app khởi động
   useAuthSync();
 
@@ -32,10 +33,12 @@ export default function App() {
     }
   }, [isDarkMode]);
 
-  // Initialize company store from API
+  // Initialize company store from API only after authentication
   useEffect(() => {
-    initialize();
-  }, [initialize]);
+    if (isAuthenticated) {
+      initialize();
+    }
+  }, [isAuthenticated, initialize]);
 
   return (
     <ErrorBoundary>

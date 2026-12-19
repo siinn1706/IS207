@@ -176,20 +176,29 @@ export const useChatStore = create<ChatStore>()(
         set({ conversations: {} });
       },
       
-      // Load messages từ server (merge với local, server wins)
+      // Load messages từ server (merge với local, server wins while preserving local attachment metadata)
       loadFromServer: (conversationId, serverMessages) => {
         set((state) => {
           const localMessages = state.conversations[conversationId] || [];
-          
-          // Merge: server messages là primary source
-          const serverIds = new Set(serverMessages.map(m => m.id));
-          const uniqueLocalMsgs = localMessages.filter(m => !serverIds.has(m.id));
-          
-          // Gộp và sort theo thời gian
-          const merged = [...serverMessages, ...uniqueLocalMsgs].sort(
+          const localById = new Map<string, Message>(localMessages.map((m) => [m.id, m]));
+
+          const hydratedServer = serverMessages.map((srv) => {
+            const local = localById.get(srv.id);
+            if (!local) return srv;
+            return {
+              ...srv,
+              contentType: srv.contentType ?? local.contentType,
+              attachments: srv.attachments && srv.attachments.length > 0 ? srv.attachments : local.attachments,
+            };
+          });
+
+          const serverIds = new Set(hydratedServer.map((m) => m.id));
+          const uniqueLocalMsgs = localMessages.filter((m) => !serverIds.has(m.id));
+
+          const merged = [...hydratedServer, ...uniqueLocalMsgs].sort(
             (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
           );
-          
+
           return {
             conversations: {
               ...state.conversations,

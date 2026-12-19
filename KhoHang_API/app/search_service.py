@@ -2,7 +2,7 @@
 
 from typing import Optional, Any
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from .database import ItemModel, SupplierModel, StockInRecordModel, StockOutRecordModel
@@ -20,12 +20,25 @@ def paginate_query(query: Any, page: Optional[int], page_size: Optional[int], ma
     return list(items), int(total), int(page), int(page_size), True
 
 
-def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[str, object]]]:
-    pattern = f"%{q}%"
+def _escape_like(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
+
+def unicode_ilike(column: Any, term: str) -> Any:
+    """Case-insensitive LIKE supporting Unicode diacritics via SQLite UNICODE_LOWER UDF."""
+    return func.unicode_lower(column).like(_escape_like(term.lower()), escape="\\")
+
+
+def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[str, object]]]:
     items = (
         db.query(ItemModel)
-        .filter(or_(ItemModel.name.ilike(pattern), ItemModel.sku.ilike(pattern)))
+        .filter(
+            or_(
+                unicode_ilike(ItemModel.name, q),
+                unicode_ilike(ItemModel.sku, q),
+            )
+        )
         .order_by(ItemModel.updated_at.desc())
         .limit(limit)
         .all()
@@ -34,9 +47,9 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
         db.query(SupplierModel)
         .filter(
             or_(
-                SupplierModel.name.ilike(pattern),
-                SupplierModel.phone.ilike(pattern),
-                SupplierModel.tax_id.ilike(pattern),
+                unicode_ilike(SupplierModel.name, q),
+                unicode_ilike(SupplierModel.phone, q),
+                unicode_ilike(SupplierModel.tax_id, q),
             )
         )
         .order_by(SupplierModel.updated_at.desc())
@@ -46,11 +59,12 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
     stock_in = (
         db.query(StockInRecordModel)
         .filter(
+            or_(StockInRecordModel.status.is_(None), StockInRecordModel.status != "cancelled"),
             or_(
-                StockInRecordModel.id.ilike(pattern),
-                StockInRecordModel.supplier.ilike(pattern),
-                StockInRecordModel.note.ilike(pattern),
-            )
+                unicode_ilike(StockInRecordModel.id, q),
+                unicode_ilike(StockInRecordModel.supplier, q),
+                unicode_ilike(StockInRecordModel.note, q),
+            ),
         )
         .order_by(StockInRecordModel.created_at.desc())
         .limit(limit)
@@ -59,11 +73,12 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
     stock_out = (
         db.query(StockOutRecordModel)
         .filter(
+            or_(StockOutRecordModel.status.is_(None), StockOutRecordModel.status != "cancelled"),
             or_(
-                StockOutRecordModel.id.ilike(pattern),
-                StockOutRecordModel.recipient.ilike(pattern),
-                StockOutRecordModel.note.ilike(pattern),
-            )
+                unicode_ilike(StockOutRecordModel.id, q),
+                unicode_ilike(StockOutRecordModel.recipient, q),
+                unicode_ilike(StockOutRecordModel.note, q),
+            ),
         )
         .order_by(StockOutRecordModel.created_at.desc())
         .limit(limit)

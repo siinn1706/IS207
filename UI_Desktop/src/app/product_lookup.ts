@@ -9,6 +9,8 @@
  */
 
 import { Item, apiGetItems } from './api_client';
+import { getSessionGeneration } from '../state/auth_store';
+import { rtWSClient } from '../services/rt_ws_client';
 
 // Interface cho kết quả tra cứu sản phẩm
 export interface ProductLookupResult {
@@ -17,12 +19,14 @@ export interface ProductLookupResult {
   sku: string;            // Mã SKU/barcode
   unit: string;           // Đơn vị tính (cố định theo sản phẩm)
   quantity: number;       // Số lượng tồn kho hiện tại
-  price: number;          // Giá nhập gần nhất
+  price: number;          // Giá bán niêm yết
+  purchase_price?: number | null; // Giá nhập mặc định
+  image_url?: string | null;      // Ảnh sản phẩm
   category: string;       // Danh mục
   supplier_id?: string;   // ID nhà cung cấp
-  expiry_date?: string;   // Hạn sử dụng (YYYY-MM-DD)
+  expiry_date?: string | null;   // Hạn sử dụng (YYYY-MM-DD)
   min_stock?: number;     // Mức tồn kho tối thiểu
-  description?: string;   // Mô tả sản phẩm
+  description?: string | null;   // Mô tả sản phẩm
 }
 
 // Cache danh sách sản phẩm để tránh gọi API nhiều lần
@@ -41,14 +45,19 @@ export async function getProductList(): Promise<Item[]> {
     return productCache;
   }
   
+  const gen = getSessionGeneration();
   try {
-    productCache = await apiGetItems();
-    cacheTimestamp = now;
+    const items = await apiGetItems();
+    if (gen !== getSessionGeneration()) {
+      return [];
+    }
+    productCache = items;
+    cacheTimestamp = Date.now();
     return productCache;
   } catch (error) {
     console.error('Lỗi khi tải danh sách sản phẩm:', error);
-    // Nếu có cache cũ, trả về cache cũ
-    if (productCache) return productCache;
+    // Nếu có cache cũ và vẫn cùng phiên, trả về cache cũ
+    if (gen === getSessionGeneration() && productCache) return productCache;
     throw error;
   }
 }
@@ -60,6 +69,11 @@ export function clearProductCache(): void {
   productCache = null;
   cacheTimestamp = 0;
 }
+
+// Xóa cache ngay khi máy chủ phát sự kiện thay đổi tồn kho realtime
+rtWSClient.on('inventory:updated', () => {
+  clearProductCache();
+});
 
 /**
  * Tra cứu sản phẩm theo mã SKU hoặc barcode
@@ -87,6 +101,8 @@ export async function lookupProductByCode(code: string): Promise<ProductLookupRe
         unit: found.unit,
         quantity: found.quantity,
         price: found.price,
+        purchase_price: found.purchase_price ?? null,
+        image_url: found.image_url ?? null,
         category: found.category,
         supplier_id: found.supplier_id ? String(found.supplier_id) : undefined,
         expiry_date: found.expiry_date,
@@ -145,6 +161,8 @@ export async function searchProducts(
         unit: p.unit,
         quantity: p.quantity,
         price: p.price,
+        purchase_price: p.purchase_price ?? null,
+        image_url: p.image_url ?? null,
         category: p.category,
         supplier_id: p.supplier_id ? String(p.supplier_id) : undefined,
         expiry_date: p.expiry_date,

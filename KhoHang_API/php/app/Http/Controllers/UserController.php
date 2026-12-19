@@ -6,11 +6,13 @@ use App\Support\Auth;
 use App\Support\Http;
 use App\Support\Images;
 use App\Support\Legacy;
+use App\Support\Realtime;
 use App\Support\Serializers as S;
 use App\Support\Validate;
 use App\Support\ValidationFailed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\RateLimiter;
 
 /** user_routes.py (/users/*), /user/preferences and bot chat history (/chat/messages). */
 class UserController
@@ -19,23 +21,127 @@ class UserController
 
     public function search(Request $r)
     {
-        Auth::user($r);
+        $cu = Auth::user($r);
+        $rateKey = 'users-search:'.$cu['id'];
+        if (RateLimiter::tooManyAttempts($rateKey, 30)) {
+            $wait = max(1, RateLimiter::availableIn($rateKey));
+            Http::fail(429, "Too many attempts. Please wait $wait seconds", ['Retry-After' => (string) $wait]);
+        }
+        RateLimiter::hit($rateKey, 60);
+
         $q = Validate::query($r, [
             'search' => ['?str', 'default' => null, 'min' => 1],
             'limit' => ['int', 'default' => 10, 'ge' => 1, 'le' => 50],
+            'all' => ['bool', 'default' => false],
         ]);
-        if (! $q['search']) {
-            return Http::json(['users' => []]);
+        $isAdmin = Auth::hasRole($cu['role'] ?? null, 'admin');
+        if ($q['all']) {
+            if (! $isAdmin) {
+                Http::fail(403, 'Chỉ admin mới được xem toàn bộ danh sách người dùng');
+            }
+            $query = DB::table('users')->where('is_verified', true);
+            if ($q['search'] !== null && $q['search'] !== '') {
+                $term = $q['search'];
+                $query->where(function ($w) use ($term) {
+                    Http::whereLike($w, 'email', $term);
+                    Http::orWhereLike($w, 'display_name', $term);
+                    Http::orWhereLike($w, 'username', $term);
+                });
+            }
+            $users = $query
+                ->orderBy('username')
+                ->limit($q['limit'])
+                ->get();
+        } else {
+            if (! $q['search']) {
+                return Http::json(['users' => []]);
+            }
+            $term = $q['search'];
+            $users = DB::table('users')
+                ->where('is_verified', true)
+                ->where(function ($w) use ($term) {
+                    Http::whereLike($w, 'email', $term);
+                    Http::orWhereLike($w, 'display_name', $term);
+                    Http::orWhereLike($w, 'username', $term);
+                })
+                ->limit($q['limit'])->get();
         }
-        $p = '%'.mb_strtolower($q['search']).'%';
-        $users = DB::table('users')
-            ->where(fn ($w) => $w->where('email', 'like', $p)->orWhere('display_name', 'like', $p)->orWhere('username', 'like', $p))
-            ->limit($q['limit'])->get();
 
-        return Http::json(['users' => $users->map(fn ($u) => [
-            'id' => $u->id, 'username' => $u->username, 'email' => $u->email,
-            'display_name' => $u->display_name, 'avatar_url' => $u->avatar_url,
-        ])->all()]);
+        return Http::json(['users' => $users->map(static function ($u) use ($isAdmin): array {
+            $row = [
+                'id' => $u->id,
+                'username' => $u->username,
+                'email' => $u->email,
+                'display_name' => $u->display_name,
+                'avatar_url' => $u->avatar_url,
+            ];
+            if ($isAdmin) {
+                $row['role'] = Auth::normalizeRole($u->role ?? null);
+                $row['is_verified'] = (bool) $u->is_verified;
+            }
+
+            return $row;
+        })->all()]);
+    }
+
+    public function updateRole(Request $r, string $userId)
+    {
+        Auth::passkey($r, 'admin');
+        [$d] = Validate::body($r, ['role' => 'str']);
+        $newRole = strtolower(trim($d['role']));
+        if (! in_array($newRole, ['staff', 'manager', 'admin'], true)) {
+            Http::fail(400, "Vai trò không hợp lệ (chỉ chấp nhận 'staff', 'manager', 'admin')");
+        }
+
+        $demoted = false;
+        $updated = DB::transaction(function () use ($userId, $newRole, &$demoted): object {
+            $target = DB::table('users')->find($userId);
+            if (! $target) {
+                Http::fail(404, 'User not found');
+            }
+            if (! $target->is_verified) {
+                Http::fail(400, 'Cannot change role of an unverified user');
+            }
+            $oldRole = Auth::normalizeRole($target->role ?? null);
+            if ($oldRole === 'admin' && $newRole !== 'admin') {
+                $adminCount = DB::table('users')
+                    ->whereRaw("LOWER(TRIM(role)) = 'admin'")
+                    ->where('is_verified', true)
+                    ->count();
+                if ($adminCount <= 1) {
+                    Http::fail(400, 'Không thể hạ quyền admin duy nhất cuối cùng');
+                }
+            }
+            $oldLevel = Auth::ROLE_LEVEL[$oldRole] ?? 0;
+            $newLevel = Auth::ROLE_LEVEL[$newRole] ?? 0;
+            $payload = [
+                'role' => $newRole,
+                'updated_at' => Legacy::now(),
+            ];
+            if ($newLevel < $oldLevel) {
+                $payload['token_version'] = DB::raw('COALESCE(token_version, 1) + 1');
+                $demoted = true;
+            }
+            DB::table('users')->where('id', $target->id)->update($payload);
+
+            return DB::table('users')->find($target->id);
+        });
+
+        if ($demoted) {
+            Realtime::kickUser((string) $updated->id);
+        }
+
+        return Http::json([
+            'message' => 'Role updated successfully',
+            'user' => [
+                'id' => $updated->id,
+                'username' => $updated->username,
+                'email' => $updated->email,
+                'display_name' => $updated->display_name,
+                'avatar_url' => $updated->avatar_url,
+                'role' => Auth::normalizeRole($updated->role ?? null),
+            ],
+        ]);
     }
 
     private static function current(Request $r): object
@@ -66,22 +172,26 @@ class UserController
             'display_name' => ['?str', 'default' => null, 'min' => 1, 'max' => 100],
             'avatar_url' => ['?str', 'default' => null],
         ]);
+        if ($d['avatar_url'] !== null && ! preg_match('#^https?://#i', $d['avatar_url'])) {
+            Http::fail(400, 'Invalid avatar_url: only http(s) URLs are allowed');
+        }
         $user = DB::table('users')->find($cu['id']);
         if (! $user) {
             Http::fail(404, 'User not found');
         }
+        $oldAvatar = $user->avatar_url;
         $update = array_filter($d, fn ($v) => $v !== null);
         if ($update) {
             DB::table('users')->where('id', $user->id)->update($update + ['updated_at' => Legacy::now()]);
             $user = DB::table('users')->find($user->id);
+            if (array_key_exists('avatar_url', $update) && $oldAvatar !== $user->avatar_url) {
+                self::deleteOwnAvatarFile($oldAvatar);
+            }
         }
 
         return Http::json([
             'message' => 'Profile updated successfully',
-            'user' => [
-                'id' => $user->id, 'username' => $user->username, 'email' => $user->email,
-                'display_name' => $user->display_name, 'avatar_url' => $user->avatar_url, 'role' => $user->role,
-            ],
+            'user' => AuthController::profile($user),
         ]);
     }
 
@@ -92,51 +202,73 @@ class UserController
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
         }
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'File too large. Max 10MB allowed.');
+            }
+            Http::fail(400, 'Invalid uploaded file.');
+        }
         $allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'];
         if (! in_array($file->getClientMimeType(), $allowed, true)) {
             Http::fail(400, 'Invalid file type. Only images are allowed.');
         }
-        $bytes = (string) file_get_contents($file->getRealPath());
-        if (strlen($bytes) > 10 * 1024 * 1024) {
-            Http::fail(400, 'File too large. Max 10MB allowed.');
-        }
-        $dir = config('khohang.uploads_dir').'/avatars';
-        @mkdir($dir, 0775, true);
-        $filename = Legacy::uuid4().'.webp';
-        try {
-            Images::toWebpAvatar($bytes, "$dir/$filename");
-        } catch (\Throwable $e) {
-            Http::fail(400, 'Failed to process image: '.$e->getMessage());
+        $size = (int) $file->getSize();
+        if ($size > 10 * 1024 * 1024) {
+            Http::fail(413, 'File too large. Max 10MB allowed.');
         }
         $user = DB::table('users')->find($cu['id']);
         if (! $user) {
             Http::fail(404, 'User not found');
         }
-        self::deleteOwnAvatarFile($user->avatar_url);
+        $realPath = $file->getRealPath();
+        if (! is_string($realPath) || ! is_file($realPath)) {
+            Http::fail(400, 'Invalid uploaded file.');
+        }
+        $bytes = (string) file_get_contents($realPath);
+        if (strlen($bytes) > 10 * 1024 * 1024) {
+            Http::fail(413, 'File too large. Max 10MB allowed.');
+        }
+        $dir = config('khohang.uploads_dir').'/avatars';
+        @mkdir($dir, 0775, true);
+        $filename = Legacy::uuid4().'.webp';
+        $target = "$dir/$filename";
+        try {
+            Images::toWebpAvatar($bytes, $target);
+        } catch (\Throwable $e) {
+            @unlink($target);
+            Http::fail(400, 'Failed to process image: '.$e->getMessage());
+        }
+        $oldUrl = $user->avatar_url;
         $url = "/uploads/avatars/$filename";
-        DB::table('users')->where('id', $user->id)->update(['avatar_url' => $url, 'updated_at' => Legacy::now()]);
+        try {
+            DB::table('users')->where('id', $user->id)->update(['avatar_url' => $url, 'updated_at' => Legacy::now()]);
+        } catch (\Throwable $e) {
+            @unlink($target);
+            throw $e;
+        }
+        self::deleteOwnAvatarFile($oldUrl);
 
         return Http::json(['message' => 'Avatar uploaded successfully', 'avatar_url' => $url]);
     }
 
     private static function deleteOwnAvatarFile(?string $url): void
     {
-        if ($url && str_starts_with($url, '/uploads/avatars/')) {
-            $name = basename($url);
-            $path = config('khohang.uploads_dir').'/avatars/'.$name;
-            if ($name !== '' && is_file($path)) {
-                @unlink($path);
-            }
+        if (! $url) {
+            return;
         }
+        $refs = DB::table('users')->where('avatar_url', $url)->count();
+        Images::safeUnlinkUpload($url, 'avatars', '/^[0-9a-f-]{36}\.webp$/i', $refs);
     }
 
     public function deleteAvatar(Request $r)
     {
         $user = self::current($r);
+        $oldUrl = $user->avatar_url;
+        DB::table('users')->where('id', $user->id)->update(['avatar_url' => null, 'updated_at' => Legacy::now()]);
         // FastAPI resolved this path against the process CWD and never found the
         // file; the PHP port deletes the real file under data/uploads/avatars.
-        self::deleteOwnAvatarFile($user->avatar_url);
-        DB::table('users')->where('id', $user->id)->update(['avatar_url' => null, 'updated_at' => Legacy::now()]);
+        self::deleteOwnAvatarFile($oldUrl);
 
         return Http::json(['message' => 'Avatar deleted successfully']);
     }
@@ -168,11 +300,8 @@ class UserController
     public function preferences(Request $r)
     {
         $cu = Auth::user($r);
+        DB::table('user_preferences')->insertOrIgnore(self::defaults($cu['id']));
         $p = DB::table('user_preferences')->where('user_id', $cu['id'])->first();
-        if (! $p) {
-            DB::table('user_preferences')->insert(self::defaults($cu['id']));
-            $p = DB::table('user_preferences')->where('user_id', $cu['id'])->first();
-        }
 
         return Http::json(S::preferences($p));
     }
@@ -185,9 +314,7 @@ class UserController
             'light_mode_theme' => ['?model', 'default' => null] + self::THEME,
             'dark_mode_theme' => ['?model', 'default' => null] + self::THEME,
         ]);
-        if (! DB::table('user_preferences')->where('user_id', $cu['id'])->exists()) {
-            DB::table('user_preferences')->insert(self::defaults($cu['id']));
-        }
+        DB::table('user_preferences')->insertOrIgnore(self::defaults($cu['id']));
         $update = [];
         if ($d['accent_id'] !== null) {
             $update['accent_id'] = $d['accent_id'];
@@ -238,6 +365,11 @@ class UserController
         self::guard($m['conversation_id'], $user);
         $existing = DB::table('chat_messages')->find($m['id']);
         if ($existing) {
+            self::guard($existing->conversation_id, $user);
+            if ($existing->conversation_id !== $m['conversation_id']) {
+                Http::fail(409, 'Message id already exists in another conversation');
+            }
+
             return Http::json(S::chatMessage($existing), 201);
         }
         $now = Legacy::now();

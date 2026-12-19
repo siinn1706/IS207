@@ -13,8 +13,11 @@ export const MAX_FILE_SIZE = 10 * 1024 * 1024;
 
 export const ALLOWED_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
 
-export const ALLOWED_FILE_EXTS = [
-  ...ALLOWED_IMAGE_EXTS,
+export const ALLOWED_RT_FILE_EXTS = [
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
   'pdf',
   'doc',
   'docx',
@@ -22,8 +25,15 @@ export const ALLOWED_FILE_EXTS = [
   'xlsx',
   'txt',
   'zip',
+];
+
+export const ALLOWED_CHATBOT_FILE_EXTS = [
+  ...ALLOWED_RT_FILE_EXTS,
+  'webp',
   'rar',
 ];
+
+export const ALLOWED_FILE_EXTS = ALLOWED_CHATBOT_FILE_EXTS;
 
 export function isImageMimeType(mimeType: string): boolean {
   return mimeType.startsWith('image/');
@@ -34,9 +44,12 @@ export function getFileExtension(filename: string): string {
   return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
 }
 
-export function isAllowedFileType(filename: string): boolean {
+export function isAllowedFileType(
+  filename: string,
+  allowedExts: readonly string[] = ALLOWED_CHATBOT_FILE_EXTS
+): boolean {
   const ext = getFileExtension(filename);
-  return ALLOWED_FILE_EXTS.includes(ext);
+  return allowedExts.includes(ext);
 }
 
 export function formatFileSize(bytes: number): string {

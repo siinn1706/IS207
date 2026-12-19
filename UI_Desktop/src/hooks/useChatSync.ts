@@ -5,7 +5,7 @@
 
 import { useEffect, useCallback, useRef } from 'react';
 import { useChatStore, type Message, type ReplyInfo, type MessageReaction } from '../state/chat_store';
-import { useAuthStore } from '../state/auth_store';
+import { useAuthStore, getSessionGeneration } from '../state/auth_store';
 import {
   apiCreateChatMessage,
   apiUpdateMessageReactions,
@@ -76,26 +76,40 @@ export function useChatSync({ conversationId, enabled = true }: UseChatSyncOptio
   const { loadFromServer } = useChatStore();
   
   const isAuthenticated = Boolean(user && token);
-  const loadedRef = useRef(false);
+  const loadedConversationIdRef = useRef<string | null>(null);
 
-  // Load messages từ server khi mount
+  // Load messages từ server khi đổi hội thoại hoặc đổi tài khoản
   useEffect(() => {
-    if (!enabled || !isAuthenticated || loadedRef.current) return;
-    
+    if (!enabled || !isAuthenticated) {
+      loadedConversationIdRef.current = null;
+      return;
+    }
+
+    const loadKey = `${user?.id || ''}:${conversationId}`;
+    if (loadedConversationIdRef.current === loadKey) return;
+
+    let cancelled = false;
+    const gen = getSessionGeneration();
+
     const load = async () => {
       try {
         const serverMessages = await apiGetChatMessages(conversationId);
+        if (cancelled || gen !== getSessionGeneration()) return;
         const messages = serverMessages.map(fromApiMessage);
         loadFromServer(conversationId, messages);
-        loadedRef.current = true;
-        console.log(`[ChatSync] Loaded ${messages.length} messages from server`);
+        loadedConversationIdRef.current = loadKey;
       } catch (error) {
-        console.warn('[ChatSync] Failed to load messages:', error);
+        if (!cancelled) {
+          console.warn('[ChatSync] Failed to load messages:', error);
+        }
       }
     };
-    
+
     load();
-  }, [conversationId, enabled, isAuthenticated, loadFromServer]);
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, enabled, isAuthenticated, user?.id, loadFromServer]);
   
   // Function để save message lên server (gọi sau khi addMessage)
   const saveMessage = useCallback(async (message: Message) => {

@@ -21,6 +21,16 @@ class Serializers
         ];
     }
 
+    private static function dateOnly(?string $value): ?string
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        $dt = Legacy::parse($value) ?? Legacy::fromIso($value);
+
+        return $dt ? $dt->format('Y-m-d') : substr($value, 0, 10);
+    }
+
     /**
      * schemas.Item had no `quantity`, so FastAPI silently dropped it even though the
      * items pages display it. Added (additive change) so stock levels show up.
@@ -34,9 +44,13 @@ class Serializers
             'price' => (float) $m->price,
             'category' => $m->category,
             'supplier_id' => $m->supplier_id === null ? null : (int) $m->supplier_id,
-            'min_stock' => (int) ($m->min_stock ?: 10),
+            'min_stock' => $m->min_stock !== null ? (int) $m->min_stock : 10,
             'id' => (int) $m->id,
             'quantity' => (int) ($m->quantity ?? 0),
+            'description' => (string) ($m->description ?? ''),
+            'expiry_date' => self::dateOnly($m->expiry_date ?? null),
+            'purchase_price' => isset($m->purchase_price) ? (float) $m->purchase_price : null,
+            'image_url' => ! empty($m->image_url) ? (string) $m->image_url : null,
         ];
     }
 
@@ -138,7 +152,9 @@ class Serializers
                 'item_name' => (string) $i['item_name'],
                 'quantity' => (int) $i['quantity'],
                 'unit' => (string) $i['unit'],
-                'sell_price' => isset($i['sell_price']) ? (float) $i['sell_price'] : null,
+                'sell_price' => isset($i['sell_price'])
+                    ? (float) $i['sell_price']
+                    : (isset($i['price']) ? (float) $i['price'] : null),
             ], $items),
             'total_quantity' => (int) ($m->total_quantity ?: 0),
             'total_amount' => $m->total_amount === null ? null : (float) $m->total_amount,

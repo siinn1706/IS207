@@ -7,7 +7,7 @@ import { useRTChatStore } from "../../state/rt_chat_store";
 import { useAuthStore } from "../../state/auth_store";
 import { useChatStore } from "../../state/chat_store";
 import Icon from "../ui/Icon";
-import { BASE_URL } from "../../app/api_client";
+import { apiFetch, BASE_URL } from "../../app/api_client";
 import { resolveMediaUrl, getInitials } from "../../utils/mediaUrl";
 
 type MinimizedChat = {
@@ -38,20 +38,20 @@ export default function ChatWidget() {
 
   // Load bot avatar từ API
   useEffect(() => {
-    console.log('🔵 ChatWidget: Loading bot avatar...');
-    fetch(`${BASE_URL}/api/chatbot/config`)
-      .then(res => res.json())
-      .then(data => {
-        console.log('🔵 ChatWidget: Bot config loaded:', data);
-        if (data.avatar_url) {
-          const avatarUrl = data.avatar_url.startsWith('http') 
-            ? data.avatar_url 
-            : `${BASE_URL}${data.avatar_url}`;
-          console.log('🔵 ChatWidget: Bot avatar URL:', avatarUrl);
+    let cancelled = false;
+    apiFetch(`${BASE_URL}/api/chatbot/config`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.avatar_url) return;
+        const avatarUrl = resolveMediaUrl(data.avatar_url);
+        if (avatarUrl) {
           setBotAvatar(avatarUrl);
         }
       })
-      .catch(err => console.error('❌ Error loading bot avatar:', err));
+      .catch((err) => console.error('Error loading bot avatar:', err));
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Mapping tên conversation với dynamic bot ID

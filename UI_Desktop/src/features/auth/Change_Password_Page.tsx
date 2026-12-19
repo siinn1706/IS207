@@ -7,12 +7,14 @@
 import { useState, FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../state/auth_store';
-import { apiLogout, BASE_URL } from '../../app/api_client';
+import { resetUserSession } from '../../app/auth_service';
+import { apiFetch, BASE_URL, throwApiError } from '../../app/api_client';
+import { showToast } from '../../utils/toast';
 import Icon from '../../components/ui/Icon';
 
 export default function Change_Password_Page() {
   const navigate = useNavigate();
-  const { user, logout, token } = useAuthStore();
+  const { user } = useAuthStore();
   
   // Form state
   const [email, setEmail] = useState(user?.email || '');
@@ -68,12 +70,8 @@ export default function Change_Password_Page() {
     setLoading(true);
     
     try {
-      const response = await fetch(`${BASE_URL}/auth/change-password`, {
+      const response = await apiFetch(`${BASE_URL}/auth/change-password`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
         body: JSON.stringify({
           email,
           old_password: oldPassword,
@@ -82,25 +80,14 @@ export default function Change_Password_Page() {
       });
 
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.detail || 'Có lỗi xảy ra');
+        await throwApiError(response, 'Đổi mật khẩu thất bại');
       }
 
+      // Server already revoked the old token on 200 OK; clear local session immediately
       setSuccess(true);
-      
-      // Đợi 2 giây để hiển thị thông báo thành công
-      setTimeout(async () => {
-        try {
-          // Logout user
-          await apiLogout();
-        } catch {}
-        
-        // Clear user state
-        logout();
-        
-        // Redirect to login
-        navigate('/login', { replace: true });
-      }, 2000);
+      showToast.success('Đổi mật khẩu thành công! Vui lòng đăng nhập lại.');
+      resetUserSession();
+      navigate('/login', { replace: true });
     } catch (err: any) {
       setError(err.message || 'Đổi mật khẩu thất bại. Vui lòng thử lại.');
     } finally {

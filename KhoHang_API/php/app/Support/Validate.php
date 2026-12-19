@@ -118,6 +118,22 @@ class Validate
 
                     return null;
                 }
+                if (isset($spec['min_items']) && count($value) < $spec['min_items']) {
+                    $n = $spec['min_items'];
+                    $this->errors[] = [
+                        'type' => 'too_short', 'loc' => $loc,
+                        'msg' => "List should have at least $n item".($n == 1 ? '' : 's').' after validation, not '.count($value),
+                        'input' => $value, 'ctx' => ['field_type' => 'List', 'min_length' => $n, 'actual_length' => count($value)],
+                    ];
+                }
+                if (isset($spec['max_items']) && count($value) > $spec['max_items']) {
+                    $n = $spec['max_items'];
+                    $this->errors[] = [
+                        'type' => 'too_long', 'loc' => $loc,
+                        'msg' => "List should have at most $n item".($n == 1 ? '' : 's').' after validation, not '.count($value),
+                        'input' => $value, 'ctx' => ['field_type' => 'List', 'max_length' => $n, 'actual_length' => count($value)],
+                    ];
+                }
                 if (! isset($spec['item'])) {
                     return $value;
                 }
@@ -192,10 +208,18 @@ class Validate
                     $int = $value;
                 } elseif (is_bool($value) && ! $fromQuery) {
                     $int = (int) $value;
-                } elseif (is_float($value) && floor($value) == $value && is_finite($value)) {
+                } elseif (is_float($value) && is_finite($value) && floor($value) === $value
+                    && $value >= (float) PHP_INT_MIN && $value < 9223372036854775808.0) {
                     $int = (int) $value;
                 } elseif (is_string($value) && preg_match('/^\s*[+-]?\d+\s*$/', $value)) {
-                    $int = (int) trim($value);
+                    $norm = preg_replace('/^([+-]?)0+(?=\d)/', '$1', trim($value));
+                    if ($norm === '-0' || $norm === '+0') {
+                        $norm = '0';
+                    }
+                    $parsed = filter_var($norm, FILTER_VALIDATE_INT);
+                    if ($parsed !== false) {
+                        $int = $parsed;
+                    }
                 }
                 if ($int === null) {
                     $this->errors[] = ['type' => 'int_parsing', 'loc' => $loc,
@@ -214,19 +238,36 @@ class Validate
 
                 return $int;
             case 'float':
+                $float = null;
                 if (is_int($value) || is_float($value)) {
-                    return (float) $value;
+                    $float = (float) $value;
+                } elseif (is_bool($value)) {
+                    $float = (float) $value;
+                } elseif (is_string($value) && is_numeric(trim($value))) {
+                    $float = (float) trim($value);
                 }
-                if (is_bool($value)) {
-                    return (float) $value;
-                }
-                if (is_string($value) && is_numeric(trim($value))) {
-                    return (float) trim($value);
-                }
-                $this->errors[] = ['type' => 'float_parsing', 'loc' => $loc,
-                    'msg' => 'Input should be a valid number, unable to parse string as a number', 'input' => $value];
+                if ($float === null) {
+                    $this->errors[] = ['type' => 'float_parsing', 'loc' => $loc,
+                        'msg' => 'Input should be a valid number, unable to parse string as a number', 'input' => $value];
 
-                return null;
+                    return null;
+                }
+                if (! is_finite($float)) {
+                    $this->errors[] = ['type' => 'finite_number', 'loc' => $loc,
+                        'msg' => 'Input should be a finite number', 'input' => $value];
+
+                    return null;
+                }
+                if (isset($spec['ge']) && $float < $spec['ge']) {
+                    $this->errors[] = ['type' => 'greater_than_equal', 'loc' => $loc,
+                        'msg' => 'Input should be greater than or equal to '.$spec['ge'], 'input' => $value, 'ctx' => ['ge' => $spec['ge']]];
+                }
+                if (isset($spec['le']) && $float > $spec['le']) {
+                    $this->errors[] = ['type' => 'less_than_equal', 'loc' => $loc,
+                        'msg' => 'Input should be less than or equal to '.$spec['le'], 'input' => $value, 'ctx' => ['le' => $spec['le']]];
+                }
+
+                return $float;
             case 'bool':
                 if (is_bool($value)) {
                     return $value;

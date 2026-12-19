@@ -2,16 +2,21 @@
 """API endpoints cho cấu hình chatbot"""
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from pathlib import Path
 from PIL import Image
+from datetime import datetime, timezone
 import io
+import os
 import uuid
 import aiofiles
 from typing import Optional
 
-from app.database import get_db, ChatbotConfigModel, get_datadir
-from app.auth_middleware import get_current_user
+from .database import get_db, ChatbotConfigModel, UploadedFileModel, get_datadir, immediate_transaction
+from .auth_middleware import get_current_user
+from .rbac import require_min_role
+from .user_routes import safe_unlink_upload_url, MAX_UPLOAD_BYTES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/chatbot", tags=["chatbot"])
@@ -41,15 +46,16 @@ def get_chatbot_config(db: Session = Depends(get_db)):
     config = db.query(ChatbotConfigModel).first()
     
     if not config:
-        # Tạo config mặc định nếu chưa có
-        config = ChatbotConfigModel(
-            bot_name="N3T Assistant",
-            bot_description="Trợ lý quản lý kho",
-            avatar_url=None
-        )
-        db.add(config)
-        db.commit()
-        db.refresh(config)
+        with immediate_transaction(db):
+            config = db.query(ChatbotConfigModel).first()
+            if not config:
+                config = ChatbotConfigModel(
+                    bot_name="N3T Assistant",
+                    bot_description="Trợ lý quản lý kho",
+                    avatar_url=None
+                )
+                db.add(config)
+                db.flush()
     
     return ChatbotConfigResponse(
         avatar_url=config.avatar_url,
@@ -61,89 +67,102 @@ def get_chatbot_config(db: Session = Depends(get_db)):
 async def upload_chatbot_avatar(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_min_role("admin"))
 ):
-    """Upload avatar cho chatbot (chỉ admin) - lưu file gốc không convert"""
-    
-    # Kiểm tra quyền admin
-    if current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Only admin can change chatbot avatar")
-    
-    # Validate file type
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
-    
+    """Upload avatar cho chatbot (chỉ admin) - validate via Pillow and re-encode WebP"""
+
+    allowed_types = {"image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp", "image/bmp"}
+    if not file.content_type or file.content_type.lower() not in allowed_types:
+        raise HTTPException(status_code=400, detail="File must be a supported raster image")
+
+    contents = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large. Max 10MB allowed.")
+    if len(contents) == 0:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    filename = f"chatbot_avatar_{uuid.uuid4().hex}.webp"
+    filepath = CHATBOT_AVATAR_DIR / filename
+
     try:
-        # Lấy extension từ filename gốc
-        original_filename = file.filename or "avatar.png"
-        ext = Path(original_filename).suffix.lower()
-        if not ext:
-            ext = ".png"
-        
-        # Lưu file gốc không convert
-        filename = f"chatbot_avatar_{uuid.uuid4().hex}{ext}"
-        filepath = CHATBOT_AVATAR_DIR / filename
-        
-        # Đọc và lưu file
-        contents = await file.read()
-        with open(filepath, "wb") as f:
-            f.write(contents)
-        
-        # Cập nhật database
-        config = db.query(ChatbotConfigModel).first()
-        if not config:
-            config = ChatbotConfigModel(
-                bot_name="N3T Assistant",
-                bot_description="Trợ lý quản lý kho"
-            )
-            db.add(config)
-        
-        # Xóa avatar cũ nếu có
-        if config.avatar_url:
-            old_path = DATA_DIR / config.avatar_url.lstrip("/")
-            if old_path.exists():
-                old_path.unlink()
-        
-        # Cập nhật đường dẫn mới
-        config.avatar_url = f"/uploads/chatbot/{filename}"
-        db.commit()
-        db.refresh(config)
-        
-        return {
-            "success": True,
-            "avatar_url": config.avatar_url,
-            "message": "Chatbot avatar updated successfully"
-        }
-        
+        img = Image.open(io.BytesIO(contents))
+        w, h = img.size
+        if w <= 0 or h <= 0 or w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM or (w * h) > MAX_IMAGE_PIXELS:
+            raise ValueError("Image dimensions exceed safety limits")
+        img.load()
+
+        if img.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            if img.mode == "P":
+                img = img.convert("RGBA")
+            bg.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        if img.width > MAX_AVATAR_SIZE or img.height > MAX_AVATAR_SIZE:
+            ratio = min(MAX_AVATAR_SIZE / img.width, MAX_AVATAR_SIZE / img.height)
+            new_size = (max(1, int(img.width * ratio)), max(1, int(img.height * ratio)))
+            img = img.resize(new_size, Image.Resampling.LANCZOS)
+
+        img.save(filepath, "WEBP", quality=WEBP_QUALITY, method=6)
+    except HTTPException:
+        raise
+    except Exception:
+        filepath.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="File is not a valid image")
+
+    new_url = f"/uploads/chatbot/{filename}"
+    try:
+        with immediate_transaction(db):
+            config = db.query(ChatbotConfigModel).first()
+            if not config:
+                config = ChatbotConfigModel(
+                    bot_name="N3T Assistant",
+                    bot_description="Trợ lý quản lý kho"
+                )
+                db.add(config)
+            old_url = config.avatar_url
+            config.avatar_url = new_url
+            db.flush()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error uploading avatar: {str(e)}")
+        filepath.unlink(missing_ok=True)
+        debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error uploading avatar: {e}" if debug_mode else "Error uploading avatar",
+        )
+
+    if old_url and old_url != new_url:
+        ref_count = db.query(ChatbotConfigModel).filter(ChatbotConfigModel.avatar_url == old_url).count()
+        safe_unlink_upload_url(old_url, "/uploads/chatbot/", CHATBOT_AVATAR_DIR, ref_count=ref_count)
+
+    return {
+        "success": True,
+        "avatar_url": config.avatar_url,
+        "message": "Chatbot avatar updated successfully"
+    }
 
 @router.put("/config")
 def update_chatbot_config(
     bot_name: Optional[str] = None,
     bot_description: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_min_role("admin"))
 ):
     """Cập nhật tên và mô tả chatbot (chỉ admin)"""
     
-    # Kiểm tra quyền admin
-    if current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Only admin can change chatbot config")
-    
-    config = db.query(ChatbotConfigModel).first()
-    if not config:
-        config = ChatbotConfigModel()
-        db.add(config)
-    
-    if bot_name is not None:
-        config.bot_name = bot_name
-    if bot_description is not None:
-        config.bot_description = bot_description
-    
-    db.commit()
-    db.refresh(config)
-    
+    with immediate_transaction(db):
+        config = db.query(ChatbotConfigModel).first()
+        if not config:
+            config = ChatbotConfigModel()
+            db.add(config)
+        if bot_name is not None:
+            config.bot_name = bot_name
+        if bot_description is not None:
+            config.bot_description = bot_description
+        db.flush()
+
     return {
         "success": True,
         "bot_name": config.bot_name,
@@ -162,6 +181,7 @@ class FileUploadResponse(BaseModel):
 @router.post("/files", response_model=FileUploadResponse)
 async def upload_chatbot_file(
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -198,7 +218,22 @@ async def upload_chatbot_file(
             await f.write(chunk)
     
     print(f"[Chatbot Upload] File saved: {file_path} (exists: {file_path.exists()})")
-    
+
+    try:
+        with immediate_transaction(db):
+            db.add(
+                UploadedFileModel(
+                    folder="chat_files",
+                    filename=safe_filename,
+                    owner_user_id=str(current_user["id"]),
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+            db.flush()
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
     url = f"/uploads/chat_files/{safe_filename}"
     
     return FileUploadResponse(

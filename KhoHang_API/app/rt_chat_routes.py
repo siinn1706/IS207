@@ -24,11 +24,14 @@ from .database import (
     RTMessageReceiptModel,
     RTMessageReactionModel,
     RTPinnedMessageModel,
+    UploadedFileModel,
     DATA_DIR,
     ensure_utc,  # Import timezone utility
-    to_utc_iso   # Import ISO string helper
+    to_utc_iso,  # Import ISO string helper
+    immediate_transaction,
 )
 from .auth_middleware import get_current_user
+from .security import rate_limiter
 from pydantic import BaseModel, EmailStr, Field
 
 router = APIRouter(prefix="/rt", tags=["realtime-chat"])
@@ -39,19 +42,25 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt', '.zip'}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
 
-# Rate limiting (in-memory, simple)
-_rate_limit_store = defaultdict(list)
 
 def check_rate_limit(user_id: str, limit: int = 10, window: int = 60) -> bool:
-    """Simple sliding window rate limiter. Returns True if allowed."""
-    now = time()
-    timestamps = _rate_limit_store[user_id]
-    # Remove expired
-    timestamps[:] = [ts for ts in timestamps if now - ts < window]
-    if len(timestamps) >= limit:
-        return False
-    timestamps.append(now)
-    return True
+    """Thread-safe sliding window rate limiter. Returns True if allowed."""
+    allowed, _ = rate_limiter.check_and_hit(f"rt-lookup:{user_id}", limit, window)
+    return allowed
+
+
+def _message_for_member(db: Session, message_id: str, user_id: str) -> RTMessageModel:
+    """Return message only if it exists AND caller is a conversation member (404 otherwise)."""
+    message = db.query(RTMessageModel).filter(RTMessageModel.id == message_id).first()
+    if not message:
+        raise HTTPException(404, "Message not found")
+    membership = db.query(RTConversationMemberModel).filter(
+        RTConversationMemberModel.conversation_id == message.conversation_id,
+        RTConversationMemberModel.user_id == user_id,
+    ).first()
+    if not membership:
+        raise HTTPException(404, "Message not found")
+    return message
 
 
 # ========== SCHEMAS ==========
@@ -344,52 +353,48 @@ def create_or_get_direct_conversation(
     # Resolve other user
     if request.email:
         other_user = db.query(UserModel).filter(UserModel.email == request.email.lower().strip()).first()
-        if not other_user:
-            raise HTTPException(404, "Không tìm thấy người dùng")
     else:
         other_user = db.query(UserModel).filter(UserModel.id == request.other_user_id).first()
-        if not other_user:
-            raise HTTPException(404, "Không tìm thấy người dùng")
-    
+
+    if not other_user or not other_user.is_verified:
+        raise HTTPException(404, "Không tìm thấy người dùng")
+
     if other_user.id == current_user["id"]:
         raise HTTPException(400, "Không thể chat với chính bạn")
-    
-    # Find existing direct conversation
+
     user_ids = sorted([current_user["id"], other_user.id])
-    existing_convs = db.query(RTConversationModel).filter(
-        RTConversationModel.type == "direct"
-    ).options(joinedload(RTConversationModel.members)).all()
-    
-    for conv in existing_convs:
-        member_ids = sorted([m.user_id for m in conv.members])
-        if member_ids == user_ids:
-            return {"conversation_id": conv.id}
-    
-    # Create new
-    conv_id = str(uuid.uuid4())
-    new_conv = RTConversationModel(
-        id=conv_id,
-        type="direct",
-        title=None,
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc)
-    )
-    db.add(new_conv)
-    
-    # Add members: sender is_accepted=True, receiver is_accepted=False (pending)
-    for uid in [current_user["id"], other_user.id]:
-        is_sender = uid == current_user["id"]
-        member = RTConversationMemberModel(
-            conversation_id=conv_id,
-            user_id=uid,
-            role="member",
-            joined_at=datetime.now(timezone.utc),
-            is_accepted=is_sender  # Sender: True, Receiver: False
+    with immediate_transaction(db):
+        existing_convs = db.query(RTConversationModel).filter(
+            RTConversationModel.type == "direct"
+        ).options(joinedload(RTConversationModel.members)).all()
+
+        for conv in existing_convs:
+            member_ids = sorted([m.user_id for m in conv.members])
+            if member_ids == user_ids:
+                return {"conversation_id": conv.id}
+
+        conv_id = str(uuid.uuid4())
+        new_conv = RTConversationModel(
+            id=conv_id,
+            type="direct",
+            title=None,
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc)
         )
-        db.add(member)
-    
-    db.commit()
-    
+        db.add(new_conv)
+
+        for uid in [current_user["id"], other_user.id]:
+            is_sender = uid == current_user["id"]
+            member = RTConversationMemberModel(
+                conversation_id=conv_id,
+                user_id=uid,
+                role="member",
+                joined_at=datetime.now(timezone.utc),
+                is_accepted=is_sender
+            )
+            db.add(member)
+        db.flush()
+
     return {"conversation_id": conv_id}
 
 
@@ -398,7 +403,7 @@ def get_conversation_messages(
     conversation_id: str,
     after: Optional[str] = Query(None),
     before: Optional[str] = Query(None),
-    limit: int = Query(50, le=100),
+    limit: int = Query(50, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -435,12 +440,18 @@ def get_conversation_messages(
     )
     
     if after:
-        after_msg = db.query(RTMessageModel).filter(RTMessageModel.id == after).first()
+        after_msg = db.query(RTMessageModel).filter(
+            RTMessageModel.id == after,
+            RTMessageModel.conversation_id == conversation_id,
+        ).first()
         if after_msg:
             query = query.filter(RTMessageModel.created_at > after_msg.created_at)
         query = query.order_by(RTMessageModel.created_at.asc())
     elif before:
-        before_msg = db.query(RTMessageModel).filter(RTMessageModel.id == before).first()
+        before_msg = db.query(RTMessageModel).filter(
+            RTMessageModel.id == before,
+            RTMessageModel.conversation_id == conversation_id,
+        ).first()
         if before_msg:
             query = query.filter(RTMessageModel.created_at < before_msg.created_at)
         query = query.order_by(RTMessageModel.created_at.desc())
@@ -514,19 +525,16 @@ def accept_conversation(
     - 500: { "detail": "Internal Server Error" }
     Notes: Sets is_accepted=True for current user's membership
     """
-    # Check if conversation exists and user is a member
-    member = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id,
-        RTConversationMemberModel.user_id == current_user["id"]
-    ).first()
-    
-    if not member:
-        raise HTTPException(404, "Conversation not found or you are not a member")
-    
-    # Accept the conversation
-    member.is_accepted = True
-    db.commit()
-    
+    with immediate_transaction(db):
+        member = db.query(RTConversationMemberModel).filter(
+            RTConversationMemberModel.conversation_id == conversation_id,
+            RTConversationMemberModel.user_id == current_user["id"]
+        ).first()
+        if not member:
+            raise HTTPException(404, "Conversation not found or you are not a member")
+        member.is_accepted = True
+        db.flush()
+
     return {"success": True}
 
 
@@ -554,47 +562,59 @@ def reject_conversation(
     - 500: { "detail": "Internal Server Error" }
     Notes: Removes user's membership; if delete_history=true, also deletes all messages and conversation
     """
-    # Check if conversation exists and user is a member
-    member = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id,
-        RTConversationMemberModel.user_id == current_user["id"]
-    ).first()
-    
-    if not member:
-        raise HTTPException(404, "Conversation not found or you are not a member")
-    
-    if request.delete_history:
-        # Get all message IDs first (before deletion)
-        message_ids = [m.id for m in db.query(RTMessageModel.id).filter(
-            RTMessageModel.conversation_id == conversation_id
-        ).all()]
-        
-        # Delete receipts FIRST (using the message_ids list)
-        if message_ids:
-            db.query(RTMessageReceiptModel).filter(
-                RTMessageReceiptModel.message_id.in_(message_ids)
+    with immediate_transaction(db):
+        member = db.query(RTConversationMemberModel).filter(
+            RTConversationMemberModel.conversation_id == conversation_id,
+            RTConversationMemberModel.user_id == current_user["id"]
+        ).first()
+        if not member:
+            raise HTTPException(404, "Conversation not found or you are not a member")
+
+        if request.delete_history:
+            if member.is_accepted:
+                raise HTTPException(403, "Cannot delete history of an accepted conversation")
+
+            message_ids = [m.id for m in db.query(RTMessageModel.id).filter(
+                RTMessageModel.conversation_id == conversation_id
+            ).all()]
+
+            if message_ids:
+                db.query(RTMessageReceiptModel).filter(
+                    RTMessageReceiptModel.message_id.in_(message_ids)
+                ).delete(synchronize_session=False)
+                db.query(RTMessageReactionModel).filter(
+                    RTMessageReactionModel.message_id.in_(message_ids)
+                ).delete(synchronize_session=False)
+
+            db.query(RTPinnedMessageModel).filter(
+                RTPinnedMessageModel.conversation_id == conversation_id
             ).delete(synchronize_session=False)
-        
-        # Now safe to delete all messages
-        db.query(RTMessageModel).filter(
-            RTMessageModel.conversation_id == conversation_id
-        ).delete(synchronize_session=False)
-        
-        # Delete all members
-        db.query(RTConversationMemberModel).filter(
-            RTConversationMemberModel.conversation_id == conversation_id
-        ).delete(synchronize_session=False)
-        
-        # Delete conversation itself
-        db.query(RTConversationModel).filter(
-            RTConversationModel.id == conversation_id
-        ).delete(synchronize_session=False)
-    else:
-        # Just remove user's membership
-        db.delete(member)
-    
-    db.commit()
-    
+
+            db.query(RTMessageModel).filter(
+                RTMessageModel.conversation_id == conversation_id
+            ).delete(synchronize_session=False)
+
+            db.query(RTConversationMemberModel).filter(
+                RTConversationMemberModel.conversation_id == conversation_id
+            ).delete(synchronize_session=False)
+
+            db.query(RTConversationModel).filter(
+                RTConversationModel.id == conversation_id
+            ).delete(synchronize_session=False)
+        else:
+            message_ids = [m.id for m in db.query(RTMessageModel.id).filter(
+                RTMessageModel.conversation_id == conversation_id
+            ).all()]
+            if message_ids:
+                db.query(RTMessageReceiptModel).filter(
+                    RTMessageReceiptModel.message_id.in_(message_ids),
+                    RTMessageReceiptModel.user_id == current_user["id"],
+                    RTMessageReceiptModel.read_at.is_(None),
+                ).delete(synchronize_session=False)
+            db.delete(member)
+
+        db.flush()
+
     return {"success": True}
 
 
@@ -638,7 +658,22 @@ async def upload_file(
             await f.write(chunk)
     
     print(f"[RT Upload] File saved: {file_path} (exists: {file_path.exists()})")
-    
+
+    try:
+        with immediate_transaction(db):
+            db.add(
+                UploadedFileModel(
+                    folder="rt_files",
+                    filename=safe_filename,
+                    owner_user_id=str(current_user["id"]),
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+            db.flush()
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
     url = f"/uploads/rt_files/{safe_filename}"
     
     return FileUploadResponse(
@@ -672,7 +707,11 @@ def lookup_user_by_email(
         raise HTTPException(429, "Too many requests")
     
     normalized_email = email.lower().strip()
-    user = db.query(UserModel).filter(UserModel.email == normalized_email).first()
+    user = (
+        db.query(UserModel)
+        .filter(UserModel.email == normalized_email, UserModel.is_verified == True)
+        .first()
+    )
     
     if not user:
         raise HTTPException(404, "User not found")
@@ -721,43 +760,33 @@ def add_reaction_to_message(
     - 500: { "detail": "Internal Server Error" }
     Notes: User can add multiple different emojis; duplicate emoji returns 409
     """
-    # Validate message exists
-    message = db.query(RTMessageModel).filter(RTMessageModel.id == message_id).first()
-    if not message:
-        raise HTTPException(404, "Message not found")
-    
-    # Check user is member of conversation
-    membership = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == message.conversation_id,
-        RTConversationMemberModel.user_id == current_user["id"]
-    ).first()
-    if not membership:
-        raise HTTPException(403, "Not a conversation member")
-    
-    # Check if reaction already exists (duplicate prevention)
-    existing = db.query(RTMessageReactionModel).filter(
-        RTMessageReactionModel.message_id == message_id,
-        RTMessageReactionModel.user_id == current_user["id"],
-        RTMessageReactionModel.emoji == reaction_req.emoji
-    ).first()
-    if existing:
-        raise HTTPException(409, "Reaction already exists")
-    
-    # Create reaction
-    reaction = RTMessageReactionModel(
-        message_id=message_id,
-        user_id=current_user["id"],
-        emoji=reaction_req.emoji,
-        created_at=datetime.now(timezone.utc)
-    )
-    db.add(reaction)
-    db.commit()
-    
+    _message_for_member(db, message_id, current_user["id"])
+
+    with immediate_transaction(db):
+        existing = db.query(RTMessageReactionModel).filter(
+            RTMessageReactionModel.message_id == message_id,
+            RTMessageReactionModel.user_id == current_user["id"],
+            RTMessageReactionModel.emoji == reaction_req.emoji
+        ).first()
+        if existing:
+            raise HTTPException(409, "Reaction already exists")
+
+        created_at = datetime.now(timezone.utc)
+        reaction = RTMessageReactionModel(
+            message_id=message_id,
+            user_id=current_user["id"],
+            emoji=reaction_req.emoji,
+            created_at=created_at
+        )
+        db.add(reaction)
+        db.flush()
+        created_at_iso = to_utc_iso(created_at)
+
     return {
         "message_id": message_id,
         "user_id": current_user["id"],
         "emoji": reaction_req.emoji,
-        "created_at": to_utc_iso(reaction.created_at)
+        "created_at": created_at_iso
     }
 
 
@@ -779,31 +808,19 @@ def remove_reaction_from_message(
     - 500: { "detail": "Internal Server Error" }
     Notes: Can only remove own reactions; returns 404 if reaction doesn't exist
     """
-    # Validate message exists
-    message = db.query(RTMessageModel).filter(RTMessageModel.id == message_id).first()
-    if not message:
-        raise HTTPException(404, "Message not found")
-    
-    # Check user is member of conversation
-    membership = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == message.conversation_id,
-        RTConversationMemberModel.user_id == current_user["id"]
-    ).first()
-    if not membership:
-        raise HTTPException(403, "Not a conversation member")
-    
-    # Find and delete reaction
-    reaction = db.query(RTMessageReactionModel).filter(
-        RTMessageReactionModel.message_id == message_id,
-        RTMessageReactionModel.user_id == current_user["id"],
-        RTMessageReactionModel.emoji == emoji
-    ).first()
-    if not reaction:
-        raise HTTPException(404, "Reaction not found")
-    
-    db.delete(reaction)
-    db.commit()
-    
+    _message_for_member(db, message_id, current_user["id"])
+
+    with immediate_transaction(db):
+        reaction = db.query(RTMessageReactionModel).filter(
+            RTMessageReactionModel.message_id == message_id,
+            RTMessageReactionModel.user_id == current_user["id"],
+            RTMessageReactionModel.emoji == emoji
+        ).first()
+        if not reaction:
+            raise HTTPException(404, "Reaction not found")
+        db.delete(reaction)
+        db.flush()
+
     return {"message": "Reaction removed"}
 
 
@@ -824,19 +841,8 @@ def get_message_reactions(
     - 500: { "detail": "Internal Server Error" }
     Notes: Returns array of all reactions with user_id; empty array if no reactions
     """
-    # Validate message exists
-    message = db.query(RTMessageModel).filter(RTMessageModel.id == message_id).first()
-    if not message:
-        raise HTTPException(404, "Message not found")
-    
-    # Check user is member of conversation
-    membership = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == message.conversation_id,
-        RTConversationMemberModel.user_id == current_user["id"]
-    ).first()
-    if not membership:
-        raise HTTPException(403, "Not a conversation member")
-    
+    _message_for_member(db, message_id, current_user["id"])
+
     # Get all reactions for this message
     reactions = db.query(RTMessageReactionModel).filter(
         RTMessageReactionModel.message_id == message_id
@@ -900,14 +906,15 @@ def get_pinned_messages(
         msg = p.message
         message_dto = None
         if msg:
+            is_deleted = msg.deleted_at is not None
             message_dto = MessageDTO(
                 id=msg.id,
                 conversation_id=msg.conversation_id,
                 sender_id=msg.sender_id,
                 client_message_id=msg.client_message_id,
-                content=msg.content if not msg.deleted_at else "Tin nhắn đã bị thu hồi",
-                content_type=msg.content_type,
-                attachments=msg.attachments_json,
+                content="Tin nhắn đã bị thu hồi" if is_deleted else msg.content,
+                content_type="text" if is_deleted else msg.content_type,
+                attachments=None if is_deleted else msg.attachments_json,
                 reply_to_id=msg.reply_to_id,
                 created_at=ensure_utc(msg.created_at),
                 edited_at=ensure_utc(msg.edited_at),
@@ -956,29 +963,32 @@ def pin_message(
     
     message = db.query(RTMessageModel).filter(
         RTMessageModel.id == message_id,
-        RTMessageModel.conversation_id == conversation_id
+        RTMessageModel.conversation_id == conversation_id,
+        RTMessageModel.deleted_at.is_(None),
     ).first()
     if not message:
         raise HTTPException(404, "Message not found")
     
-    existing = db.query(RTPinnedMessageModel).filter(
-        RTPinnedMessageModel.conversation_id == conversation_id,
-        RTPinnedMessageModel.message_id == message_id
-    ).first()
-    if existing:
-        raise HTTPException(400, "Message already pinned")
-    
-    pinned_at = datetime.now(timezone.utc)
-    pinned = RTPinnedMessageModel(
-        conversation_id=conversation_id,
-        message_id=message_id,
-        pinned_by=current_user["id"],
-        pinned_at=pinned_at
-    )
-    db.add(pinned)
-    db.commit()
-    
-    return {"success": True, "pinnedAt": to_utc_iso(pinned_at)}
+    with immediate_transaction(db):
+        existing = db.query(RTPinnedMessageModel).filter(
+            RTPinnedMessageModel.conversation_id == conversation_id,
+            RTPinnedMessageModel.message_id == message_id
+        ).first()
+        if existing:
+            raise HTTPException(400, "Message already pinned")
+
+        pinned_at = datetime.now(timezone.utc)
+        pinned = RTPinnedMessageModel(
+            conversation_id=conversation_id,
+            message_id=message_id,
+            pinned_by=current_user["id"],
+            pinned_at=pinned_at
+        )
+        db.add(pinned)
+        db.flush()
+        pinned_at_iso = to_utc_iso(pinned_at)
+
+    return {"success": True, "pinnedAt": pinned_at_iso}
 
 
 @router.delete("/conversations/{conversation_id}/pin/{message_id}")
@@ -1006,14 +1016,14 @@ def unpin_message(
     if not membership:
         raise HTTPException(403, "Not a conversation member")
     
-    pinned = db.query(RTPinnedMessageModel).filter(
-        RTPinnedMessageModel.conversation_id == conversation_id,
-        RTPinnedMessageModel.message_id == message_id
-    ).first()
-    if not pinned:
-        raise HTTPException(404, "Pinned message not found")
-    
-    db.delete(pinned)
-    db.commit()
-    
+    with immediate_transaction(db):
+        pinned = db.query(RTPinnedMessageModel).filter(
+            RTPinnedMessageModel.conversation_id == conversation_id,
+            RTPinnedMessageModel.message_id == message_id
+        ).first()
+        if not pinned:
+            raise HTTPException(404, "Pinned message not found")
+        db.delete(pinned)
+        db.flush()
+
     return {"success": True}

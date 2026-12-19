@@ -18,10 +18,17 @@ class Upgrade extends Command
     public function handle(Migrator $migrator): int
     {
         $db = config('database.connections.sqlite.database');
-        @mkdir(dirname($db), 0775, true);
+        $dbDir = dirname($db);
+        if (! is_dir($dbDir) && ! @mkdir($dbDir, 0775, true) && ! is_dir($dbDir)) {
+            $this->error("Cannot create database directory $dbDir");
+
+            return self::FAILURE;
+        }
         $existed = is_file($db) && filesize($db) > 0;
-        if (! $existed) {
-            touch($db);
+        if (! $existed && ! @touch($db)) {
+            $this->error("Cannot initialize database file $db");
+
+            return self::FAILURE;
         }
         if (! $migrator->repositoryExists()) {
             $pending = true;

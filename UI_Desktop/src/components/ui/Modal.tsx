@@ -7,7 +7,7 @@
  * - Smooth animations
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 
 export interface ModalProps {
   isOpen: boolean;
@@ -41,19 +41,71 @@ export default function Modal({
   className = '',
 }: ModalProps) {
   const modalRef = useRef<HTMLDivElement>(null);
-  
-  // Handle ESC key
+  const titleId = useId();
+
+  // Handle ESC key and Tab focus trap
   useEffect(() => {
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen) {
+    if (!isOpen) return;
+
+    const previousActiveElement = document.activeElement as HTMLElement | null;
+    const modalEl = modalRef.current;
+
+    const getFocusableElements = (): HTMLElement[] => {
+      if (!modalEl) return [];
+      const selector =
+        'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(modalEl.querySelectorAll<HTMLElement>(selector)).filter(
+        (el) => el.offsetParent !== null || el === document.activeElement
+      );
+    };
+
+    const focusables = getFocusableElements();
+    if (focusables.length > 0) {
+      focusables[0].focus();
+    } else {
+      modalEl?.focus();
+    }
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
         onClose();
+        return;
+      }
+
+      if (e.key === 'Tab' && modalEl) {
+        const currentFocusables = getFocusableElements();
+        if (currentFocusables.length === 0) {
+          e.preventDefault();
+          modalEl.focus();
+          return;
+        }
+
+        const first = currentFocusables[0];
+        const last = currentFocusables[currentFocusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+
+        if (e.shiftKey) {
+          if (!active || active === first || !modalEl.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !modalEl.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
-    
-    document.addEventListener('keydown', handleEsc);
-    return () => document.removeEventListener('keydown', handleEsc);
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      if (previousActiveElement && typeof previousActiveElement.focus === 'function') {
+        previousActiveElement.focus();
+      }
+    };
   }, [isOpen, onClose]);
-  
+
   // Lock body scroll when open
   useEffect(() => {
     if (isOpen) {
@@ -61,27 +113,20 @@ export default function Modal({
     } else {
       document.body.style.overflow = '';
     }
-    
+
     return () => {
       document.body.style.overflow = '';
     };
   }, [isOpen]);
-  
-  // Focus trap
-  useEffect(() => {
-    if (isOpen && modalRef.current) {
-      modalRef.current.focus();
-    }
-  }, [isOpen]);
-  
+
   if (!isOpen) return null;
-  
+
   return (
     <div 
       className="fixed inset-0 z-[100] flex items-start justify-center p-4 pt-8 overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-labelledby={title ? 'modal-title' : undefined}
+      aria-labelledby={title ? titleId : undefined}
     >
       {/* Overlay - Liquid Glass */}
       <div 
@@ -109,7 +154,7 @@ export default function Modal({
             <div className="flex-1 min-w-0">
               {title && (
                 <h2 
-                  id="modal-title"
+                  id={titleId}
                   className="text-lg font-semibold text-[var(--text-1)]"
                 >
                   {title}

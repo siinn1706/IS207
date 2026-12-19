@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { 
+  ALLOWED_CHATBOT_FILE_EXTS,
   isAllowedFileType, 
   isImageMimeType, 
   formatFileSize, 
@@ -14,12 +15,14 @@ interface AttachmentPickerProps {
   onUploadComplete?: (attachments: Attachment[]) => void;
   multiple?: boolean;
   disabled?: boolean;
+  allowedExts?: readonly string[];
 }
 
 export const AttachmentPicker: React.FC<AttachmentPickerProps> = ({
   onFilesSelected,
   multiple = true,
   disabled = false,
+  allowedExts = ALLOWED_CHATBOT_FILE_EXTS,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -42,7 +45,7 @@ export const AttachmentPicker: React.FC<AttachmentPickerProps> = ({
         continue;
       }
 
-      if (!isAllowedFileType(file.name)) {
+      if (!isAllowedFileType(file.name, allowedExts)) {
         errors.push(`${file.name}: Định dạng không được hỗ trợ`);
         continue;
       }
@@ -68,6 +71,7 @@ export const AttachmentPicker: React.FC<AttachmentPickerProps> = ({
       <input
         ref={fileInputRef}
         type="file"
+        accept={allowedExts.map((ext) => `.${ext}`).join(',')}
         multiple={multiple}
         onChange={handleFileChange}
         className="hidden"

@@ -6,6 +6,7 @@ from fastapi import HTTPException, status, Depends
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from .database import UserModel, get_db
+from .auth_middleware import get_current_user, normalize_role
 
 # Role hierarchy: admin > manager > staff
 ROLES = {
@@ -13,6 +14,22 @@ ROLES = {
     "manager": 2,
     "staff": 1
 }
+
+
+def require_min_role(min_role: str):
+    """FastAPI dependency enforcing hierarchical role access (admin > manager > staff)."""
+    required = min_role.lower()
+
+    def _dependency(current_user: dict = Depends(get_current_user)) -> dict:
+        user_role = (current_user.get("role") or "").lower()
+        if not has_permission(user_role, required):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Không có quyền truy cập (yêu cầu vai trò {required} trở lên)",
+            )
+        return current_user
+
+    return _dependency
 
 def require_role(allowed_roles: List[str]):
     """
@@ -56,8 +73,8 @@ def require_role(allowed_roles: List[str]):
 
 def has_permission(user_role: str, required_role: str) -> bool:
     """Check if user role has permission (considering hierarchy)"""
-    user_level = ROLES.get(user_role, 0)
-    required_level = ROLES.get(required_role, 0)
+    user_level = ROLES.get(normalize_role(user_role), 0)
+    required_level = ROLES.get((required_role or "").strip().lower(), 999)
     return user_level >= required_level
 
 def get_user_role(user_id: str, db: Session) -> Optional[str]:

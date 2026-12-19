@@ -1,6 +1,6 @@
 /** usePagination.ts - Pagination hook */
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 
 export interface PaginationOptions {
   pageSize?: number;
@@ -11,8 +11,18 @@ export function usePagination<T>(items: T[], options: PaginationOptions = {}) {
   const { pageSize = 20, initialPage = 1 } = options;
   const [currentPage, setCurrentPage] = useState(initialPage);
 
-  const totalPages = Math.ceil(items.length / pageSize);
-  const startIndex = (currentPage - 1) * pageSize;
+  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+  const safePage = Math.max(1, Math.min(currentPage, totalPages));
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    } else if (currentPage < 1) {
+      setCurrentPage(1);
+    }
+  }, [currentPage, totalPages]);
+
+  const startIndex = (safePage - 1) * pageSize;
   const endIndex = startIndex + pageSize;
 
   const paginatedItems = useMemo(() => {
@@ -25,19 +35,19 @@ export function usePagination<T>(items: T[], options: PaginationOptions = {}) {
   };
 
   const nextPage = () => {
-    if (currentPage < totalPages) {
-      setCurrentPage(prev => prev + 1);
+    if (safePage < totalPages) {
+      setCurrentPage(prev => Math.min(prev + 1, totalPages));
     }
   };
 
   const prevPage = () => {
-    if (currentPage > 1) {
-      setCurrentPage(prev => prev - 1);
+    if (safePage > 1) {
+      setCurrentPage(prev => Math.max(prev - 1, 1));
     }
   };
 
   return {
-    currentPage,
+    currentPage: safePage,
     totalPages,
     pageSize,
     paginatedItems,
@@ -45,8 +55,8 @@ export function usePagination<T>(items: T[], options: PaginationOptions = {}) {
     goToPage,
     nextPage,
     prevPage,
-    hasNextPage: currentPage < totalPages,
-    hasPrevPage: currentPage > 1,
+    hasNextPage: safePage < totalPages,
+    hasPrevPage: safePage > 1,
   };
 }
 

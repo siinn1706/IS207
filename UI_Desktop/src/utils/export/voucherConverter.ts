@@ -12,6 +12,7 @@ import type { VoucherExportData, VoucherItem } from '../../app/exportApi';
  */
 export interface StockInRecord {
   id: string;
+  warehouse_code?: string;
   supplier: string;
   date: string;
   note: string;
@@ -35,6 +36,7 @@ export interface StockInRecord {
  */
 export interface StockOutRecord {
   id: string;
+  warehouse_code?: string;
   recipient: string;
   purpose: string;
   date: string;
@@ -54,13 +56,38 @@ export interface StockOutRecord {
 }
 
 /**
- * Generate voucher number from record ID
- * VD: SI001 -> PN-000001, SO002 -> PX-000002
+ * Generate voucher number from trailing digits of record ID (e.g. K1_PN_1226_0042 -> PN-000042)
+ * or preserve recordId when no trailing numeric sequence exists.
  */
 function generateVoucherNo(recordId: string, type: 'PN' | 'PX'): string {
-  const numMatch = recordId.match(/\d+/);
-  const num = numMatch ? numMatch[0].padStart(6, '0') : '000001';
-  return `${type}-${num}`;
+  const trailingMatch = recordId.match(/(\d+)$/);
+  if (trailingMatch) {
+    return `${type}-${trailingMatch[1].padStart(6, '0')}`;
+  }
+  return recordId.trim() || `${type}-000001`;
+}
+
+const INTERNAL_AUDIT_LINE_RE = /^\s*\[(SECURITY|SECURITY ALERT|AUDIT|CANCELLED)\b.*$/gm;
+
+function buildExportAttachments(
+  prefix: string,
+  rawNote?: string | null,
+  fallback?: string,
+  maxLen: number = 255
+): string | undefined {
+  const cleanNote = (rawNote || '')
+    .replace(INTERNAL_AUDIT_LINE_RE, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const composed = cleanNote ? `${prefix}${cleanNote}` : (fallback || '').trim();
+  if (!composed) {
+    return undefined;
+  }
+  if (composed.length > maxLen) {
+    return `${composed.slice(0, maxLen - 1)}…`;
+  }
+  return composed;
 }
 
 /**
@@ -96,7 +123,7 @@ export function stockInToVoucherData(
     partner_name: record.supplier,
     warehouse_code: warehouseCode,
     warehouse_location: warehouseLocation,
-    attachments: record.note ? `Ghi chú: ${record.note}` : undefined,
+    attachments: buildExportAttachments('Ghi chú: ', record.note),
     tax_rate: taxRate ?? record.tax_rate ?? 0,
     items,
     ...additionalInfo,
@@ -136,7 +163,7 @@ export function stockOutToVoucherData(
     partner_name: record.recipient,
     warehouse_code: warehouseCode,
     warehouse_location: warehouseLocation,
-    attachments: record.note ? `Mục đích: ${record.purpose}. ${record.note}` : record.purpose,
+    attachments: buildExportAttachments(`Mục đích: ${record.purpose}. `, record.note, record.purpose),
     tax_rate: taxRate ?? record.tax_rate ?? 0,
     items,
     ...additionalInfo,

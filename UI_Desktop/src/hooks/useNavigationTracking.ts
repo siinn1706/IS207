@@ -7,22 +7,21 @@
 import { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useNotificationsStore } from '../state/notifications_store';
-import { NotificationModule } from '../types/notification';
 
 /**
  * Map route patterns to notification modules
  */
-const routeModuleMap: Record<string, NotificationModule> = {
-  '/dashboard': 'home',
-  '/items': 'items',
-  '/items/tracking': 'items',
-  '/items/alerts': 'items',
-  '/stock': 'stock',
-  '/stock/in': 'stock',
-  '/stock/out': 'stock',
-  '/suppliers': 'suppliers',
-  '/warehouses': 'warehouses',
-  '/reports': 'reports',
+const routeLastSeenKeysMap: Record<string, string[]> = {
+  '/dashboard': ['home'],
+  '/items': ['items'],
+  '/items/tracking': ['items'],
+  '/items/alerts': ['items'],
+  '/stock': ['stock', 'stock_in', 'stock_out'],
+  '/stock/in': ['stock', 'stock_in'],
+  '/stock/out': ['stock', 'stock_out'],
+  '/suppliers': ['suppliers'],
+  '/warehouses': ['warehouses'],
+  '/reports': ['reports'],
 };
 
 /**
@@ -36,10 +35,11 @@ export function useNavigationTracking() {
   const setLastSeen = useNotificationsStore((state) => state.setLastSeen);
   
   useEffect(() => {
-    const module = routeModuleMap[location.pathname];
+    const keys = routeLastSeenKeysMap[location.pathname];
     
-    if (module) {
-      setLastSeen(module);
+    if (keys) {
+      const now = new Date().toISOString();
+      keys.forEach((key) => setLastSeen(key, now));
     }
   }, [location.pathname, setLastSeen]);
 }

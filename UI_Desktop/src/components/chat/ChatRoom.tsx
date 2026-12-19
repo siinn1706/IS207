@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import MessageBubble from "./MessageBubble";
+import AuthenticatedMedia from "./AuthenticatedMedia";
 import TypingIndicator from "./TypingIndicator";
 import ChatBackground from "./ChatBackground";
 import DateSeparator from "./DateSeparator";
@@ -10,7 +11,7 @@ import { useChatStore, Message } from "../../state/chat_store";
 import { useAuthStore } from "../../state/auth_store";
 import { useChatSync } from "../../hooks/useChatSync";
 import { apiChat, apiUploadChatbotFile } from "../../app/api_client";
-import { isImageMimeType, type Attachment, type UploadProgress } from "../../types/attachment";
+import { ALLOWED_CHATBOT_FILE_EXTS, isImageMimeType, type Attachment, type UploadProgress } from "../../types/attachment";
 import { showError } from "../../utils/toast";
 import Icon from "../ui/Icon";
 
@@ -128,11 +129,12 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
 
     // Toggle reaction in store (optimistic update)
     toggleMessageReaction(messageId, emoji, currentUserId);
-    
-    // Sync to server via API
-    const message = messages.find(m => m.id === messageId);
-    if (message) {
-      saveReactions(messageId, message.reactions || []);
+
+    // Read fresh post-toggle state from store before syncing to server
+    const freshMessages = useChatStore.getState().getMessages(conversationId);
+    const updatedMessage = freshMessages.find(m => m.id === messageId);
+    if (updatedMessage) {
+      saveReactions(messageId, updatedMessage.reactions || []);
     }
   };
 
@@ -181,7 +183,12 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
     }
   };
 
+  const isUploadingFiles = Array.from(uploadProgress.values()).some(
+    (p) => p.status === 'uploading'
+  );
+
   const handleSend = async () => {
+    if (isUploadingFiles) return;
     if (!inputValue.trim() && uploadedAttachments.length === 0) return;
     
     const currentReply = replyingTo ? { ...replyingTo } : null;
@@ -430,7 +437,7 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
           )}
           
           <div className="flex items-center gap-3 p-4">
-            <AttachmentPicker onFilesSelected={handleFilesSelected} />
+            <AttachmentPicker onFilesSelected={handleFilesSelected} allowedExts={ALLOWED_CHATBOT_FILE_EXTS} />
             <button className={`p-2.5 rounded-full transition-all duration-150 hover:scale-105 ${
               isDarkMode ? "text-zinc-400 hover:bg-zinc-800/50" : "text-gray-600 hover:bg-gray-200/50"
             }`} title="Ghi âm" style={{ display: 'none' }}><Icon name="microphone" size="md" /></button>
@@ -452,10 +459,12 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
               }}
             />
             <button 
-              className="text-white p-3 rounded-full hover:scale-105 transition-all duration-150 shadow-ios-lg liquid-glass-hover" 
+              type="button"
+              disabled={isUploadingFiles || (!inputValue.trim() && uploadedAttachments.length === 0)}
+              className="text-white p-3 rounded-full hover:scale-105 transition-all duration-150 shadow-ios-lg liquid-glass-hover disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100" 
               style={{ backgroundColor: 'var(--primary)' }}
               onClick={handleSend} 
-              title="Gửi"
+              title={isUploadingFiles ? "Đang tải tệp lên..." : "Gửi"}
             >
               <Icon name="send" size="md" />
             </button>
@@ -469,7 +478,7 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
           className="absolute inset-0 bg-black/90 flex items-center justify-center p-4 z-[100]"
           onClick={() => setLightboxImage(null)}
         >
-          <img
+          <AuthenticatedMedia
             src={lightboxImage}
             alt="Full size"
             className="max-w-full max-h-full rounded-lg object-contain"

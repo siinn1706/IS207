@@ -2,12 +2,16 @@
 
 import { useEffect, useState, useRef } from 'react';
 import { 
+  ApiError,
+  apiFetch,
   apiGetWarehouses, 
   apiCreateWarehouse, 
   apiUpdateWarehouse, 
   apiDeleteWarehouse,
   apiSetActiveWarehouse,
   apiGetWarehouseInventory,
+  BASE_URL,
+  hasMinRole,
   Warehouse, 
   WarehouseCreate,
   WarehouseInventoryStats,
@@ -17,9 +21,9 @@ import Icon from '../../components/ui/Icon';
 import Modal from '../../components/ui/Modal';
 import PasskeyModal from '../../components/ui/PasskeyModal';
 import { showSuccess, showError, showWarning } from '../../utils/toast';
+import { resolveMediaUrl } from '../../utils/mediaUrl';
 import { useAuthStore } from '../../state/auth_store';
-
-import { BASE_URL } from '../../app/api_client';
+import { useCompanyStore } from '../../state/company_store';
 
 interface UserSearchResult {
   id: number;
@@ -39,25 +43,43 @@ interface WarehouseForm {
 }
 
 export default function Warehouse_Page() {
+  const authUser = useAuthStore((state) => state.user);
+  const isAdmin = hasMinRole(authUser?.role, 'admin');
+  const isManager = hasMinRole(authUser?.role, 'manager');
   // Sửa/xóa kho cần passkey thật (backend kiểm tra header X-Passkey).
   const [passkeyRequest, setPasskeyRequest] = useState<{
     title: string;
     run: (passkey: string) => Promise<void>;
   } | null>(null);
   const [passkeyLoading, setPasskeyLoading] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [passkeyRetryAfter, setPasskeyRetryAfter] = useState<number | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
 
   const requirePasskey = (title: string, run: (passkey: string) => Promise<void>) => {
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
     setPasskeyRequest({ title, run });
   };
 
   const handlePasskeyConfirm = async (passkey: string) => {
-    if (!passkeyRequest) return;
+    if (!passkeyRequest || passkeyLoading) return;
     setPasskeyLoading(true);
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
     try {
       await passkeyRequest.run(passkey);
+      setPasskeyRequest(null);
+    } catch (error: any) {
+      const msg = error?.message || 'Xác thực passkey thất bại!';
+      setPasskeyError(msg);
+      if (error instanceof ApiError && error.status === 429) {
+        setPasskeyRetryAfter(error.retryAfter ?? 60);
+      }
+      showError(msg);
     } finally {
       setPasskeyLoading(false);
-      setPasskeyRequest(null);
     }
   };
 
@@ -95,6 +117,11 @@ export default function Warehouse_Page() {
 
   useEffect(() => {
     loadWarehouses();
+    return () => {
+      if (searchTimeoutRef.current) {
+        clearTimeout(searchTimeoutRef.current);
+      }
+    };
   }, []);
 
   // Click outside to close search dropdown
@@ -195,18 +222,17 @@ export default function Warehouse_Page() {
       return;
     }
     
-    searchTimeoutRef.current = setTimeout(async () => {
+    searchTimeoutRef.current = window.setTimeout(async () => {
       setIsSearchingUsers(true);
       try {
-        const token = localStorage.getItem('access_token');
-        const response = await fetch(`${BASE_URL}/users?search=${encodeURIComponent(query)}&limit=5`, {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
-        });
+        const response = await apiFetch(
+          `${BASE_URL}/users?search=${encodeURIComponent(query)}&limit=5`
+        );
         if (response.ok) {
           const data = await response.json();
           setUserSearchResults(data.users || []);
+        } else {
+          setUserSearchResults([]);
         }
       } catch (error) {
         console.error('Error searching users:', error);
@@ -224,7 +250,15 @@ export default function Warehouse_Page() {
     setUserSearchQuery('');
   };
   
+  const syncWarehouses = async () => {
+    await Promise.all([
+      loadWarehouses(),
+      useCompanyStore.getState().loadWarehouses(),
+    ]);
+  };
+
   const handleSubmit = async () => {
+    if (isSubmittingRef.current) return;
     if (!formData.name.trim() || !formData.code.trim()) {
       showWarning('Vui lòng nhập tên kho và mã kho!');
       return;
@@ -232,29 +266,29 @@ export default function Warehouse_Page() {
     
     if (editingWarehouse) {
       requirePasskey('Xác thực để cập nhật kho', async (passkey) => {
-        try {
-          await apiUpdateWarehouse(editingWarehouse.id, formData, passkey);
-          showSuccess('Đã cập nhật kho thành công!');
-          setShowFormModal(false);
-          resetForm();
-          loadWarehouses();
-        } catch (error: any) {
-          console.error('Submit warehouse error:', error);
-          showError(error.message || 'Không thể lưu kho!');
-        }
+        await apiUpdateWarehouse(editingWarehouse.id, formData, passkey);
+        showSuccess('Đã cập nhật kho thành công!');
+        setShowFormModal(false);
+        resetForm();
+        await syncWarehouses();
       });
       return;
     }
 
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
     try {
       await apiCreateWarehouse(formData as WarehouseCreate);
       showSuccess('Đã thêm kho thành công!');
       setShowFormModal(false);
       resetForm();
-      loadWarehouses();
+      await syncWarehouses();
     } catch (error: any) {
       console.error('Submit warehouse error:', error);
       showError(error.message || 'Không thể lưu kho!');
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
   
@@ -313,14 +347,10 @@ export default function Warehouse_Page() {
     
     const updatedManagers = selectedWarehouse.managers.filter(m => m.email !== managerEmail);
     requirePasskey('Xác thực để xóa người quản lý', async (passkey) => {
-      try {
-        await apiUpdateWarehouse(selectedWarehouse.id, { managers: updatedManagers }, passkey);
-        showSuccess('Đã xóa người quản lý thành công');
-        loadWarehouses();
-        setSelectedWarehouse({ ...selectedWarehouse, managers: updatedManagers });
-      } catch (error: any) {
-        showError(error.message || 'Không thể xóa người quản lý');
-      }
+      await apiUpdateWarehouse(selectedWarehouse.id, { managers: updatedManagers }, passkey);
+      showSuccess('Đã xóa người quản lý thành công');
+      setSelectedWarehouse({ ...selectedWarehouse, managers: updatedManagers });
+      await syncWarehouses();
     });
   };
   
@@ -339,27 +369,19 @@ export default function Warehouse_Page() {
       m.email === managerEmail ? { ...m, position: newPosition } : m
     );
     requirePasskey('Xác thực để đổi chức vụ', async (passkey) => {
-      try {
-        await apiUpdateWarehouse(selectedWarehouse.id, { managers: updatedManagers }, passkey);
-        showSuccess('Đã cập nhật chức vụ thành công');
-        loadWarehouses();
-        setSelectedWarehouse({ ...selectedWarehouse, managers: updatedManagers });
-      } catch (error: any) {
-        showError(error.message || 'Không thể cập nhật chức vụ');
-      }
+      await apiUpdateWarehouse(selectedWarehouse.id, { managers: updatedManagers }, passkey);
+      showSuccess('Đã cập nhật chức vụ thành công');
+      setSelectedWarehouse({ ...selectedWarehouse, managers: updatedManagers });
+      await syncWarehouses();
     });
   };
   
   const handleDelete = async (id: number) => {
     if (!confirm('Bạn có chắc muốn xóa kho này?')) return;
     requirePasskey('Xác thực để xóa kho', async (passkey) => {
-      try {
-        await apiDeleteWarehouse(id, passkey);
-        showSuccess('Đã xóa kho thành công!');
-        loadWarehouses();
-      } catch (error: any) {
-        showError(error.message || 'Không thể xóa kho!');
-      }
+      await apiDeleteWarehouse(id, passkey);
+      showSuccess('Đã xóa kho thành công!');
+      await syncWarehouses();
     });
   };
   
@@ -367,7 +389,7 @@ export default function Warehouse_Page() {
     try {
       await apiSetActiveWarehouse(id);
       showSuccess('Đã đổi kho active thành công!');
-      loadWarehouses();
+      await syncWarehouses();
     } catch (error: any) {
       showError(error.message || 'Không thể đổi kho active!');
     }
@@ -381,13 +403,16 @@ export default function Warehouse_Page() {
           <h1 className="text-2xl font-bold text-[var(--text-1)]">Kho hàng</h1>
           <p className="text-[var(--text-3)] text-sm mt-1">Quản lý kho hàng và thống kê hàng hóa</p>
         </div>
-        <button 
-          onClick={handleOpenAddModal}
-          className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
-        >
-          <Icon name="plus" size="sm" />
-          Thêm kho
-        </button>
+        {isAdmin && (
+          <button 
+            data-shortcut="add"
+            onClick={handleOpenAddModal}
+            className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
+          >
+            <Icon name="plus" size="sm" />
+            Thêm kho
+          </button>
+        )}
       </div>
 
       {/* Table */}
@@ -459,29 +484,37 @@ export default function Warehouse_Page() {
                     )}
                   </td>
                   <td className="px-4 py-3.5 text-center">
-                    <div className="flex items-center justify-center gap-2" onClick={(e) => e.stopPropagation()}>
-                      {!wh.is_active && (
+                    {isManager ? (
+                      <div className="flex items-center justify-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        {!wh.is_active && (
+                          <button 
+                            onClick={() => handleSetActive(wh.id)}
+                            className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--success-light)] text-[var(--success)] text-[13px] font-medium border border-[var(--success)]/20 hover:border-[var(--success)]/40 transition-colors"
+                            title="Đặt làm kho active"
+                          >
+                            <Icon name="check" size="sm" />
+                          </button>
+                        )}
                         <button 
-                          onClick={() => handleSetActive(wh.id)}
-                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--success-light)] text-[var(--success)] text-[13px] font-medium border border-[var(--success)]/20 hover:border-[var(--success)]/40 transition-colors"
-                          title="Đặt làm kho active"
+                          onClick={() => handleOpenEditModal(wh)}
+                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
+                          title="Chỉnh sửa kho"
                         >
-                          <Icon name="check" size="sm" />
+                          <Icon name="pen" size="sm" />
                         </button>
-                      )}
-                      <button 
-                        onClick={() => handleOpenEditModal(wh)}
-                        className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
-                      >
-                        <Icon name="pen" size="sm" />
-                      </button>
-                      <button 
-                        onClick={() => handleDelete(wh.id)}
-                        className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
-                      >
-                        <Icon name="trash" size="sm" />
-                      </button>
-                    </div>
+                        {isAdmin && (
+                          <button 
+                            onClick={() => handleDelete(wh.id)}
+                            className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
+                            title="Xóa kho"
+                          >
+                            <Icon name="trash" size="sm" />
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-[12px] text-[var(--text-3)]">Chỉ xem</span>
+                    )}
                   </td>
                 </tr>
               ))
@@ -579,7 +612,9 @@ export default function Warehouse_Page() {
                         ref={dropdownRef}
                         className="absolute z-50 top-full left-0 right-0 mt-1 bg-[var(--surface-1)] border border-[var(--border)] rounded-lg shadow-lg max-h-48 overflow-auto"
                       >
-                        {userSearchResults.map(user => (
+                        {userSearchResults.map(user => {
+                          const avatarSrc = resolveMediaUrl(user.avatar_url);
+                          return (
                           <button
                             key={user.id}
                             type="button"
@@ -587,8 +622,8 @@ export default function Warehouse_Page() {
                             className="w-full px-3 py-2 flex items-center gap-2 hover:bg-[var(--surface-2)] text-left transition-colors"
                           >
                             <div className="w-8 h-8 rounded-full bg-[var(--primary-light)] flex items-center justify-center overflow-hidden">
-                              {user.avatar_url ? (
-                                <img src={`${BASE_URL}${user.avatar_url}`} alt="" className="w-full h-full object-cover" />
+                              {avatarSrc ? (
+                                <img src={avatarSrc} alt="" className="w-full h-full object-cover" />
                               ) : (
                                 <Icon name="user" size="sm" className="text-[var(--primary)]" />
                               )}
@@ -600,7 +635,8 @@ export default function Warehouse_Page() {
                               <p className="text-xs text-[var(--text-3)] truncate">{user.email}</p>
                             </div>
                           </button>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                     {activeManagerIndex === index && isSearchingUsers && (
@@ -654,19 +690,23 @@ export default function Warehouse_Page() {
           {/* Buttons */}
           <div className="flex gap-3 pt-4">
             <button
+              type="button"
               onClick={() => {
                 setShowFormModal(false);
                 resetForm();
               }}
-              className="flex-1 h-10 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] hover:bg-[var(--surface-3)] transition-colors font-medium"
+              disabled={isSubmitting}
+              className="flex-1 h-10 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] hover:bg-[var(--surface-3)] transition-colors font-medium disabled:opacity-50"
             >
               Hủy
             </button>
             <button
+              type="button"
               onClick={handleSubmit}
-              className="flex-1 h-10 rounded-xl bg-[var(--primary)] text-white font-semibold hover:opacity-90 transition-opacity"
+              disabled={isSubmitting}
+              className="flex-1 h-10 rounded-xl bg-[var(--primary)] text-white font-semibold hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {editingWarehouse ? 'Cập nhật' : 'Thêm mới'}
+              {isSubmitting ? 'Đang lưu...' : editingWarehouse ? 'Cập nhật' : 'Thêm mới'}
             </button>
           </div>
         </div>
@@ -893,7 +933,7 @@ export default function Warehouse_Page() {
 
                 {selectedWarehouse.managers && selectedWarehouse.managers.length > 0 ? (
                   <div className="space-y-3">
-                    {selectedWarehouse.managers
+                    {[...selectedWarehouse.managers]
                       .sort((a, b) => getPositionLevel(b.position) - getPositionLevel(a.position))
                       .map((manager, idx) => {
                         const isCurrentUser = currentUser?.email === manager.email;
@@ -962,7 +1002,7 @@ export default function Warehouse_Page() {
                                 )}
                               </div>
 
-                              {canEdit && (
+                              {isManager && canEdit && (
                                 <button
                                   onClick={() => handleRemoveManagerFromWarehouse(manager.email)}
                                   className="ml-4 h-9 w-9 flex items-center justify-center rounded-lg bg-[var(--danger-light)] text-[var(--danger)] border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
@@ -1010,10 +1050,16 @@ export default function Warehouse_Page() {
 
       <PasskeyModal
         isOpen={passkeyRequest !== null}
-        onClose={() => setPasskeyRequest(null)}
+        onClose={() => {
+          setPasskeyRequest(null);
+          setPasskeyError(null);
+          setPasskeyRetryAfter(null);
+        }}
         onConfirm={handlePasskeyConfirm}
         title={passkeyRequest?.title}
         loading={passkeyLoading}
+        error={passkeyError}
+        retryAfter={passkeyRetryAfter}
       />
     </div>
   );

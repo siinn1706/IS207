@@ -21,7 +21,7 @@ class RtController
         return DB::table('rt_conversation_members')->where('conversation_id', $conversationId)->where('user_id', $userId)->first();
     }
 
-    private static function conversationDto(object $conv, int $unread, ?array $last): array
+    private static function conversationDto(object $conv, int $unread, ?array $last, ?array $members = null): array
     {
         return [
             'id' => $conv->id,
@@ -31,59 +31,57 @@ class RtController
             'relatedEntityId' => $conv->related_entity_id,
             'createdAt' => Legacy::isoZ($conv->created_at),
             'updatedAt' => Legacy::isoZ($conv->updated_at),
-            'members' => Dto::members($conv->id, [Legacy::class, 'iso']),
+            'members' => $members ?? Dto::members($conv->id, [Legacy::class, 'iso']),
             'lastMessage' => $last,
             'unreadCount' => $unread,
         ];
     }
 
+    private static function listConversations(string $uid, bool $accepted, bool $orderByUpdated): array
+    {
+        $ids = DB::table('rt_conversation_members')
+            ->where('user_id', $uid)
+            ->where('is_accepted', $accepted)
+            ->pluck('conversation_id')
+            ->all();
+        if (! $ids) {
+            return [];
+        }
+        $query = DB::table('rt_conversations')->whereIn('id', $ids);
+        if ($orderByUpdated) {
+            $query->orderByDesc('updated_at');
+        }
+        $convs = $query->get();
+        $convIds = $convs->pluck('id')->all();
+        $membersByConv = Dto::membersByConversation($convIds, [Legacy::class, 'iso']);
+        $lastByConv = Dto::lastMessagesByConversation($convIds);
+        $unreadByConv = Dto::unreadCountsByConversation($convIds, $uid);
+
+        $out = [];
+        foreach ($convs as $conv) {
+            $out[] = self::conversationDto(
+                $conv,
+                $unreadByConv[$conv->id] ?? 0,
+                $lastByConv[$conv->id] ?? null,
+                $membersByConv[$conv->id] ?? []
+            );
+        }
+
+        return $out;
+    }
+
     public function conversations(Request $r)
     {
         $uid = Auth::user($r)['id'];
-        $ids = DB::table('rt_conversation_members')->where('user_id', $uid)->where('is_accepted', true)->pluck('conversation_id')->all();
-        if (! $ids) {
-            return Http::json([]);
-        }
-        $convs = DB::table('rt_conversations')->whereIn('id', $ids)->orderByDesc('updated_at')->get();
-        $out = [];
-        foreach ($convs as $conv) {
-            $unread = 0;
-            $last = Dto::lastMessage($conv->id);
-            if ($last) {
-                $lastReadAt = DB::table('rt_message_receipts as r')
-                    ->join('rt_messages as m', 'm.id', '=', 'r.message_id')
-                    ->where('r.user_id', $uid)->whereNotNull('r.read_at')->where('m.conversation_id', $conv->id)
-                    ->orderByDesc('r.read_at')->value('m.created_at');
-                $q = DB::table('rt_messages')->where('conversation_id', $conv->id)->where('sender_id', '!=', $uid)->whereNull('deleted_at');
-                if ($lastReadAt) {
-                    $q->where('created_at', '>', $lastReadAt);
-                }
-                $unread = $q->count();
-            }
-            $out[] = self::conversationDto($conv, $unread, $last);
-        }
 
-        return Http::json($out);
+        return Http::json(self::listConversations($uid, true, true));
     }
 
     public function pending(Request $r)
     {
         $uid = Auth::user($r)['id'];
-        $ids = DB::table('rt_conversation_members')->where('user_id', $uid)->where('is_accepted', false)->pluck('conversation_id')->all();
-        if (! $ids) {
-            return Http::json([]);
-        }
-        $out = [];
-        foreach (DB::table('rt_conversations')->whereIn('id', $ids)->get() as $conv) {
-            $unread = DB::table('rt_messages as m')
-                ->where('m.conversation_id', $conv->id)->where('m.sender_id', '!=', $uid)->whereNull('m.deleted_at')
-                ->whereNotExists(fn ($q) => $q->from('rt_message_receipts as r')->whereColumn('r.message_id', 'm.id')
-                    ->where('r.user_id', $uid)->whereNotNull('r.read_at'))
-                ->count();
-            $out[] = self::conversationDto($conv, $unread, Dto::lastMessage($conv->id));
-        }
 
-        return Http::json($out);
+        return Http::json(self::listConversations($uid, false, false));
     }
 
     public function direct(Request $r)
@@ -96,35 +94,38 @@ class RtController
         $other = $d['email']
             ? DB::table('users')->where('email', strtolower(trim($d['email'])))->first()
             : DB::table('users')->find($d['other_user_id']);
-        if (! $other) {
+        if (! $other || ! $other->is_verified) {
             Http::fail(404, 'Không tìm thấy người dùng');
         }
         if ($other->id === $uid) {
             Http::fail(400, 'Không thể chat với chính bạn');
         }
-        $want = [$uid, $other->id];
-        sort($want);
-        $members = DB::table('rt_conversation_members as m')->join('rt_conversations as c', 'c.id', '=', 'm.conversation_id')
-            ->where('c.type', 'direct')->orderBy('c.rowid')->get(['m.conversation_id', 'm.user_id']);
-        $byConv = [];
-        foreach ($members as $m) {
-            $byConv[$m->conversation_id][] = $m->user_id;
-        }
-        foreach ($byConv as $cid => $uids) {
-            sort($uids);
-            if ($uids === $want) {
-                return Http::json(['conversation_id' => $cid]);
+        $cid = DB::transaction(function () use ($uid, $other): string {
+            $existing = DB::selectOne(
+                "SELECT c.id
+                 FROM rt_conversations c
+                 JOIN rt_conversation_members m1 ON m1.conversation_id = c.id AND m1.user_id = ?
+                 JOIN rt_conversation_members m2 ON m2.conversation_id = c.id AND m2.user_id = ?
+                 WHERE c.type = 'direct'
+                   AND (SELECT COUNT(*) FROM rt_conversation_members mc WHERE mc.conversation_id = c.id) = 2
+                 ORDER BY c.rowid
+                 LIMIT 1",
+                [$uid, $other->id]
+            );
+            if ($existing) {
+                return (string) $existing->id;
             }
-        }
-        $cid = Legacy::uuid4();
-        DB::transaction(function () use ($cid, $uid, $other) {
+            $newId = Legacy::uuid4();
             $now = Legacy::now();
-            DB::table('rt_conversations')->insert(['id' => $cid, 'type' => 'direct', 'title' => null, 'created_at' => $now, 'updated_at' => $now]);
-            foreach ([$uid, $other->id] as $id) {
-                DB::table('rt_conversation_members')->insert([
-                    'conversation_id' => $cid, 'user_id' => $id, 'role' => 'member', 'joined_at' => $now, 'is_accepted' => $id === $uid,
-                ]);
-            }
+            DB::table('rt_conversations')->insert([
+                'id' => $newId, 'type' => 'direct', 'title' => null, 'created_at' => $now, 'updated_at' => $now,
+            ]);
+            DB::table('rt_conversation_members')->insert([
+                ['conversation_id' => $newId, 'user_id' => $uid, 'role' => 'member', 'joined_at' => $now, 'is_accepted' => true],
+                ['conversation_id' => $newId, 'user_id' => $other->id, 'role' => 'member', 'joined_at' => $now, 'is_accepted' => false],
+            ]);
+
+            return $newId;
         });
 
         return Http::json(['conversation_id' => $cid]);
@@ -135,7 +136,7 @@ class RtController
         $uid = Auth::user($r)['id'];
         $q = Validate::query($r, [
             'after' => ['?str', 'default' => null], 'before' => ['?str', 'default' => null],
-            'limit' => ['int', 'default' => 50, 'le' => 100],
+            'limit' => ['int', 'default' => 50, 'ge' => 1, 'le' => 100],
         ]);
         if (! DB::table('rt_conversations')->where('id', $conversationId)->exists()) {
             Http::fail(404, 'Conversation not found');
@@ -145,13 +146,19 @@ class RtController
         }
         $query = DB::table('rt_messages')->where('conversation_id', $conversationId)->whereNull('deleted_at');
         if ($q['after']) {
-            $ref = DB::table('rt_messages')->where('id', $q['after'])->value('created_at');
+            $ref = DB::table('rt_messages')
+                ->where('id', $q['after'])
+                ->where('conversation_id', $conversationId)
+                ->value('created_at');
             if ($ref) {
                 $query->where('created_at', '>', $ref);
             }
             $query->orderBy('created_at');
         } elseif ($q['before']) {
-            $ref = DB::table('rt_messages')->where('id', $q['before'])->value('created_at');
+            $ref = DB::table('rt_messages')
+                ->where('id', $q['before'])
+                ->where('conversation_id', $conversationId)
+                ->value('created_at');
             if ($ref) {
                 $query->where('created_at', '<', $ref);
             }
@@ -200,19 +207,33 @@ class RtController
     {
         $uid = Auth::user($r)['id'];
         [$d] = Validate::body($r, ['delete_history' => ['bool', 'default' => false]]);
-        if (! self::isMember($conversationId, $uid)) {
-            Http::fail(404, 'Conversation not found or you are not a member');
-        }
         DB::transaction(function () use ($d, $conversationId, $uid) {
+            $member = self::isMember($conversationId, $uid);
+            if (! $member) {
+                Http::fail(404, 'Conversation not found or you are not a member');
+            }
             if ($d['delete_history']) {
+                if ((bool) $member->is_accepted) {
+                    Http::fail(403, 'Cannot delete history of an accepted conversation');
+                }
                 $ids = DB::table('rt_messages')->where('conversation_id', $conversationId)->pluck('id')->all();
                 if ($ids) {
                     DB::table('rt_message_receipts')->whereIn('message_id', $ids)->delete();
+                    DB::table('rt_message_reactions')->whereIn('message_id', $ids)->delete();
                 }
+                DB::table('rt_pinned_messages')->where('conversation_id', $conversationId)->delete();
                 DB::table('rt_messages')->where('conversation_id', $conversationId)->delete();
                 DB::table('rt_conversation_members')->where('conversation_id', $conversationId)->delete();
                 DB::table('rt_conversations')->where('id', $conversationId)->delete();
             } else {
+                $ids = DB::table('rt_messages')->where('conversation_id', $conversationId)->pluck('id')->all();
+                if ($ids) {
+                    DB::table('rt_message_receipts')
+                        ->whereIn('message_id', $ids)
+                        ->where('user_id', $uid)
+                        ->whereNull('read_at')
+                        ->delete();
+                }
                 DB::table('rt_conversation_members')->where('conversation_id', $conversationId)->where('user_id', $uid)->delete();
             }
         });
@@ -234,7 +255,10 @@ class RtController
             Http::fail(429, 'Too many requests');
         }
         RateLimiter::hit($key, 60);
-        $user = DB::table('users')->where('email', strtolower(trim($q['email'])))->first();
+        $user = DB::table('users')
+            ->where('email', strtolower(trim($q['email'])))
+            ->where('is_verified', true)
+            ->first();
         if (! $user) {
             Http::fail(404, 'User not found');
         }
@@ -250,11 +274,8 @@ class RtController
     private static function messageForMember(string $messageId, string $uid): object
     {
         $m = DB::table('rt_messages')->find($messageId);
-        if (! $m) {
+        if (! $m || ! self::isMember($m->conversation_id, $uid)) {
             Http::fail(404, 'Message not found');
-        }
-        if (! self::isMember($m->conversation_id, $uid)) {
-            Http::fail(403, 'Not a conversation member');
         }
 
         return $m;
@@ -334,7 +355,7 @@ class RtController
         if (! self::isMember($conversationId, $uid)) {
             Http::fail(403, 'Not a conversation member');
         }
-        if (! DB::table('rt_messages')->where('id', $messageId)->where('conversation_id', $conversationId)->exists()) {
+        if (! DB::table('rt_messages')->where('id', $messageId)->where('conversation_id', $conversationId)->whereNull('deleted_at')->exists()) {
             Http::fail(404, 'Message not found');
         }
         if (DB::table('rt_pinned_messages')->where('conversation_id', $conversationId)->where('message_id', $messageId)->exists()) {

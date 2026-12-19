@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS users (
 	passkey_hash VARCHAR, 
 	role VARCHAR, 
 	is_verified BOOLEAN, 
+	token_version INTEGER NOT NULL DEFAULT 1, 
 	created_at DATETIME, 
 	updated_at DATETIME, 
 	PRIMARY KEY (id)
@@ -161,6 +162,8 @@ CREATE TABLE IF NOT EXISTS items (
 	quantity INTEGER, 
 	description TEXT, 
 	expiry_date DATETIME, 
+	purchase_price FLOAT, 
+	image_url TEXT, 
 	created_at DATETIME, 
 	updated_at DATETIME, 
 	PRIMARY KEY (id), 
@@ -267,3 +270,11 @@ CREATE TABLE IF NOT EXISTS rt_pinned_messages (
 );
 CREATE INDEX IF NOT EXISTS ix_rt_pinned_messages_pinned_at ON rt_pinned_messages (pinned_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rt_messages_sender_client ON rt_messages(sender_id, client_message_id);
+CREATE TABLE IF NOT EXISTS uploaded_files (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	folder VARCHAR(32) NOT NULL,
+	filename VARCHAR(255) NOT NULL,
+	owner_user_id VARCHAR(36) NOT NULL,
+	created_at DATETIME NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_uploaded_files_folder_filename ON uploaded_files (folder, filename);

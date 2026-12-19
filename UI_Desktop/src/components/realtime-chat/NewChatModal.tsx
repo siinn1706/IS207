@@ -6,7 +6,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useThemeStore } from "../../theme/themeStore";
 import { useRTChatStore } from "../../state/rt_chat_store";
-import { BASE_URL } from "../../app/api_client";
+import { apiFetch, BASE_URL, throwApiError } from "../../app/api_client";
 import { useAuthStore } from "../../state/auth_store";
 import Icon from "../ui/Icon";
 import { resolveMediaUrl, getInitials } from "../../utils/mediaUrl";
@@ -35,7 +35,14 @@ export default function NewChatModal({ onClose, onSuccess }: {
   
   useEffect(() => {
     inputRef.current?.focus();
-  }, []);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isCreating) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose, isCreating]);
   
   useEffect(() => {
     if (!email.trim()) {
@@ -74,14 +81,8 @@ export default function NewChatModal({ onClose, onSuccess }: {
     setResult(null);
     
     try {
-      const token = useAuthStore.getState().token;
-      const response = await fetch(
-        `${BASE_URL}/rt/users/lookup?email=${encodeURIComponent(searchEmail)}`,
-        {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
-        }
+      const response = await apiFetch(
+        `${BASE_URL}/rt/users/lookup?email=${encodeURIComponent(searchEmail)}`
       );
       
       if (response.status === 404) {
@@ -95,7 +96,7 @@ export default function NewChatModal({ onClose, onSuccess }: {
       }
       
       if (!response.ok) {
-        throw new Error('Failed to search user');
+        await throwApiError(response, 'Không thể tìm kiếm người dùng');
       }
       
       const data: UserSearchResult = await response.json();
@@ -135,6 +136,9 @@ export default function NewChatModal({ onClose, onSuccess }: {
   
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Tin nhắn mới"
       className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-fadeIn"
       onClick={onClose}
     >

@@ -3,6 +3,7 @@
 from typing import Optional, List
 from fastapi import HTTPException, status, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .database import get_db, UserModel
@@ -27,6 +28,12 @@ ROLE_PERMISSIONS = {
         'stock:read', 'stock:write',
     ],
 }
+
+
+def normalize_role(role: Optional[str]) -> str:
+    """Normalize persisted user role values into the canonical role set."""
+    norm = (role or "").strip().lower()
+    return norm if norm in ROLE_PERMISSIONS else "staff"
 
 
 def get_current_user(
@@ -73,12 +80,21 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account not verified"
         )
-    
+
+    db_tv = int(user.token_version) if user.token_version is not None else 1
+    token_tv = payload.get("tv")
+    if type(token_tv) is not int or token_tv != db_tv:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     return {
         "id": user.id,
         "username": user.username,
         "email": user.email,
-        "role": user.role
+        "role": normalize_role(user.role),
     }
 
 
