@@ -798,18 +798,34 @@ def get_monthly_trend(db: Session = Depends(get_db), current_user: dict = Depend
     from datetime import timedelta
     month_names = ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"]
     twelve_months_ago = datetime.now(timezone.utc) - timedelta(days=365)
-    
-    transactions = db.query(StockTransactionModel).filter(
-        StockTransactionModel.timestamp >= twelve_months_ago,
-        StockTransactionModel.type == TransactionType.IN.value
+
+    records = db.query(StockInRecordModel).filter(
+        or_(
+            StockInRecordModel.status.is_(None),
+            StockInRecordModel.status != RecordStatus.CANCELLED.value,
+        )
     ).all()
-    
+
     monthly_data = {month: 0 for month in month_names}
-    for tx in transactions:
-        month_key = tx.timestamp.month - 1
-        if 0 <= month_key < 12:
-            monthly_data[month_names[month_key]] += tx.quantity
-    
+    for rec in records:
+        dt = None
+        if rec.date:
+            try:
+                dt = datetime.fromisoformat(str(rec.date).strip().replace("Z", "+00:00"))
+            except ValueError:
+                dt = None
+        if dt is None and rec.created_at is not None:
+            dt = rec.created_at
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            if dt >= twelve_months_ago:
+                month_key = dt.month - 1
+                if 0 <= month_key < 12:
+                    monthly_data[month_names[month_key]] += int(rec.total_quantity or 0)
+
     return [schemas.MonthlyTrend(month=month, value=monthly_data[month]) for month in month_names]
 
 
@@ -1525,7 +1541,7 @@ def delete_warehouse(
     if has_refs:
         raise HTTPException(
             status_code=409,
-            detail="Không thể xóa kho đang có phiếu nhập/xuất hoặc giao dịch liên quan",
+            detail=f"Không thể xóa kho '{wh_code}' vì vẫn còn phiếu hoặc giao dịch liên quan",
         )
 
     was_active = db_warehouse.is_active
