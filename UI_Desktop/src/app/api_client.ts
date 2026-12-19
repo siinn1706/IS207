@@ -19,23 +19,9 @@ async function getAuthHeaders(): Promise<HeadersInit> {
     const token = useAuthStore.getState().token;
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
-      return headers;
     }
   } catch (e) {
     console.warn("Error reading token from store:", e);
-  }
-
-  try {
-    const { getAuth, getIdToken } = await import('firebase/auth');
-    const auth = getAuth();
-    const user = auth.currentUser;
-    
-    if (user) {
-      const token = await getIdToken(user);
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-  } catch (error) {
-    console.debug('Firebase auth not available:', error);
   }
   
   return headers;
