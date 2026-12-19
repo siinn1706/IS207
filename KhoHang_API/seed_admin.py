@@ -14,7 +14,19 @@ import bcrypt
 from sqlalchemy.exc import IntegrityError
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PASSKEY_RE = re.compile(r"^\d{6}$")
 BCRYPT_MAX_BYTES = 72
+
+
+def validate_seed_credentials(email: str, password: str, passkey: str) -> str | None:
+    """Validate email, password, and 6-digit numeric passkey for admin seeding."""
+    if not email or len(email) > 254 or not EMAIL_RE.match(email):
+        return "Invalid email format"
+    if not (12 <= len(password) <= 100) or len(password.encode("utf-8")) > BCRYPT_MAX_BYTES:
+        return "Password must be 12-100 characters and at most 72 UTF-8 bytes"
+    if not PASSKEY_RE.fullmatch(passkey):
+        return "Passkey must be an exact 6-digit numeric PIN (0-9)"
+    return None
 
 
 def hash_password_simple(password: str) -> str:
@@ -32,16 +44,11 @@ def seed_admin() -> int:
 
     email = input("Admin email: ").strip().lower()
     password = getpass("Admin password (12-72 UTF-8 bytes): ")
-    passkey = getpass("Admin passkey (8-50 chars, max 72 UTF-8 bytes): ")
+    passkey = getpass("Admin passkey (6 digits): ").strip()
 
-    if not email or len(email) > 254 or not EMAIL_RE.match(email):
-        print("✗ Invalid email format", file=sys.stderr)
-        return 1
-    if not (12 <= len(password) <= 100) or len(password.encode("utf-8")) > BCRYPT_MAX_BYTES:
-        print("✗ Password must be 12-100 characters and at most 72 UTF-8 bytes", file=sys.stderr)
-        return 1
-    if not (8 <= len(passkey) <= 50) or len(passkey.encode("utf-8")) > BCRYPT_MAX_BYTES:
-        print("✗ Passkey must be 8-50 characters and at most 72 UTF-8 bytes", file=sys.stderr)
+    error = validate_seed_credentials(email, password, passkey)
+    if error is not None:
+        print(f"✗ {error}", file=sys.stderr)
         return 1
 
     from app.database import SessionLocal, UserModel
