@@ -615,25 +615,84 @@ class RealtimeAndCliTest extends TestCase
         $work = sys_get_temp_dir().'/khohang_cli_sym_'.bin2hex(random_bytes(4));
         $backupDir = "$work/bad_symlink";
         $targetDir = "$work/target";
+        $goodBackup = "$work/good_backup";
+        $badTarget = "$work/bad_target";
+        $outsideTargetDir = "$work/outside_dst";
         @mkdir("$backupDir/uploads/rt_files", 0775, true);
         @mkdir($targetDir, 0775, true);
+        @mkdir("$goodBackup/uploads/rt_files", 0775, true);
+        @mkdir("$badTarget/uploads", 0775, true);
+        @mkdir($outsideTargetDir, 0775, true);
+        $junctions = [];
 
         try {
             self::createSampleSqliteDb("$backupDir/data.db", 'valid-db');
+            self::createSampleSqliteDb("$goodBackup/data.db", 'good-db');
+            file_put_contents("$goodBackup/uploads/rt_files/ok.txt", 'valid-upload');
+            file_put_contents("$goodBackup/manifest.json", json_encode([
+                'data.db' => hash_file('sha256', "$goodBackup/data.db"),
+                'uploads/rt_files/ok.txt' => hash_file('sha256', "$goodBackup/uploads/rt_files/ok.txt"),
+            ]));
+
             $outside = "$work/secret_outside.txt";
             file_put_contents($outside, 'secret-content');
             $linkPath = "$backupDir/uploads/rt_files/linked.txt";
-            if (! @symlink($outside, $linkPath)) {
+
+            if (@symlink($outside, $linkPath)) {
+                file_put_contents("$backupDir/manifest.json", json_encode([
+                    'data.db' => hash_file('sha256', "$backupDir/data.db"),
+                    'uploads/rt_files/linked.txt' => hash_file('sha256', $outside),
+                ]));
+
+                $this->runRestoreIsolated(['backup' => $backupDir, 'target' => $targetDir, '--force' => true], 1);
+                $this->assertFileDoesNotExist("$targetDir/uploads/rt_files/linked.txt");
+
+                $this->assertTrue(@symlink($outsideTargetDir, "$badTarget/uploads/rt_files"));
+                $this->runRestoreIsolated(['backup' => $goodBackup, 'target' => $badTarget, '--force' => true], 1);
+                $this->assertFileDoesNotExist("$outsideTargetDir/ok.txt");
+            } elseif (PHP_OS_FAMILY === 'Windows') {
+                $outsideDir = "$work/outside_src";
+                @mkdir($outsideDir, 0775, true);
+                $outsideFile = "$outsideDir/linked.txt";
+                file_put_contents($outsideFile, 'secret-content');
+                @rmdir("$backupDir/uploads/rt_files");
+
+                $jSrc = str_replace('/', DIRECTORY_SEPARATOR, "$backupDir/uploads/rt_files");
+                $jSrcTarget = str_replace('/', DIRECTORY_SEPARATOR, $outsideDir);
+                exec('cmd /c mklink /J '.escapeshellarg($jSrc).' '.escapeshellarg($jSrcTarget).' 2>NUL', $o1, $rc1);
+                if ($rc1 !== 0) {
+                    $this->markTestSkipped('Symlink and directory junction creation unavailable on this OS');
+                }
+                $junctions[] = $jSrc;
+
+                file_put_contents("$backupDir/manifest.json", json_encode([
+                    'data.db' => hash_file('sha256', "$backupDir/data.db"),
+                    'uploads/rt_files/linked.txt' => hash_file('sha256', $outsideFile),
+                ]));
+
+                $this->runRestoreIsolated(['backup' => $backupDir, 'target' => $targetDir, '--force' => true], 1);
+                $this->assertFileDoesNotExist("$targetDir/uploads/rt_files/linked.txt");
+                $this->assertFileExists($outsideFile);
+
+                $jDst = str_replace('/', DIRECTORY_SEPARATOR, "$badTarget/uploads/rt_files");
+                $jDstTarget = str_replace('/', DIRECTORY_SEPARATOR, $outsideTargetDir);
+                exec('cmd /c mklink /J '.escapeshellarg($jDst).' '.escapeshellarg($jDstTarget).' 2>NUL', $o2, $rc2);
+                $this->assertSame(0, $rc2, 'Expected unprivileged Windows directory junction creation to succeed');
+                $junctions[] = $jDst;
+
+                $this->runRestoreIsolated(['backup' => $goodBackup, 'target' => $badTarget, '--force' => true], 1);
+                $this->assertFileDoesNotExist("$outsideTargetDir/ok.txt");
+            } else {
                 $this->markTestSkipped('Symlink creation requires elevated privileges on this OS');
             }
-            file_put_contents("$backupDir/manifest.json", json_encode([
-                'data.db' => hash_file('sha256', "$backupDir/data.db"),
-                'uploads/rt_files/linked.txt' => hash_file('sha256', $outside),
-            ]));
-
-            $this->runRestoreIsolated(['backup' => $backupDir, 'target' => $targetDir, '--force' => true], 1);
-            $this->assertFileDoesNotExist("$targetDir/uploads/rt_files/linked.txt");
         } finally {
+            foreach ($junctions as $j) {
+                if (PHP_OS_FAMILY === 'Windows') {
+                    exec('cmd /c rmdir '.escapeshellarg($j).' 2>NUL');
+                } else {
+                    @unlink($j);
+                }
+            }
             self::removeDir($work);
         }
     }

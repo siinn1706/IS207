@@ -43,17 +43,52 @@ class Restore extends Command
         return $name !== '' && $name !== '.' && $name !== '..' && ! str_starts_with($name, '.');
     }
 
+    private static function isLinkOrJunction(string $path, ?string $expectedParentReal = null): bool
+    {
+        $clean = rtrim($path, '/\\');
+        if ($clean === '' || preg_match('/^[A-Za-z]:$/', $clean) === 1) {
+            return false;
+        }
+        if (is_link($clean)) {
+            return true;
+        }
+        if (DIRECTORY_SEPARATOR === '\\' && (file_exists($clean) || is_dir($clean))) {
+            $parentReal = $expectedParentReal ?? realpath(dirname($clean));
+            $actualReal = realpath($clean);
+            if ($parentReal === false || $actualReal === false) {
+                return true;
+            }
+            $expectedReal = rtrim($parentReal, '/\\').DIRECTORY_SEPARATOR.basename($clean);
+            if (strcasecmp($actualReal, $expectedReal) !== 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static function hasSymlinkComponent(string $baseDir, string $rel): bool
     {
         $cursor = rtrim($baseDir, '/\\');
-        if (is_link($cursor)) {
+        if (self::isLinkOrJunction($cursor)) {
             return true;
+        }
+        $parentReal = realpath($cursor);
+        if ($parentReal === false) {
+            return false;
         }
         foreach (explode('/', $rel) as $seg) {
             $cursor .= DIRECTORY_SEPARATOR.$seg;
             if (is_link($cursor)) {
                 return true;
             }
+            if (! file_exists($cursor) && ! is_dir($cursor)) {
+                break;
+            }
+            if (self::isLinkOrJunction($cursor, $parentReal)) {
+                return true;
+            }
+            $parentReal = rtrim($parentReal, '/\\').DIRECTORY_SEPARATOR.$seg;
         }
 
         return false;
@@ -80,7 +115,7 @@ class Restore extends Command
     {
         $srcRaw = rtrim((string) $this->argument('backup'), '/\\');
         $dstRaw = rtrim((string) $this->argument('target'), '/\\');
-        if (is_link($srcRaw) || ! is_dir($srcRaw)) {
+        if (self::isLinkOrJunction($srcRaw) || ! is_dir($srcRaw)) {
             $this->error('Backup directory missing or invalid');
 
             return self::FAILURE;
@@ -92,7 +127,7 @@ class Restore extends Command
             return self::FAILURE;
         }
         $manifestPath = "$src/manifest.json";
-        if (is_link($manifestPath) || ! is_file($manifestPath)) {
+        if (self::isLinkOrJunction($manifestPath, $src) || ! is_file($manifestPath)) {
             $this->error('manifest.json missing or invalid');
 
             return self::FAILURE;
@@ -135,7 +170,7 @@ class Restore extends Command
             }
         }
 
-        if (is_link($dstRaw)) {
+        if (self::isLinkOrJunction($dstRaw)) {
             $this->error('Target directory cannot be a symlink');
 
             return self::FAILURE;
@@ -153,7 +188,7 @@ class Restore extends Command
         }
 
         $targetDb = "$dst/data.db";
-        if (is_link($targetDb)) {
+        if (self::isLinkOrJunction($targetDb, $dst)) {
             $this->error('Target data.db cannot be a symlink');
 
             return self::FAILURE;
@@ -220,7 +255,7 @@ class Restore extends Command
         // Clear stale WAL/SHM/journal sidecars only after staged DB passed all checks.
         foreach (['-wal', '-shm', '-journal'] as $suffix) {
             $sidecar = $targetDb.$suffix;
-            if (is_link($sidecar)) {
+            if (self::isLinkOrJunction($sidecar, $dst)) {
                 @unlink($stagedDb);
                 $this->error("Refusing to remove symlink sidecar: $sidecar");
 
