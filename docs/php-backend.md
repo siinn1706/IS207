@@ -6,12 +6,12 @@ Backend mặc định của dự án hiện là `KhoHang_API/php/`. Bản FastAP
 
 | Tiến trình | Lệnh | Cổng mặc định | Vai trò |
 |---|---|---|---|
-| HTTP API | `php artisan serve` (dev) hoặc nginx/Apache + PHP-FPM trỏ vào `php/public` | 8000 | 83 route REST, upload, export |
-| Realtime | `php artisan rt:serve` | 8001 (+ 8002 loopback) | WebSocket `/ws/rt`, nhận sự kiện tồn kho từ HTTP |
+| HTTP API | `php artisan serve` (dev) hoặc nginx/Apache + PHP-FPM trỏ vào `php/public` | 8000 | 90 route HTTP (89 REST/tải tệp + `/uploads/{path}` kiểm soát quyền), upload, export |
+| Realtime | `php artisan rt:serve` | 8001 (`RT_WS_HOST=127.0.0.1`, + 8002 loopback ký HMAC) | WebSocket `/ws/rt`, nhận sự kiện `inventory:updated` và `user:kick` từ HTTP |
 
-Dùng chung với FastAPI: `KhoHang_API/data/data.db` (SQLite), `KhoHang_API/data/uploads/`, `KhoHang_API/templates/`, và file bí mật `KhoHang_API/.env` (`JWT_SECRET`, `SMTP_*`, `GEMINI_API_KEY`). Vì cùng `JWT_SECRET` và cùng định dạng bcrypt, người dùng không phải đăng nhập lại khi chuyển qua lại hai backend.
+Dùng chung với FastAPI: `KhoHang_API/data/data.db` (SQLite, có thể đổi bằng `KHOHANG_DATA_DIR`), `KhoHang_API/data/uploads/`, `KhoHang_API/templates/`, và file cấu hình `KhoHang_API/.env` (`JWT_SECRET`, `CORS_ALLOWED_ORIGINS`, `RT_WS_HOST`, `SMTP_*`, `GEMINI_API_KEY`). Vì cùng `JWT_SECRET`, cùng thuật toán OTP HMAC (`otp-v1`), cùng `users.token_version` và cùng định dạng bcrypt, người dùng không phải đăng nhập lại khi chuyển qua lại hai backend.
 
-`JWT_SECRET` **bắt buộc**: bản PHP từ chối cấp/nhận token nếu thiếu (bản Python âm thầm dùng chuỗi mặc định).
+`JWT_SECRET` **bắt buộc** (tối thiểu 32 ký tự, không trùng chuỗi mẫu): cả bản PHP và bản FastAPI rollback đều **fail-closed** nếu thiếu hoặc yếu. `CORS_ALLOWED_ORIGINS` (phân tách bằng dấu phẩy trong `KhoHang_API/.env`) mặc định cho phép các origin dev/preview (`localhost`/`127.0.0.1` cổng `5173`, `5174`, `4173`) và `http://tauri.localhost`, `tauri://localhost`.
 
 ## Chạy trên Windows
 
@@ -23,7 +23,7 @@ start_backend.bat       :: chỉ backend PHP (mở thêm cửa sổ WebSocket)
 start_backend_python.bat:: backend FastAPI cũ (rollback)
 ```
 
-`start_backend.bat` chạy `composer install` lần đầu, tạo `php/.env`, rồi `php artisan khohang:upgrade`: nếu còn migration chưa chạy thì **sao lưu trước** (`data/backups/<thời gian>/` kèm SHA-256) rồi mới migrate. Migration chỉ dùng `CREATE … IF NOT EXISTS`/`ADD COLUMN`, không sửa dữ liệu; bảng `migrations` được thêm vào DB và FastAPI bỏ qua bảng này.
+`start_backend.bat` kiểm tra `composer install`, tạo `php/.env`, xác thực `JWT_SECRET` (>= 32 ký tự, không phải chuỗi mẫu), kiểm tra xung đột cổng `8000`/`8001`, rồi chạy `php artisan khohang:upgrade`: nếu còn migration chưa chạy thì **sao lưu trước** (`data/backups/<thời gian>/` kèm SHA-256) rồi mới migrate. Các migration cộng thêm (tổng 6 file migration, **19 bảng**) chỉ dùng `CREATE … IF NOT EXISTS`/`ADD COLUMN` không sửa dữ liệu cũ, gồm: `users.token_version` (thu hồi JWT & WS mã `4401`), bảng `uploaded_files` (chủ sở hữu tệp chat riêng), `items.purchase_price` & `items.image_url` (giá mua và ảnh WebP sản phẩm), cùng các chỉ mục tổng hợp báo cáo. Bảng `migrations` được thêm vào DB và FastAPI bỏ qua bảng này.
 
 ## Chạy thủ công
 
@@ -42,7 +42,8 @@ php artisan serve --port=8000   # cửa sổ 2
 
 - `VITE_API_BASE_URL` như cũ (mặc định `http://localhost:8000`).
 - WebSocket: `VITE_WS_URL` (ví dụ `ws://192.168.1.10:8001`), hoặc `VITE_WS_PORT`; mặc định cùng host với API, cổng 8001.
-- Sửa/xoá kho giờ hỏi passkey và gửi `X-Passkey`. Tài khoản chưa đặt passkey sẽ nhận lỗi `User chưa thiết lập passkey` — đặt passkey trong Cài đặt → Tài khoản trước.
+- Phân quyền RBAC 3 cấp (`admin > manager > staff`) áp dụng cho cả API lẫn giao diện; mọi thao tác yêu cầu passkey (xóa sản phẩm/NCC, hủy phiếu nhập/xuất, sửa/xóa kho, đổi vai trò người dùng) bắt buộc gửi header `X-Passkey` (không còn nhận `?passkey=` trên query string; sai 5 lần liên tiếp bị khóa tạm `429` trong 5 phút).
+- Tệp đính kèm chat riêng (`chat_files`, `rt_files`) được phục vụ qua route có kiểm tra JWT và quyền sở hữu/thành viên; client hiển thị ảnh/lightbox bằng `AuthenticatedMedia` (fetch kèm Bearer token sang Blob URL).
 
 ## Sao lưu, khôi phục, rollback
 
@@ -53,27 +54,31 @@ php artisan khohang:restore <thư mục backup> <thư mục đích> [--force]
 
 Không copy `data.db` bằng tay khi server đang chạy: SQLite ở chế độ WAL, dữ liệu mới có thể còn trong `data.db-wal`.
 
-Rollback về FastAPI: dừng hai tiến trình PHP, chạy `start_backend_python.bat`, và build client với `VITE_WS_URL=ws://localhost:8000` (hoặc trả lại commit client cũ). Dữ liệu ghi bởi PHP dùng cùng schema/định dạng nên FastAPI đọc được (đã kiểm: token, hash bcrypt, 18 bảng).
+Rollback về FastAPI: dừng cả hai tiến trình PHP (HTTP `:8000` và cửa sổ `"KhoHang Realtime (WebSocket)"` `:8001`), chạy `start_backend_python.bat` (chạy uvicorn không `--reload`, chỉ chạy `pip install` khi mới tạo môi trường ảo hoặc truyền `--update`), và đặt `VITE_WS_URL=ws://localhost:8000` ở client. Bản FastAPI đã được đồng bộ đầy đủ với PHP: 90 route HTTP, 19 bảng (`users.token_version`, `uploaded_files`, `items.purchase_price`/`image_url`), fail-closed `JWT_SECRET`, OTP HMAC `otp-v1`, RBAC 3 cấp + `X-Passkey`, FIFO 2 bước + `GET /reports/profit-analysis`, bảo mật `/uploads` & `/download` & `/ws/rt` (`4401`).
 
 ## Kiểm thử
 
 ```bash
 cd KhoHang_API/php
-php artisan test                         # DatabaseCompatibilityTest, AuthContractTest
-PY=/đường/dẫn/venv/bin/python tests/contract/run.sh   # so sánh với FastAPI (Linux/macOS, cần requirements.txt + websockets + uvicorn)
+php artisan test                         # 6 bộ Feature test (64 test): AuthContract, CatalogAndProfitReport, DatabaseCompatibility, InventoryAndFixes, RbacAuthorization, RealtimeAndCli
+PY=/đường/dẫn/venv/bin/python tests/contract/run.sh   # so sánh PHP vs FastAPI + kiểm chứng rollback PHP→FastAPI trên bản sao DB
 ```
 
-`tests/e2e/run.sh` (cần Node + Playwright): dựng backend PHP trên DB tổng hợp + Vite, rồi Playwright đăng nhập qua UI thật, mở mọi trang, kiểm tra tồn kho hiển thị, báo cáo, sửa kho với passkey sai/đúng, đổi mật khẩu rồi đăng nhập lại. Lỗi console/HTTP ngoài dự kiến làm test fail. Trước và sau mỗi lần chuyển trang, test đếm các request tới API đang chạy và chờ tới khi không còn request nào trong 1 giây, thay vì chờ một khoảng cố định. Lý do là trên Windows server PHP xử lý tuần tự, một trang cần vài giây mới tải xong, còn `networkidle` không áp dụng cho điều hướng nội bộ của SPA.
+`tests/e2e/run.sh` (cần Node + Playwright): dựng backend PHP trên DB tổng hợp + Vite, rồi Playwright đăng nhập qua UI thật, mở mọi trang, kiểm tra ảnh sản phẩm + `DatePicker` ngày tương lai, báo cáo + tab Lợi nhuận (FIFO) + chiều cao cột biểu đồ `> 0px`, xuất PDF ngay trên trình duyệt, WebSocket `inventory:updated` + `AuthenticatedMedia` ảnh/lightbox chat, sửa kho với passkey sai/đúng, đổi mật khẩu rồi đăng nhập lại, và kiểm RBAC `staff` không thấy/không gọi được thao tác `admin` (8 luồng / 20 kiểm tra). Lỗi console/HTTP ngoài dự kiến làm test fail. Trước và sau mỗi lần chuyển trang, test đếm các request tới API đang chạy và chờ tới khi không còn request nào trong 1 giây, thay vì chờ một khoảng cố định. Lý do là trên Windows server PHP xử lý tuần tự, một trang cần vài giây mới tải xong, còn `networkidle` không áp dụng cho điều hướng nội bộ của SPA.
 
 Trên Windows, chạy `run.sh` bằng Git Bash, với `PY` trỏ tới Python có `passlib`, `bcrypt==4.0.1`, `requests` và `NODE_PATH` trỏ tới thư mục `node_modules` có gói `playwright` (kèm `npx playwright install chromium`). Khi kết thúc, script dừng cả cây tiến trình Windows (`taskkill /T`), nên Vite không còn chiếm cổng 5173.
 
 Chạy với bản desktop thay cho Vite: build bằng `npx tauri build --debug --no-bundle` trong `UI_Desktop` (cần Rust và Visual Studio Build Tools có C++), rồi đặt `TAURI_EXE` trỏ tới `src-tauri/target/debug/app.exe`. Script mở app với cổng debug WebView2 9222, rồi Playwright điều khiển chính cửa sổ app tại `http://tauri.localhost`. Test xoá `localStorage` trước khi đăng nhập, vì app giữ hồ sơ WebView2 giữa các lần chạy.
 
-`run.sh` không đụng tới `KhoHang_API/data`: nó tạo fixture tổng hợp, chạy hai backend trên hai bản sao và so sánh từng response, frame WebSocket và nội dung DB. Danh sách khác biệt được chấp nhận nằm trong `EXPECTED_DIFF` của `compare_backends.py` và trong [ma trận hợp đồng](../plans/260924-0634-migrate-khohang-api-to-php/contract-matrix.md).
+`run.sh` không đụng tới `KhoHang_API/data`: nó tạo fixture tổng hợp (gồm đủ 3 vai trò `admin`, `manager`, `staff`), chạy hai backend trên hai bản sao và so sánh từng response, magic bytes XLSX (`PK\x03\x04`) / PDF (`%PDF-`), frame WebSocket, nội dung 19 bảng (chuẩn hóa JSON `fifo`), và bước rollback khởi chạy FastAPI trực tiếp trên `$WORK/php/data.db`. Danh sách khác biệt kỹ thuật có hàm kiểm tra tường minh nằm trong `EXPECTED_DIFF_CHECKS` của `compare_backends.py` và trong [ma trận hợp đồng](../plans/260924-0634-migrate-khohang-api-to-php/contract-matrix.md).
 
-## Chưa được kiểm chứng
+## Trạng thái kiểm chứng
 
-- Gửi mail OTP qua SMTP thật và gọi Gemini thật (cần credential).
-- Dữ liệu vận hành thật (mới dùng fixture tổng hợp).
-
-Đã kiểm trên Windows 11 với PHP 8.3.37 NTS (bản winget `PHP.PHP.NTS.8.3`) và Composer 2.11 vào ngày 2026-11-24. Kết quả: PHPUnit 20/20; E2E 7/7, không có lỗi console hay HTTP; `php artisan serve` cùng `rt:serve` trả lời WebSocket `client:hello`, từ chối token sai và đẩy `inventory:updated` khi tạo phiếu nhập. `tests/contract/run.sh` trên Windows (Python 3.14 cài `requirements.txt` và `websockets`, đặt `PYTHONIOENCODING=utf-8`): 232 bước, 216 giống hệt, 16 khác biệt đã duyệt, 0 ngoài dự kiến; 18/18 bảng khớp; token FastAPI dùng được ở PHP và hash PHP được passlib xác minh. Bản desktop Tauri (build debug, MSVC 14.44) chạy E2E đạt 7/7, không có lỗi console hay HTTP. E2E bản web chạy 3 lần liên tiếp đều sạch.
+- **Chưa kiểm chứng với dịch vụ thật**: gửi mail OTP qua SMTP thật, gọi Gemini thật (cần credential), và dữ liệu vận hành thật (mới dùng fixture tổng hợp).
+- **Biên nhận kiểm tra tĩnh & build trên bản hiện tại (2026-12-19, máy Windows với XAMPP PHP 8.2.12 + Python 3 + Node.js)**:
+  - `php -l` trên toàn bộ mã nguồn PHP và 6 bộ Feature test (64 test): **PASS (0 lỗi cú pháp)**.
+  - `python -B` AST trên toàn bộ 48 tệp `.py` trong `KhoHang_API/` (gồm FastAPI, contract/E2E scripts, utility scripts) + kiểm tra parity OTP HMAC (`otp-v1`) & `NumberToWordsVi` giữa PHP và Python: **PASS**.
+  - `node --check KhoHang_API/php/tests/e2e/smoke.js`: **PASS**.
+  - `UI_Desktop`: `npx tsc --noEmit`, `npx vite build`, và `npm audit --omit=dev` (0 lỗ hổng): **PASS**.
+  - **Chờ chạy thực thi động trên môi trường PHP 8.3+ & Composer**: bộ PHPUnit (64 test), `tests/contract/run.sh`, và `tests/e2e/run.sh` chưa thể chạy trực tiếp trên máy này do Laravel 13 yêu cầu PHP 8.3+ (máy hiện có PHP 8.2.12). Cần chạy lại 3 lệnh kiểm thử trên ở máy có PHP 8.3+ & Composer trước khi chốt kết quả runtime mới.
+- **Lịch sử chạy runtime trước đợt nâng cấp (2026-11-24, Windows 11, PHP 8.3.37 NTS + Composer 2.11)**: PHPUnit 20/20; E2E web 7/7 (3 lần liên tiếp) và desktop Tauri 7/7; `tests/contract/run.sh` 232 bước (216 giống hệt, 16 khác biệt đã duyệt, 18/18 bảng khớp).
