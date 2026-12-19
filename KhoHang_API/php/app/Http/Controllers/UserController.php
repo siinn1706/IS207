@@ -96,29 +96,52 @@ class UserController
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
         }
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'File too large. Max 10MB allowed.');
+            }
+            Http::fail(400, 'Invalid uploaded file.');
+        }
         $allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'];
         if (! in_array($file->getClientMimeType(), $allowed, true)) {
             Http::fail(400, 'Invalid file type. Only images are allowed.');
         }
-        $bytes = (string) file_get_contents($file->getRealPath());
-        if (strlen($bytes) > 10 * 1024 * 1024) {
-            Http::fail(400, 'File too large. Max 10MB allowed.');
-        }
-        $dir = config('khohang.uploads_dir').'/avatars';
-        @mkdir($dir, 0775, true);
-        $filename = Legacy::uuid4().'.webp';
-        try {
-            Images::toWebpAvatar($bytes, "$dir/$filename");
-        } catch (\Throwable $e) {
-            Http::fail(400, 'Failed to process image: '.$e->getMessage());
+        $size = (int) $file->getSize();
+        if ($size > 10 * 1024 * 1024) {
+            Http::fail(413, 'File too large. Max 10MB allowed.');
         }
         $user = DB::table('users')->find($cu['id']);
         if (! $user) {
             Http::fail(404, 'User not found');
         }
-        self::deleteOwnAvatarFile($user->avatar_url);
+        $realPath = $file->getRealPath();
+        if (! is_string($realPath) || ! is_file($realPath)) {
+            Http::fail(400, 'Invalid uploaded file.');
+        }
+        $bytes = (string) file_get_contents($realPath);
+        if (strlen($bytes) > 10 * 1024 * 1024) {
+            Http::fail(413, 'File too large. Max 10MB allowed.');
+        }
+        $dir = config('khohang.uploads_dir').'/avatars';
+        @mkdir($dir, 0775, true);
+        $filename = Legacy::uuid4().'.webp';
+        $target = "$dir/$filename";
+        try {
+            Images::toWebpAvatar($bytes, $target);
+        } catch (\Throwable $e) {
+            @unlink($target);
+            Http::fail(400, 'Failed to process image: '.$e->getMessage());
+        }
+        $oldUrl = $user->avatar_url;
         $url = "/uploads/avatars/$filename";
-        DB::table('users')->where('id', $user->id)->update(['avatar_url' => $url, 'updated_at' => Legacy::now()]);
+        try {
+            DB::table('users')->where('id', $user->id)->update(['avatar_url' => $url, 'updated_at' => Legacy::now()]);
+        } catch (\Throwable $e) {
+            @unlink($target);
+            throw $e;
+        }
+        self::deleteOwnAvatarFile($oldUrl);
 
         return Http::json(['message' => 'Avatar uploaded successfully', 'avatar_url' => $url]);
     }

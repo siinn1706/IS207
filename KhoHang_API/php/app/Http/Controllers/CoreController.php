@@ -7,6 +7,7 @@ use App\Services\GeminiClient;
 use App\Services\QuotaExceeded;
 use App\Support\Auth;
 use App\Support\Http;
+use App\Support\Images;
 use App\Support\Legacy;
 use App\Support\Validate;
 use App\Support\ValidationFailed;
@@ -124,29 +125,53 @@ class CoreController
         if ($u['role'] !== 'admin') {
             Http::fail(403, 'Only admin can change chatbot avatar');
         }
-        if (! str_starts_with((string) $file->getClientMimeType(), 'image/')) {
-            Http::fail(400, 'File must be an image');
-        }
-        try {
-            $original = $file->getClientOriginalName() ?: 'avatar.png';
-            $ext = strtolower(pathinfo($original, PATHINFO_EXTENSION));
-            $ext = $ext === '' ? '.png' : '.'.$ext;
-            $name = 'chatbot_avatar_'.bin2hex(random_bytes(16)).$ext;
-            $dir = config('khohang.uploads_dir').'/chatbot';
-            @mkdir($dir, 0775, true);
-            file_put_contents("$dir/$name", (string) file_get_contents($file->getRealPath()));
-            $c = self::botConfig();
-            if ($c->avatar_url) {
-                $old = realpath(config('khohang.data_dir').'/'.ltrim($c->avatar_url, '/'));
-                $base = realpath(config('khohang.uploads_dir'));
-                if ($old && $base && str_starts_with($old, $base.DIRECTORY_SEPARATOR) && is_file($old)) {
-                    @unlink($old);
-                }
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'File too large (max 10MB)');
             }
-            $url = "/uploads/chatbot/$name";
+            Http::fail(400, 'Invalid uploaded file');
+        }
+        $size = (int) $file->getSize();
+        if ($size > 10 * 1024 * 1024) {
+            Http::fail(413, 'File too large (max 10MB)');
+        }
+        $realPath = $file->getRealPath();
+        if (! is_string($realPath) || ! is_file($realPath)) {
+            Http::fail(400, 'Invalid uploaded file');
+        }
+        $bytes = (string) file_get_contents($realPath);
+        if (strlen($bytes) > 10 * 1024 * 1024) {
+            Http::fail(413, 'File too large (max 10MB)');
+        }
+
+        $name = 'chatbot_avatar_'.bin2hex(random_bytes(16)).'.webp';
+        $dir = config('khohang.uploads_dir').'/chatbot';
+        @mkdir($dir, 0775, true);
+        $target = "$dir/$name";
+        try {
+            Images::toWebpAvatar($bytes, $target);
+        } catch (\Throwable) {
+            @unlink($target);
+            Http::fail(400, 'File must be a valid image');
+        }
+
+        $url = "/uploads/chatbot/$name";
+        try {
+            $c = self::botConfig();
+            $oldUrl = $c->avatar_url;
             DB::table('chatbot_config')->where('id', $c->id)->update(['avatar_url' => $url, 'updated_at' => Legacy::now()]);
         } catch (\Throwable $e) {
+            @unlink($target);
             Http::fail(500, 'Error uploading avatar: '.$e->getMessage());
+        }
+
+        if ($oldUrl) {
+            $old = realpath(config('khohang.data_dir').'/'.ltrim($oldUrl, '/'));
+            $base = realpath(config('khohang.uploads_dir').'/chatbot');
+            if ($old && $base && dirname($old) === $base && is_file($old) && $old !== realpath($target)) {
+                @unlink($old);
+            }
         }
 
         return Http::json(['success' => true, 'avatar_url' => $url, 'message' => 'Chatbot avatar updated successfully']);
@@ -177,6 +202,13 @@ class CoreController
         $file = $r->file('file');
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
+        }
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'File too large (max 10MB)');
+            }
+            Http::fail(400, 'Invalid uploaded file');
         }
         $name = $file->getClientOriginalName();
         if ($name === '') {
