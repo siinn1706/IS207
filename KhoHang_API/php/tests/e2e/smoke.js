@@ -88,7 +88,7 @@ const SAMPLE_PNG_B64 =
   await page.locator('button[data-shortcut="add"]').click();
   const addModal = page.locator('div.fixed', { hasText: 'Thêm hàng hoá mới' }).first();
   await addModal.waitFor({ timeout: 5000 });
-  const expiryTrigger = addModal.getByRole('button', { name: /Chọn ngày/ }).first();
+  const expiryTrigger = addModal.locator('xpath=.//label[normalize-space()="Hạn sử dụng"]/..').locator('button').first();
   await expiryTrigger.click();
   // Scope inside the DatePicker dropdown so Modal header buttons are not matched
   const dateDropdown = addModal.locator('.liquid-glass-dropdown').first();
