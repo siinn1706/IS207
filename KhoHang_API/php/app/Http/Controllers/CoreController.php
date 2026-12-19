@@ -13,6 +13,7 @@ use App\Support\ValidationFailed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\HeaderUtils;
 use Symfony\Component\Mime\MimeTypes;
 
 /** Root/debug, static uploads, downloads, chatbot config/files, AI chat, voucher export. */
@@ -62,6 +63,8 @@ class CoreController
         }
         $res = new BinaryFileResponse($full);
         $res->headers->set('Content-Type', self::mime($full));
+        $res->headers->set('X-Content-Type-Options', 'nosniff');
+        $res->headers->set('Content-Security-Policy', "default-src 'none'; sandbox");
 
         return $res;
     }
@@ -76,12 +79,15 @@ class CoreController
         if (! $full || dirname($full) !== $dir || ! is_file($full)) {
             Http::fail(404, 'File not found');
         }
+        $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', basename($full)) ?: 'download';
+        $res = new BinaryFileResponse($full);
+        $res->headers->set('Content-Type', self::mime($full));
+        $res->headers->set('Content-Disposition', HeaderUtils::makeDisposition(HeaderUtils::DISPOSITION_ATTACHMENT, $safeName));
+        $res->headers->set('Access-Control-Expose-Headers', 'Content-Disposition');
+        $res->headers->set('X-Content-Type-Options', 'nosniff');
+        $res->headers->set('Content-Security-Policy', "default-src 'none'; sandbox");
 
-        return response((string) file_get_contents($full), 200, [
-            'Content-Type' => self::mime($full),
-            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
-            'Access-Control-Expose-Headers' => 'Content-Disposition',
-        ]);
+        return $res;
     }
 
     // ---------------- /api/chatbot ----------------

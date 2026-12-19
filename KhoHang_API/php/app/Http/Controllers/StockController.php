@@ -185,7 +185,22 @@ class StockController
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
         }
-        $contents = (string) file_get_contents($file->getRealPath());
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'Kích thước file vượt quá 10MB');
+            }
+            Http::fail(400, 'File tải lên không hợp lệ');
+        }
+        $size = (int) $file->getSize();
+        if ($size <= 0 || $size > 10 * 1024 * 1024) {
+            Http::fail(400, 'Kích thước file vượt quá 10MB');
+        }
+        $realPath = $file->getRealPath();
+        if (! is_string($realPath) || ! is_file($realPath)) {
+            Http::fail(400, 'File tải lên không hợp lệ');
+        }
+        $contents = (string) file_get_contents($realPath);
         if (strlen($contents) > 10 * 1024 * 1024) {
             Http::fail(400, 'Kích thước file vượt quá 10MB');
         }
@@ -194,19 +209,24 @@ class StockController
             Http::fail(400, 'File không phải ảnh hợp lệ');
         }
         [$w, $h, $type] = $info;
+        if ($w <= 0 || $h <= 0 || $w > 8192 || $h > 8192) {
+            Http::fail(400, 'Kích thước ảnh không hợp lệ');
+        }
         if ($w !== $h) {
             Http::fail(400, "Ảnh phải vuông (1:1). Hiện tại: {$w}x{$h}");
         }
-        if (! in_array($type, [IMAGETYPE_PNG, IMAGETYPE_JPEG, IMAGETYPE_WEBP], true)) {
-            Http::fail(400, 'Chỉ hỗ trợ PNG, JPG, JPEG, WEBP');
-        }
-        $original = $file->getClientOriginalName();
-        $parts = explode('.', $original !== '' ? $original : 'png');
-        $ext = strtolower(end($parts));
+        $ext = match ($type) {
+            IMAGETYPE_PNG => 'png',
+            IMAGETYPE_JPEG => 'jpg',
+            IMAGETYPE_WEBP => 'webp',
+            default => Http::fail(400, 'Chỉ hỗ trợ PNG, JPG, JPEG, WEBP'),
+        };
         $name = Legacy::uuid4().'.'.$ext;
         $dir = config('khohang.uploads_dir').'/logos';
         @mkdir($dir, 0775, true);
-        file_put_contents("$dir/$name", $contents);
+        if (file_put_contents("$dir/$name", $contents) === false) {
+            Http::fail(500, 'Không thể lưu file logo');
+        }
 
         return Http::json([
             'logo_url' => "/uploads/logos/$name",
