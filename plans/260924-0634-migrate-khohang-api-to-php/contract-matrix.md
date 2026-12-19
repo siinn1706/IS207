@@ -3,7 +3,7 @@
 Nguồn chuẩn: `KhoHang_API/php/routes/api.php` (backend mặc định) và `KhoHang_API/app/*.py` (backend FastAPI rollback đã đồng bộ 1:1).
 Bằng chứng kiểm thử: `KhoHang_API/php/tests/contract/run.sh` chạy kịch bản HTTP + WebSocket (có đủ 3 vai trò `admin`/`manager`/`staff`) trên cả hai backend với hai bản sao của cùng fixture tổng hợp, so sánh status, header (`content-type`, `content-disposition`, `retry-after`), magic bytes XLSX (`PK\x03\x04`) / PDF (`%PDF-`), JSON đã chuẩn hóa, nội dung **19 bảng** (`uploaded_files` + chuẩn hóa cấu trúc `fifo`), và kiểm chứng rollback bằng cách chạy FastAPI trực tiếp trên `$WORK/php/data.db`.
 
-Lịch sử chạy thực thi trên PHP 8.3.37 NTS (2026-11-24, trước đợt bổ sung RBAC/tính năng mới): PHPUnit 20/20; contract 232 bước (216 giống hệt, 16 khác biệt đã duyệt, 18/18 bảng khớp); Playwright E2E đạt 7/7 cả bản web (Vite) lẫn bản desktop Tauri (WebView2 debug port 9222). Trên bản cập nhật hiện tại (2026-12-19), toàn bộ kiểm tra tĩnh (`php -l`, `python -B` AST, `node --check`), build (`tsc --noEmit`, `vite build`) và `npm audit --omit=dev` đã đạt; việc chạy thực thi động 64 test PHPUnit, contract suite mới và E2E 8 luồng/20 kiểm tra chờ môi trường **PHP 8.3+ & Composer**.
+Lịch sử chạy thực thi trên PHP 8.3.37 NTS (2026-11-24, trước đợt bổ sung RBAC/tính năng mới): PHPUnit 20/20; contract 232 bước (216 giống hệt, 16 khác biệt đã duyệt, 18/18 bảng khớp); Playwright E2E đạt 7/7 cả bản web (Vite) lẫn bản desktop Tauri (WebView2 debug port 9222). Trên bản cập nhật hiện tại (2026-12-19, Windows, PHP 8.3.38 NTS x64 + Python 3.12.10 + Node.js + Playwright Chromium), toàn bộ kiểm tra tĩnh (`php -l`, `py_compile`, `node --check`), build (`tsc --noEmit`, `vite build`, `npm audit --omit=dev` 0 lỗ hổng) và thực thi động đều đạt: PHPUnit **75 test** (74 passed, 1 skipped kiểm tra symlink Windows, 751 assertions); `tests/contract/run.sh` PASS gồm `test_python_invariants.py`, **300 bước HTTP + WebSocket** (294 giống hệt, 6 khác biệt đã duyệt trong 12 mục `EXPECTED_DIFF_CHECKS`, 0 ngoài dự kiến, 0 `mandatory_failures`), khớp **19/19 bảng** SQLite, cross-compat JWT/bcrypt PASS và rollback PHP→FastAPI PASS; Playwright E2E đạt **8 luồng / 22/22 kiểm tra** (0 lỗi console/HTTP).
 
 Giới hạn của bằng chứng: fixture tổng hợp, không phải dữ liệu vận hành; SMTP và Gemini **chưa** được gọi thật (chỉ kiểm nhánh "chưa cấu hình").
 
@@ -25,7 +25,7 @@ Auth & RBAC (`admin > manager > staff`):
 | Auth | `POST /auth/register/request-otp`, `/auth/register/confirm`, `/auth/login`, `/auth/password/request-otp`, `/auth/password/confirm` | — | Rate limit login & OTP; OTP băm HMAC-SHA256 tách miền (`otp-v1`); `password/request-otp` không lộ `"email"`; `password/confirm` nhận `username_or_email` và tăng `token_version` |
 | Auth | `GET /auth/me`, `POST /auth/passkey/request-otp`, `/auth/passkey/confirm`, `POST /auth/change-password` | JWT | `change-password` tăng `token_version` & thu hồi WS `4401`; `passkey/request-otp` rate limit 5 lần/5 phút |
 | Auth | `POST /auth/logout` | — / JWT | Khi có Bearer token hợp lệ: tăng `users.token_version` và ngắt phiên WS (`4401`) |
-| Users | `GET /users`, `GET/PATCH /users/me`, `POST/DELETE /users/me/avatar` | JWT | Escape `%`/`_`/`\` trong LIKE + rate limit tìm kiếm; `GET /users?all=true` yêu cầu `admin`; `PATCH /users/me` chỉ nhận `avatar_url` `http(s)://`; avatar nén WebP 800px và chỉ xóa file cũ khi `ref_count == 0` |
+| Users | `GET /users`, `GET/PATCH /users/me`, `POST/DELETE /users/me/avatar` | JWT | Chỉ trả tài khoản đã xác minh (`is_verified=1`), tìm kiếm `LIKE` không phân biệt hoa/thường tiếng Việt (`UNICODE_LOWER`) kèm escape `%`/`_`/`\` và rate limit; `GET /users` lược bỏ `role`/`is_verified` với người gọi không phải `admin` (`GET /users?all=true` yêu cầu `admin`); `PATCH /users/me` chỉ nhận `avatar_url` `http(s)://`; avatar nén WebP 800px và chỉ xóa file cũ khi `ref_count == 0` |
 | Users | `PATCH /users/{userId}/role` | admin+PK | Đổi vai trò `staff`/`manager`/`admin`; chặn hạ admin cuối cùng; hạ quyền tự động tăng `token_version` & ngắt WS `4401` |
 | Chatbot | `GET /api/chatbot/config` | — | Prefix `/api` giữ nguyên (Laravel cấu hình `apiPrefix: ''`) |
 | Chatbot | `PUT /api/chatbot/config`, `POST /api/chatbot/avatar` | admin | Avatar kiểm tra ảnh thật, re-encode WebP (chặn polyglot/XSS) |
@@ -69,14 +69,14 @@ Server PHP: Workerman (`php artisan rt:serve`), lắng nghe `127.0.0.1:8001` (c�
 
 ## Khác biệt kỹ thuật được chấp nhận (`EXPECTED_DIFF_CHECKS`)
 
-Sau khi đồng bộ bảo mật, RBAC, FIFO, `uploaded_files` và `profit-analysis` lên cả hai backend, 13 điểm khác biệt còn lại trong `tests/contract/compare_backends.py` đều là khác biệt thuần kỹ thuật giữa bộ phân tích cú pháp / thư viện xử lý ảnh & PDF / cổng WebSocket:
+Sau khi đồng bộ bảo mật, RBAC, FIFO, `uploaded_files` và `profit-analysis` lên cả hai backend, 12 điểm khác biệt còn lại trong `tests/contract/compare_backends.py` đều là khác biệt thuần kỹ thuật giữa bộ phân tích cú pháp / thư viện xử lý ảnh & PDF / cổng WebSocket:
 
 | Nhóm | Bước trong `EXPECTED_DIFF_CHECKS` | Lý do kỹ thuật |
 |---|---|---|
 | JSON parser | `login.json_invalid` | Thông điệp lỗi 422 của `json_decode` (PHP) khác `json` (Python) |
 | Xử lý ảnh GD vs Pillow | `avatar.badimage`, `chatbot.avatar.notimage`, `logo.notimage`, `logo.notsquare` | Chuỗi mô tả lỗi ảnh hỏng/không vuông khác nhau giữa GD (PHP) và Pillow (Python) |
 | Thứ tự đuôi tệp | `files.bad_ext`, `rt.files.bad_ext` | Thứ tự danh sách đuôi cho phép trong chuỗi lỗi 400 (mảng cố định vs set) |
-| Thông điệp chi tiết | `item.delete.has_tx`, `otp.reset.resend_within_60s`, `register.retry_after_mail_failure`, `register.confirm.nootp`, `export.too_many` | Khác biệt nhỏ về chuỗi văn bản hoặc trạng thái giả lập SMTP không cấu hình; mọi hành vi và mã trạng thái bảo mật được assert tường minh |
+| Thông điệp chi tiết | `item.delete.has_tx`, `otp.reset.resend_within_60s`, `register.retry_after_mail_failure`, `register.confirm.nootp` | Khác biệt nhỏ về chuỗi văn bản hoặc trạng thái giả lập SMTP không cấu hình (`otp.reset.resend_within_60s` trả `200` thông điệp chung khi còn thời gian chờ gửi lại hoặc `500` khi SMTP chưa cấu hình; `export.too_many` đã thống nhất trả `400` ở cả hai backend và chuyển sang `MANDATORY_PHP_CHECKS`) |
 | Giao thức WS / Export | `ws.badtoken` (HTTP 403/4401), nội dung byte XLSX/PDF | PhpSpreadsheet/Dompdf vs openpyxl/ReportLab (cả hai được kiểm tra magic bytes `PK\x03\x04` và `%PDF-` cùng header `Content-Disposition`); Workerman cổng 8001 vs FastAPI cổng 8000 |
 
 ## Các nợ parity trước đây đã được khắc phục đồng bộ

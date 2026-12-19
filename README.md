@@ -214,14 +214,14 @@ cp .env.example .env
 cd UI_Desktop
 cp .env.example .env
 # Chỉnh sửa:
-# - VITE_API_BASE_URL=http://localhost:8000
+# - VITE_API_BASE_URL=http://127.0.0.1:8000
 ```
 
 ## 💾 Quản lý dữ liệu
 
 ### Cơ sở dữ liệu
 - **SQLite** (duy nhất và mặc định): `KhoHang_API/data/data.db` (có thể đổi thư mục dữ liệu bằng `KHOHANG_DATA_DIR`, bật chế độ `WAL` và `busy_timeout=5000`)
-- Gồm **19 bảng** (`legacy.sql` và 6 Laravel migration cộng thêm, tương thích hai chiều giữa PHP và FastAPI)
+- Gồm **19 bảng** và **6 file migration (1 schema gốc + 5 migration cộng thêm)**, tương thích hai chiều giữa PHP và FastAPI
 - Chạy `php artisan khohang:upgrade` để sao lưu kèm SHA-256 trước khi áp dụng migration mới
 
 ### Uploads & Files
@@ -239,7 +239,7 @@ cp .env.example .env
 ## 📝 Script Utilities
 
 ### Backend
-- `KhoHang_API/seed_admin.py`: Tạo tài khoản Admin thử nghiệm bằng thông tin nhập tương tác (kiểm định dạng email và giới hạn 72 byte UTF-8 của bcrypt); không có mật khẩu mặc định
+- `KhoHang_API/seed_admin.py`: Tạo tài khoản Admin thử nghiệm bằng thông tin nhập tương tác (kiểm định dạng email, giới hạn 72 byte UTF-8 của bcrypt và mã Passkey đúng 6 chữ số `0-9`); không có mật khẩu mặc định
 - `KhoHang_API/reset_database.py --confirm-wipe <đường-dẫn-data.db> [--wipe-uploads]`: Xóa dữ liệu bảng (tự tạo bản sao lưu `.bak` trước khi xóa, chỉ dùng cho phát triển)
 - `php artisan khohang:backup` / `php artisan khohang:restore`: Sao lưu `VACUUM INTO` + uploads kèm manifest SHA-256 và khôi phục an toàn
 - `php artisan khohang:upgrade`: Sao lưu tự động trước khi chạy migration còn thiếu
