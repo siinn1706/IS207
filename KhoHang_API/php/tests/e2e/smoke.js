@@ -268,8 +268,9 @@ const SAMPLE_PNG_B64 =
   await passkey('000000');
   provoking = false;
   check('wrong passkey is rejected by the API', (await page.locator('body').innerText()).includes('Passkey không hợp lệ'));
-  await page.getByRole('button', { name: /Cập nhật|Lưu/ }).last().click();
+  // PasskeyModal remains open with cleared inputs after a rejected passkey; retry directly.
   await passkey('246810');
+  await settle();
   check('correct passkey updates warehouse', (await page.locator('tbody tr').first().innerText()).includes('Kho chính (sửa)'));
 
   // ---- 7. Password change & re-login ----
