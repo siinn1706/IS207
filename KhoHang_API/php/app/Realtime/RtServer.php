@@ -6,6 +6,7 @@ use App\Support\Http;
 use App\Support\Jwt;
 use App\Support\Legacy;
 use App\Support\Realtime;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request;
@@ -40,8 +41,6 @@ class RtServer
     /** @var array<int, array<string, true>> */
     private array $connRooms = [];
 
-    private array $presence = [];
-
     private array $sendTimestamps = [];
 
     /** @var array<int, int> */
@@ -49,6 +48,44 @@ class RtServer
 
     /** @var array<int, int> */
     private array $lastPong = [];
+
+    private static function isUniqueError(QueryException $e): bool
+    {
+        $msg = strtolower($e->getMessage());
+
+        return str_contains($msg, 'unique constraint failed') || str_contains($msg, 'primary key');
+    }
+
+    private static function isStalePdoError(\Throwable $e): bool
+    {
+        if (! ($e instanceof QueryException || $e instanceof \PDOException)) {
+            return false;
+        }
+        $msg = strtolower($e->getMessage());
+
+        return str_contains($msg, 'readonly database')
+            || str_contains($msg, 'unable to open database')
+            || str_contains($msg, 'disk i/o error')
+            || str_contains($msg, 'database schema has changed')
+            || str_contains($msg, 'no such table')
+            || str_contains($msg, 'server has gone away');
+    }
+
+    private static function withDbReconnect(callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (\Throwable $e) {
+            if (! self::isStalePdoError($e)) {
+                throw $e;
+            }
+            Worker::safeEcho('[WS] Stale PDO handle detected, reconnecting SQLite: '.$e->getMessage()."\n");
+            DB::purge();
+            DB::reconnect();
+
+            return $fn();
+        }
+    }
 
     public static function boot(string $host, int $port, int $internalPort): Worker
     {
@@ -156,7 +193,9 @@ class RtServer
             $userId = is_array($payload) && is_string($payload['sub'] ?? null) ? $payload['sub'] : null;
             $exp = is_array($payload) && isset($payload['exp']) && is_numeric($payload['exp']) ? (int) $payload['exp'] : 0;
             $tv = is_array($payload) && isset($payload['tv']) && is_numeric($payload['tv']) ? (int) $payload['tv'] : -1;
-            $user = ($userId !== null && $userId !== '') ? DB::table('users')->where('id', $userId)->first() : null;
+            $user = ($userId !== null && $userId !== '')
+                ? self::withDbReconnect(static fn () => DB::table('users')->where('id', $userId)->first())
+                : null;
             $userTv = $user && isset($user->token_version) ? (int) $user->token_version : 1;
             if (! $user || ! $user->is_verified || $tv !== $userTv || $exp <= time()) {
                 // Starlette rejected the handshake (HTTP 403) when the token was invalid.
@@ -171,7 +210,6 @@ class RtServer
             $this->connRooms[$conn->id] = [];
             $this->connExp[$conn->id] = $exp;
             $this->lastPong[$conn->id] = time();
-            $this->presence[$userId] = ['is_online' => true, 'last_seen_at' => Legacy::isoOffsetDt(Legacy::nowDt())];
         } catch (\Throwable $e) {
             Worker::safeEcho('[WS] handshake error: '.$e->getMessage()."\n");
             $conn->destroy();
@@ -188,8 +226,11 @@ class RtServer
             }
             unset($this->userConnections[$uid][$conn->id]);
             if (empty($this->userConnections[$uid])) {
-                unset($this->userConnections[$uid]);
-                $this->presence[$uid] = ['is_online' => false, 'last_seen_at' => Legacy::isoOffsetDt(Legacy::nowDt())];
+                unset(
+                    $this->userConnections[$uid],
+                    $this->sendTimestamps[$uid],
+                    $this->sendTimestamps["typing:$uid"]
+                );
             }
             foreach (array_keys($this->connRooms[$conn->id] ?? []) as $room) {
                 unset($this->roomConnections[$room][$conn->id]);
@@ -225,6 +266,16 @@ class RtServer
                         continue;
                     }
                     $this->toSocket($c, ['type' => 'ping']);
+                }
+            }
+            $nowFloat = microtime(true);
+            foreach ($this->sendTimestamps as $bucket => $timestamps) {
+                $window = str_starts_with((string) $bucket, 'typing:') ? 2.0 : 1.0;
+                $fresh = array_values(array_filter($timestamps, static fn ($t) => ($nowFloat - $t) < $window));
+                if ($fresh) {
+                    $this->sendTimestamps[$bucket] = $fresh;
+                } else {
+                    unset($this->sendTimestamps[$bucket]);
                 }
             }
         } catch (\Throwable $e) {
@@ -338,21 +389,23 @@ class RtServer
             }
             $withReq = $data + [];
             $withReq['_reqId'] = $reqId;
-            match ($type) {
-                'client:hello' => $this->hello($c, $uid, $data),
-                'conv:join' => $this->join($c, $uid, $data),
-                'msg:send' => $this->send($c, $uid, $withReq),
-                'msg:edit' => $this->edit($c, $uid, $withReq),
-                'msg:delete' => $this->delete($c, $uid, $withReq),
-                'msg:react' => $this->react($c, $uid, $withReq),
-                'msg:pin' => $this->pin($c, $uid, $withReq),
-                'msg:unpin' => $this->unpin($c, $uid, $withReq),
-                'msg:read' => $this->read($c, $uid, $data),
-                'typing' => $this->typing($c, $uid, $data),
-                'conv:sync' => $this->sync($c, $uid, $withReq),
-                'pong' => null,
-                default => $this->error($c, $reqId, 'UNKNOWN_EVENT', 'Unknown event type: '.(is_string($type) ? $type : json_encode($type))),
-            };
+            self::withDbReconnect(function () use ($type, $c, $uid, $data, $withReq, $reqId): void {
+                match ($type) {
+                    'client:hello' => $this->hello($c, $uid, $data),
+                    'conv:join' => $this->join($c, $uid, $data),
+                    'msg:send' => $this->send($c, $uid, $withReq),
+                    'msg:edit' => $this->edit($c, $uid, $withReq),
+                    'msg:delete' => $this->delete($c, $uid, $withReq),
+                    'msg:react' => $this->react($c, $uid, $withReq),
+                    'msg:pin' => $this->pin($c, $uid, $withReq),
+                    'msg:unpin' => $this->unpin($c, $uid, $withReq),
+                    'msg:read' => $this->read($c, $uid, $data),
+                    'typing' => $this->typing($c, $uid, $data),
+                    'conv:sync' => $this->sync($c, $uid, $withReq),
+                    'pong' => null,
+                    default => $this->error($c, $reqId, 'UNKNOWN_EVENT', 'Unknown event type: '.(is_string($type) ? $type : json_encode($type))),
+                };
+            });
         } catch (\Throwable $e) {
             Worker::safeEcho('[WS] Error handling event: '.$e->getMessage()."\n");
             $this->toSocket($c, ['type' => 'error', 'data' => ['code' => 'INTERNAL_ERROR', 'message' => 'Internal server error']]);
@@ -533,19 +586,34 @@ class RtServer
         $mid = Legacy::uuid4();
         $now = Legacy::now();
         $memberIds = $this->memberIds($cid);
-        DB::transaction(function () use ($mid, $cid, $uid, $clientId, $content, $contentType, $attachments, $replyTo, $now, $memberIds) {
-            DB::table('rt_messages')->insert([
-                'id' => $mid, 'conversation_id' => $cid, 'sender_id' => $uid, 'client_message_id' => $clientId,
-                'content' => $content, 'content_type' => $contentType, 'attachments_json' => Legacy::toJson($attachments),
-                'reply_to_id' => $replyTo, 'created_at' => $now,
-            ]);
-            foreach ($memberIds as $m) {
-                DB::table('rt_message_receipts')->insert([
-                    'message_id' => $mid, 'user_id' => $m, 'delivered_at' => $m === $uid ? $now : null, 'read_at' => null,
+        try {
+            DB::transaction(function () use ($mid, $cid, $uid, $clientId, $content, $contentType, $attachments, $replyTo, $now, $memberIds) {
+                DB::table('rt_messages')->insert([
+                    'id' => $mid, 'conversation_id' => $cid, 'sender_id' => $uid, 'client_message_id' => $clientId,
+                    'content' => $content, 'content_type' => $contentType, 'attachments_json' => Legacy::toJson($attachments),
+                    'reply_to_id' => $replyTo, 'created_at' => $now,
                 ]);
+                foreach ($memberIds as $m) {
+                    DB::table('rt_message_receipts')->insert([
+                        'message_id' => $mid, 'user_id' => $m, 'delivered_at' => $m === $uid ? $now : null, 'read_at' => null,
+                    ]);
+                }
+                DB::table('rt_conversations')->where('id', $cid)->update(['updated_at' => $now]);
+            });
+        } catch (QueryException $e) {
+            if (self::isUniqueError($e)) {
+                $existing = DB::table('rt_messages')->where('sender_id', $uid)->where('client_message_id', $clientId)->first();
+                if ($existing) {
+                    $this->toSocket($c, ['type' => 'msg:ack', 'reqId' => $req, 'data' => [
+                        'conversationId' => $cid, 'clientMessageId' => $clientId,
+                        'serverMessageId' => $existing->id, 'createdAtServer' => Legacy::isoOffset($existing->created_at),
+                    ]]);
+
+                    return;
+                }
             }
-            DB::table('rt_conversations')->where('id', $cid)->update(['updated_at' => $now]);
-        });
+            throw $e;
+        }
 
         $sender = DB::table('users')->find($uid);
         $this->toSocket($c, ['type' => 'msg:ack', 'reqId' => $req, 'data' => [
@@ -674,13 +742,15 @@ class RtServer
 
             return;
         }
-        if (DB::table('rt_pinned_messages')->where('conversation_id', $cid)->where('message_id', $mid)->exists()) {
+        $at = Legacy::now();
+        $inserted = DB::table('rt_pinned_messages')->insertOrIgnore([
+            'conversation_id' => $cid, 'message_id' => $mid, 'pinned_by' => $uid, 'pinned_at' => $at,
+        ]);
+        if ($inserted === 0) {
             $this->toSocket($c, ['type' => 'msg:pin:ack', 'reqId' => $req, 'data' => ['success' => true, 'alreadyPinned' => true]]);
 
             return;
         }
-        $at = Legacy::now();
-        DB::table('rt_pinned_messages')->insert(['conversation_id' => $cid, 'message_id' => $mid, 'pinned_by' => $uid, 'pinned_at' => $at]);
         $this->toSocket($c, ['type' => 'msg:pin:ack', 'reqId' => $req, 'data' => ['success' => true, 'pinnedAt' => Legacy::isoOffset($at)]]);
         foreach ($this->memberIds($cid) as $m) {
             $this->toUser($m, ['type' => 'msg:pinned', 'data' => [
@@ -838,11 +908,13 @@ class RtServer
             return;
         }
         $q = DB::table('rt_message_reactions')->where('message_id', $mid)->where('user_id', $uid)->where('emoji', $emoji);
-        $action = $q->exists() ? 'removed' : 'added';
-        if ($action === 'removed') {
-            $q->delete();
+        if ($q->delete() > 0) {
+            $action = 'removed';
         } else {
-            DB::table('rt_message_reactions')->insert(['message_id' => $mid, 'user_id' => $uid, 'emoji' => $emoji, 'created_at' => Legacy::now()]);
+            DB::table('rt_message_reactions')->insertOrIgnore([
+                'message_id' => $mid, 'user_id' => $uid, 'emoji' => $emoji, 'created_at' => Legacy::now(),
+            ]);
+            $action = 'added';
         }
         $this->toSocket($c, ['type' => 'msg:react:ack', 'reqId' => $req, 'data' => [
             'conversationId' => $cid, 'messageId' => $mid, 'emoji' => $emoji, 'action' => $action, 'userId' => $uid,
