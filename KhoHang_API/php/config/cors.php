@@ -22,7 +22,8 @@ if ($rawOrigins === null || $rawOrigins === '') {
             if (isset($legacyEnv['CORS_ALLOWED_ORIGINS']) && $legacyEnv['CORS_ALLOWED_ORIGINS'] !== '') {
                 $rawOrigins = $legacyEnv['CORS_ALLOWED_ORIGINS'];
             }
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            error_log('[KhoHang config/cors] Failed to parse shared env file: '.$e->getMessage());
             $rawOrigins = '';
         }
     }

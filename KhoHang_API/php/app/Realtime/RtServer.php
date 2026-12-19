@@ -135,23 +135,33 @@ class RtServer
     {
         $outer = json_decode($line, true);
         if (! is_array($outer) || ! is_string($outer['payload'] ?? null) || ! is_string($outer['sig'] ?? null)) {
+            Worker::safeEcho("[WS] Rejected internal bridge frame: invalid envelope\n");
+
             return;
         }
         $expected = hash_hmac('sha256', $outer['payload'], Realtime::bridgeKey());
         if (! hash_equals($expected, $outer['sig'])) {
+            Worker::safeEcho("[WS] Rejected internal bridge frame: invalid HMAC signature\n");
+
             return;
         }
         $msg = json_decode($outer['payload'], true);
         if (! is_array($msg)) {
+            Worker::safeEcho("[WS] Rejected internal bridge frame: invalid payload JSON\n");
+
             return;
         }
         $ts = $msg['ts'] ?? null;
         if (! is_int($ts) || abs(time() - $ts) > self::INTERNAL_REPLAY_WINDOW_SECONDS) {
+            Worker::safeEcho("[WS] Rejected internal bridge frame: timestamp outside replay window\n");
+
             return;
         }
         $type = $msg['type'] ?? null;
         $data = $msg['data'] ?? null;
         if (! is_string($type) || ! is_array($data) || ! in_array($type, self::INTERNAL_EVENT_ALLOWLIST, true)) {
+            Worker::safeEcho("[WS] Rejected internal bridge frame: disallowed event type\n");
+
             return;
         }
         if ($type === 'user:kick') {

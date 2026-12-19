@@ -505,7 +505,8 @@ def ensure_user_token_version(engine):
             if "token_version" not in existing_cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"))
     except Exception as e:
-        print(f"[WARN] Could not migrate users.token_version column: {e}")
+        print(f"[ERROR] Failed to migrate required users.token_version column: {e}")
+        raise
 
 
 def ensure_uploaded_files_table(engine):
@@ -525,7 +526,8 @@ def ensure_uploaded_files_table(engine):
                 "ON uploaded_files(folder, filename)"
             ))
     except Exception as e:
-        print(f"[WARN] Could not create uploaded_files table/index: {e}")
+        print(f"[ERROR] Failed to create required uploaded_files table/index: {e}")
+        raise
 
 
 def ensure_report_indexes(engine):

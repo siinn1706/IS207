@@ -1374,8 +1374,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
 
     # Start heartbeat & session re-validation task
     async def heartbeat():
-        try:
-            while True:
+        while True:
+            try:
                 await asyncio.sleep(30)
                 hb_db = SessionLocal()
                 try:
@@ -1387,8 +1387,19 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                     manager.disconnect(websocket)
                     return
                 await manager.send_to_socket(websocket, {"type": "ping"})
-        except Exception:
-            pass
+            except asyncio.CancelledError:
+                return
+            except WebSocketDisconnect:
+                manager.disconnect(websocket)
+                return
+            except Exception as e:
+                print(f"[WS] Heartbeat error for user {user_id}: {e}")
+                try:
+                    await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Heartbeat validation error")
+                except Exception:
+                    pass
+                manager.disconnect(websocket)
+                return
 
     heartbeat_task = asyncio.create_task(heartbeat())
 

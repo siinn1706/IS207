@@ -13,7 +13,8 @@ $legacyEnvFile = dirname(__DIR__, 2).'/.env';
 if (is_file($legacyEnvFile)) {
     try {
         $legacyEnv = Dotenv::parse((string) file_get_contents($legacyEnvFile));
-    } catch (Throwable) {
+    } catch (Throwable $e) {
+        error_log('[KhoHang config/khohang] Failed to parse shared env file: '.$e->getMessage());
         $legacyEnv = [];
     }
 }

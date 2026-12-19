@@ -44,7 +44,11 @@ class Realtime
         $errstr = '';
         $fp = @stream_socket_client("tcp://127.0.0.1:$port", $errno, $errstr, 0.05);
         if (! $fp) {
-            Log::debug("[RT bridge] WS server unreachable: $errstr");
+            if ($type === 'user:kick') {
+                Log::warning("[RT bridge] WS server unreachable for user:kick: $errstr");
+            } else {
+                Log::debug("[RT bridge] WS server unreachable: $errstr");
+            }
 
             return;
         }
@@ -54,6 +58,7 @@ class Realtime
         while ($written < $len) {
             $n = @fwrite($fp, substr($envelope, $written));
             if ($n === false || $n === 0) {
+                Log::warning("[RT bridge] Incomplete write for $type ($written/$len bytes sent)");
                 break;
             }
             $written += $n;
