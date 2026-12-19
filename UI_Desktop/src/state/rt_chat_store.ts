@@ -6,8 +6,8 @@
 
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { rtWSClient } from '../services/rt_ws_client';
-import { BASE_URL } from '../app/api_client';
+import { rtWSClient, type WSStatus } from '../services/rt_ws_client';
+import { apiFetch, BASE_URL, throwApiError } from '../app/api_client';
 import { useAuthStore, getSessionGeneration } from './auth_store';
 import type { Attachment, ContentType } from '../types/attachment';
 
@@ -18,6 +18,91 @@ export function cancelRTChatLoadTimer(): void {
     clearTimeout(loginLoadTimerId);
     loginLoadTimerId = null;
   }
+}
+
+// Non-persisted runtime registries for optimistic rollback & typing timers
+interface PendingOp {
+  reqId: string;
+  type: 'send' | 'edit' | 'delete' | 'react' | 'pin' | 'unpin';
+  conversationId: string;
+  rollback: () => void;
+  timerId: ReturnType<typeof setTimeout>;
+}
+
+const PENDING_OP_TIMEOUT_MS = 15000;
+const pendingOps = new Map<string, PendingOp>();
+const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function nextReqId(): string {
+  return crypto.randomUUID();
+}
+
+function registerPendingOp(
+  reqId: string,
+  type: PendingOp['type'],
+  conversationId: string,
+  rollback: () => void
+): void {
+  const existing = pendingOps.get(reqId);
+  if (existing) {
+    clearTimeout(existing.timerId);
+  }
+  const gen = getSessionGeneration();
+  const timerId = setTimeout(() => {
+    const op = pendingOps.get(reqId);
+    if (!op) return;
+    pendingOps.delete(reqId);
+    if (gen === getSessionGeneration()) {
+      console.warn(`[RT-Chat] Operation ${op.type} (${reqId}) timed out, rolling back`);
+      op.rollback();
+    }
+  }, PENDING_OP_TIMEOUT_MS);
+
+  pendingOps.set(reqId, { reqId, type, conversationId, rollback, timerId });
+}
+
+function resolvePendingOp(reqId?: string): void {
+  if (!reqId) return;
+  const op = pendingOps.get(reqId);
+  if (!op) return;
+  clearTimeout(op.timerId);
+  pendingOps.delete(reqId);
+}
+
+function rollbackPendingOp(reqId?: string): void {
+  if (!reqId) return;
+  const op = pendingOps.get(reqId);
+  if (!op) return;
+  clearTimeout(op.timerId);
+  pendingOps.delete(reqId);
+  op.rollback();
+}
+
+function rollbackAllPendingOps(): void {
+  const ops = Array.from(pendingOps.values());
+  pendingOps.clear();
+  for (const op of ops) {
+    clearTimeout(op.timerId);
+    try {
+      op.rollback();
+    } catch (e) {
+      console.error('[RT-Chat] Failed to rollback pending op:', e);
+    }
+  }
+}
+
+function clearPendingOpsWithoutRollback(): void {
+  for (const op of pendingOps.values()) {
+    clearTimeout(op.timerId);
+  }
+  pendingOps.clear();
+}
+
+function clearAllTypingTimers(): void {
+  for (const timer of typingTimers.values()) {
+    clearTimeout(timer);
+  }
+  typingTimers.clear();
 }
 
 export interface MessageReceipt {
@@ -40,7 +125,7 @@ export interface MessageUI {
   content: string;
   contentType: ContentType;
   attachments?: Attachment[];
-  replyToId?: string; // ID of message being replied to
+  replyToId?: string;
   createdAt: string;
   editedAt?: string;
   deletedAt?: string;
@@ -81,9 +166,9 @@ export interface PresenceInfo {
 }
 
 interface RTChatState {
-  wsStatus: 'connecting' | 'open' | 'closed';
+  wsStatus: WSStatus;
   conversations: ConversationUI[];
-  pendingConversations: ConversationUI[];  // NEW: spam/pending conversations
+  pendingConversations: ConversationUI[];
   activeConversationId: string | null;
   messagesByConv: Record<string, MessageUI[]>;
   typingByConv: Record<string, Record<string, boolean>>;
@@ -92,14 +177,23 @@ interface RTChatState {
   lastSyncByConv: Record<string, string>;
   pinnedMessagesByConv: Record<string, string[]>;
   hiddenMessagesByConv: Record<string, string[]>;
-  
-  setWSStatus: (status: 'connecting' | 'open' | 'closed') => void;
+
+  setWSStatus: (status: WSStatus) => void;
+  setActiveConversation: (conversationId: string | null) => void;
+  subscribeRooms: (conversationIds?: string[]) => void;
+  openConversation: (conversationId: string) => Promise<void>;
   loadConversations: () => Promise<void>;
-  loadPendingConversations: () => Promise<void>;  // NEW
-  acceptConversation: (conversationId: string) => Promise<void>;  // NEW
-  rejectConversation: (conversationId: string, deleteHistory?: boolean) => Promise<void>;  // NEW
+  loadPendingConversations: () => Promise<void>;
+  acceptConversation: (conversationId: string) => Promise<void>;
+  rejectConversation: (conversationId: string, deleteHistory?: boolean) => Promise<void>;
   joinConversation: (conversationId: string) => Promise<void>;
-  sendMessage: (conversationId: string, content: string, contentType?: MessageUI['contentType'], attachments?: any[], replyToId?: string) => void;
+  sendMessage: (
+    conversationId: string,
+    content: string,
+    contentType?: MessageUI['contentType'],
+    attachments?: any[],
+    replyToId?: string
+  ) => void;
   editMessage: (conversationId: string, messageId: string, newContent: string) => void;
   deleteMessage: (conversationId: string, messageId: string, deleteForEveryone: boolean) => void;
   hideMessage: (conversationId: string, messageId: string) => void;
@@ -111,14 +205,18 @@ interface RTChatState {
   createDirectConversation: (email: string) => Promise<string>;
   uploadFile: (file: File) => Promise<Attachment>;
   toggleReaction: (conversationId: string, messageId: string, emoji: string) => void;
-  
+
   handleServerHello: (data: any) => void;
-  handleMsgAck: (data: any) => void;
+  handleMsgAck: (data: any, reqId?: string) => void;
   handleMsgNew: (data: any) => void;
   handleMsgEdit: (data: any) => void;
+  handleMsgEditAck: (data: any, reqId?: string) => void;
   handleMsgDelete: (data: any) => void;
+  handleMsgDeleteAck: (data: any, reqId?: string) => void;
   handleMsgReact: (data: any) => void;
-  handleMsgReactAck: (data: any) => void;
+  handleMsgReactAck: (data: any, reqId?: string) => void;
+  handleMsgPinAck: (data: any, reqId?: string) => void;
+  handleMsgUnpinAck: (data: any, reqId?: string) => void;
   handleMsgDelivered: (data: any) => void;
   handleMsgRead: (data: any) => void;
   handleTyping: (data: any) => void;
@@ -127,7 +225,7 @@ interface RTChatState {
   handleConvRejected: (data: any) => void;
   handleMsgPinned: (data: any) => void;
   handleMsgUnpinned: (data: any) => void;
-  handleError: (data: any) => void;
+  handleError: (data: any, reqId?: string) => void;
   loadPinnedMessages: (conversationId: string) => Promise<void>;
   reset: () => void;
 }
@@ -135,15 +233,18 @@ interface RTChatState {
 export const useRTChatStore = create<RTChatState>()(
   persist(
     (set, get) => {
-      // Setup WS event handlers
       const setupWSHandlers = () => {
         rtWSClient.on('server:hello', (msg) => get().handleServerHello(msg.data));
-        rtWSClient.on('msg:ack', (msg) => get().handleMsgAck(msg.data));
+        rtWSClient.on('msg:ack', (msg) => get().handleMsgAck(msg.data, msg.reqId));
         rtWSClient.on('msg:new', (msg) => get().handleMsgNew(msg.data));
         rtWSClient.on('msg:edit', (msg) => get().handleMsgEdit(msg.data));
+        rtWSClient.on('msg:edit:ack', (msg) => get().handleMsgEditAck(msg.data, msg.reqId));
         rtWSClient.on('msg:delete', (msg) => get().handleMsgDelete(msg.data));
+        rtWSClient.on('msg:delete:ack', (msg) => get().handleMsgDeleteAck(msg.data, msg.reqId));
         rtWSClient.on('msg:react', (msg) => get().handleMsgReact(msg.data));
-        rtWSClient.on('msg:react:ack', (msg) => get().handleMsgReactAck(msg.data));
+        rtWSClient.on('msg:react:ack', (msg) => get().handleMsgReactAck(msg.data, msg.reqId));
+        rtWSClient.on('msg:pin:ack', (msg) => get().handleMsgPinAck(msg.data, msg.reqId));
+        rtWSClient.on('msg:unpin:ack', (msg) => get().handleMsgUnpinAck(msg.data, msg.reqId));
         rtWSClient.on('msg:delivered', (msg) => get().handleMsgDelivered(msg.data));
         rtWSClient.on('msg:read', (msg) => get().handleMsgRead(msg.data));
         rtWSClient.on('typing', (msg) => get().handleTyping(msg.data));
@@ -152,23 +253,37 @@ export const useRTChatStore = create<RTChatState>()(
         rtWSClient.on('conv:rejected', (msg) => get().handleConvRejected(msg.data));
         rtWSClient.on('msg:pinned', (msg) => get().handleMsgPinned(msg.data));
         rtWSClient.on('msg:unpinned', (msg) => get().handleMsgUnpinned(msg.data));
-        rtWSClient.on('error', (msg) => get().handleError(msg.data));
+        rtWSClient.on('error', (msg) => get().handleError(msg.data, msg.reqId));
+
+        rtWSClient.on('reconnected', () => {
+          if (!useAuthStore.getState().token) return;
+          get().subscribeRooms();
+          const activeId = get().activeConversationId;
+          if (activeId) {
+            get().syncConversation(activeId);
+          }
+        });
+
+        rtWSClient.on('disconnected', () => {
+          // If still logged in, roll back unacknowledged optimistic ops; if logged out, reset() clears without rollback
+          if (useAuthStore.getState().token) {
+            rollbackAllPendingOps();
+          } else {
+            clearPendingOpsWithoutRollback();
+          }
+        });
+
+        rtWSClient.onStatusChange((status) => {
+          if (status !== get().wsStatus) {
+            set({ wsStatus: status });
+          }
+        });
       };
-      
+
       setupWSHandlers();
-      
-      // Monitor WS status
-      const checkWSStatus = () => {
-        const status = rtWSClient.getStatus();
-        if (status !== get().wsStatus) {
-          set({ wsStatus: status });
-        }
-      };
-      
-      setInterval(checkWSStatus, 1000);
-      
+
       return {
-        wsStatus: 'closed',
+        wsStatus: rtWSClient.getStatus(),
         conversations: [],
         pendingConversations: [],
         activeConversationId: null,
@@ -179,55 +294,131 @@ export const useRTChatStore = create<RTChatState>()(
         lastSyncByConv: {},
         pinnedMessagesByConv: {},
         hiddenMessagesByConv: {},
-        
+
         setWSStatus: (status) => set({ wsStatus: status }),
-        
-        loadConversations: async () => {
-          /**
-           * API: GET /rt/conversations
-           * Purpose: Load all ACCEPTED conversations for current user
-           * Request (JSON): null
-           * Response (JSON) [200]: [{ id, type, title, members, last_message, unread_count }]
-           */
-          try {
-            const token = useAuthStore.getState().token;
-            const response = await fetch(`${BASE_URL}/rt/conversations`, {
-              headers: {
-                'Authorization': `Bearer ${token}`
-              }
+
+        setActiveConversation: (conversationId) => set({ activeConversationId: conversationId }),
+
+        subscribeRooms: (conversationIds?: string[]) => {
+          const ids = conversationIds ?? get().conversations.map((c) => c.id);
+          for (const conversationId of ids) {
+            rtWSClient.send({
+              type: 'conv:join',
+              reqId: nextReqId(),
+              data: { conversationId },
             });
-            
-            if (!response.ok) throw new Error('Failed to load conversations');
-            
-            const data: ConversationUI[] = await response.json();
-            set({ conversations: data });
-            
-            for (const conv of data) {
-              await get().joinConversation(conv.id);
+          }
+        },
+
+        openConversation: async (conversationId: string) => {
+          const gen = getSessionGeneration();
+          set({ activeConversationId: conversationId });
+
+          // Subscribe WS room immediately
+          rtWSClient.send({
+            type: 'conv:join',
+            reqId: nextReqId(),
+            data: { conversationId },
+          });
+
+          // Hydrate history from REST API only when cache is empty
+          const currentMessages = get().messagesByConv[conversationId];
+          const hasCache = currentMessages && currentMessages.length > 0;
+
+          if (!hasCache) {
+            try {
+              const response = await apiFetch(
+                `${BASE_URL}/rt/conversations/${conversationId}/messages?limit=50`
+              );
+              if (gen !== getSessionGeneration()) return;
+
+              if (response.ok) {
+                const data = await response.json();
+                if (gen !== getSessionGeneration()) return;
+                const messages: MessageUI[] = data.messages || [];
+                const sortedMessages = [...messages].reverse();
+                const hiddenIds = get().hiddenMessagesByConv[conversationId] || [];
+                const visibleMessages = sortedMessages.filter((msg) => !hiddenIds.includes(msg.id));
+
+                set((state) => ({
+                  messagesByConv: {
+                    ...state.messagesByConv,
+                    [conversationId]: visibleMessages,
+                  },
+                  lastSyncByConv:
+                    visibleMessages.length > 0
+                      ? {
+                          ...state.lastSyncByConv,
+                          [conversationId]: visibleMessages[visibleMessages.length - 1].id,
+                        }
+                      : state.lastSyncByConv,
+                }));
+              }
+            } catch (e) {
+              console.error('[RT-Chat] Failed to hydrate history:', e);
             }
+          }
+
+          if (gen !== getSessionGeneration()) return;
+
+          // Load persisted pinned messages & incremental sync only for the opened conversation
+          get().loadPinnedMessages(conversationId);
+          get().syncConversation(conversationId);
+
+          // Reset unread count and mark latest message read only if user is still viewing this room
+          set((state) => ({
+            conversations: state.conversations.map((conv) =>
+              conv.id === conversationId ? { ...conv, unreadCount: 0 } : conv
+            ),
+          }));
+
+          const loadedMessages = get().messagesByConv[conversationId];
+          if (
+            get().activeConversationId === conversationId &&
+            loadedMessages &&
+            loadedMessages.length > 0
+          ) {
+            const lastMsg = loadedMessages[loadedMessages.length - 1];
+            const currentUserId = useAuthStore.getState().user?.id;
+            if (lastMsg.senderId !== currentUserId) {
+              get().markRead(conversationId, lastMsg.id);
+            }
+          }
+        },
+
+        loadConversations: async () => {
+          const gen = getSessionGeneration();
+          try {
+            const response = await apiFetch(`${BASE_URL}/rt/conversations`);
+            if (gen !== getSessionGeneration()) return;
+
+            if (!response.ok) {
+              await throwApiError(response, 'Failed to load conversations');
+            }
+
+            const data: ConversationUI[] = await response.json();
+            if (gen !== getSessionGeneration()) return;
+            set({ conversations: data });
+
+            // Subscribe WS rooms without loading histories or auto-marking conversations read
+            get().subscribeRooms(data.map((c) => c.id));
           } catch (e) {
             console.error('[RT-Chat] Failed to load conversations:', e);
           }
         },
 
         loadPendingConversations: async () => {
-          /**
-           * API: GET /rt/conversations/pending
-           * Purpose: Load all PENDING/SPAM conversations for current user
-           * Request (JSON): null
-           * Response (JSON) [200]: [{ id, type, title, members, last_message, unread_count }]
-           */
+          const gen = getSessionGeneration();
           try {
-            const token = useAuthStore.getState().token;
-            const response = await fetch(`${BASE_URL}/rt/conversations/pending`, {
-              headers: {
-                'Authorization': `Bearer ${token}`
-              }
-            });
-            
-            if (!response.ok) throw new Error('Failed to load pending conversations');
-            
+            const response = await apiFetch(`${BASE_URL}/rt/conversations/pending`);
+            if (gen !== getSessionGeneration()) return;
+
+            if (!response.ok) {
+              await throwApiError(response, 'Failed to load pending conversations');
+            }
+
             const data: ConversationUI[] = await response.json();
+            if (gen !== getSessionGeneration()) return;
             set({ pendingConversations: data });
           } catch (e) {
             console.error('[RT-Chat] Failed to load pending conversations:', e);
@@ -235,190 +426,90 @@ export const useRTChatStore = create<RTChatState>()(
         },
 
         acceptConversation: async (conversationId: string) => {
-          /**
-           * API: POST /rt/conversations/{id}/accept
-           * Purpose: Accept pending conversation (move from spam to inbox)
-           * Request (JSON): null
-           * Response (JSON) [200]: { success: true }
-           */
+          const gen = getSessionGeneration();
           try {
-            const token = useAuthStore.getState().token;
-            const response = await fetch(`${BASE_URL}/rt/conversations/${conversationId}/accept`, {
-              method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${token}`
-              }
-            });
-            
-            if (!response.ok) throw new Error('Failed to accept conversation');
-            
-            // Move conversation from pending to accepted list
+            const response = await apiFetch(
+              `${BASE_URL}/rt/conversations/${conversationId}/accept`,
+              { method: 'POST' }
+            );
+            if (gen !== getSessionGeneration()) return;
+
+            if (!response.ok) {
+              await throwApiError(response, 'Failed to accept conversation');
+            }
+
             const pending = get().pendingConversations;
-            const conv = pending.find(c => c.id === conversationId);
-            
+            const conv = pending.find((c) => c.id === conversationId);
+
             if (conv) {
-              set({
-                pendingConversations: pending.filter(c => c.id !== conversationId),
-                conversations: [...get().conversations, conv]
-              });
-              
-              // Join the conversation via WebSocket
-              await get().joinConversation(conversationId);
+              set((state) => ({
+                pendingConversations: state.pendingConversations.filter(
+                  (c) => c.id !== conversationId
+                ),
+                conversations: state.conversations.some((c) => c.id === conversationId)
+                  ? state.conversations
+                  : [...state.conversations, conv],
+              }));
+
+              get().subscribeRooms([conversationId]);
             }
           } catch (e) {
             console.error('[RT-Chat] Failed to accept conversation:', e);
+            throw e;
           }
         },
 
         rejectConversation: async (conversationId: string, deleteHistory: boolean = false) => {
-          /**
-           * API: POST /rt/conversations/{id}/reject
-           * Purpose: Reject pending conversation and optionally delete history
-           * Request (JSON): { delete_history: boolean }
-           * Response (JSON) [200]: { success: true }
-           * Response Errors:
-           * - 400: { "detail": "Conversation not found" }
-           * - 401: { "detail": "Unauthorized" }
-           * - 500: { "detail": "Internal Server Error" }
-           * Notes: Sends WebSocket conv:rejected to other party
-           */
+          const gen = getSessionGeneration();
           try {
-            const token = useAuthStore.getState().token;
-            const response = await fetch(`${BASE_URL}/rt/conversations/${conversationId}/reject`, {
-              method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${token}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({ delete_history: deleteHistory })
-            });
-            
+            const response = await apiFetch(
+              `${BASE_URL}/rt/conversations/${conversationId}/reject`,
+              {
+                method: 'POST',
+                body: JSON.stringify({ delete_history: deleteHistory }),
+              }
+            );
+            if (gen !== getSessionGeneration()) return;
+
             if (!response.ok) {
-              const error = await response.json().catch(() => ({ detail: 'Failed to reject conversation' }));
-              throw new Error(error.detail);
+              await throwApiError(response, 'Failed to reject conversation');
             }
-            
-            // Remove conversation from pending list
-            const pending = get().pendingConversations;
-            set({
-              pendingConversations: pending.filter(c => c.id !== conversationId)
+
+            set((state) => {
+              const nextPending = state.pendingConversations.filter(
+                (c) => c.id !== conversationId
+              );
+              if (deleteHistory) {
+                const { [conversationId]: _removed, ...rest } = state.messagesByConv;
+                return { pendingConversations: nextPending, messagesByConv: rest };
+              }
+              return { pendingConversations: nextPending };
             });
-
-            // Also remove messages if deleting history
-            if (deleteHistory) {
-              set((state) => {
-                const { [conversationId]: removed, ...rest } = state.messagesByConv;
-                return { messagesByConv: rest };
-              });
-            }
-
-            console.log('[RT-Chat] Conversation rejected:', conversationId, 'deleteHistory:', deleteHistory);
           } catch (e) {
             console.error('[RT-Chat] Failed to reject conversation:', e);
             throw e;
           }
         },
-        
+
         joinConversation: async (conversationId: string) => {
-          // Hydrate history from REST API if cache is empty (fix F5 history loss)
-          const currentMessages = get().messagesByConv[conversationId];
-          const hasCache = currentMessages && currentMessages.length > 0;
-          
-          if (!hasCache) {
-            try {
-              /**
-               * API: GET /rt/conversations/{conversationId}/messages?limit=50
-               * Purpose: Load recent messages for conversation history hydration
-               * Request (JSON): null (query params only)
-               * Response (JSON) [200]: {
-               *   messages: [{ id, conversationId, senderId, content, contentType, attachments, createdAt, editedAt, deletedAt, senderEmail, senderDisplayName, senderAvatarUrl, receipts }],
-               *   has_more: boolean
-               * }
-               * Response Errors:
-               * - 401: { "detail": "Unauthorized" }
-               * - 403: { "detail": "Not a member" }
-               * - 404: { "detail": "Conversation not found" }
-               * Notes: Returns messages in desc order by default (newest first), need to reverse for UI
-               */
-              const token = useAuthStore.getState().token;
-              const response = await fetch(`${BASE_URL}/rt/conversations/${conversationId}/messages?limit=50`, {
-                headers: {
-                  'Authorization': `Bearer ${token}`
-                }
-              });
-              
-              if (response.ok) {
-                const data = await response.json();
-                const messages: MessageUI[] = data.messages || [];
-                
-                // Messages come in desc order (newest first), reverse for chronological display
-                const sortedMessages = messages.reverse();
-                
-                // Filter out hidden messages
-                const hiddenIds = get().hiddenMessagesByConv[conversationId] || [];
-                const visibleMessages = sortedMessages.filter(msg => !hiddenIds.includes(msg.id));
-                
-                // Populate cache
-                set((state) => ({
-                  messagesByConv: {
-                    ...state.messagesByConv,
-                    [conversationId]: visibleMessages
-                  },
-                  // Update lastSync to last message id so incremental sync works
-                  lastSyncByConv: visibleMessages.length > 0
-                    ? { ...state.lastSyncByConv, [conversationId]: visibleMessages[visibleMessages.length - 1].id }
-                    : state.lastSyncByConv
-                }));
-                
-                console.log(`[RT-Chat] Hydrated ${visibleMessages.length} messages for conversation ${conversationId}`);
-              }
-            } catch (e) {
-              console.error('[RT-Chat] Failed to hydrate history:', e);
-            }
-          }
-          
-          // Send WS join
-          rtWSClient.send({
-            type: 'conv:join',
-            reqId: `join-${Date.now()}`,
-            data: { conversationId }
-          });
-          
-          // Reset unread count when joining conversation
-          set((state) => ({
-            conversations: state.conversations.map(conv =>
-              conv.id === conversationId ? { ...conv, unreadCount: 0 } : conv
-            )
-          }));
-          
-          // Load pinned messages from server (persisted pins)
-          get().loadPinnedMessages(conversationId);
-          
-          // Sync to get any new messages (incremental from lastSync)
-          get().syncConversation(conversationId);
-          
-          // Mark last message as read if exists (after sync completes)
-          setTimeout(() => {
-            const messages = get().messagesByConv[conversationId];
-            if (messages && messages.length > 0) {
-              const lastMsg = messages[messages.length - 1];
-              get().markRead(conversationId, lastMsg.id);
-            }
-          }, 500);
+          await get().openConversation(conversationId);
         },
-        
+
         sendMessage: (conversationId, content, contentType = 'text', attachments, replyToId) => {
           const currentUser = useAuthStore.getState().user;
           if (!currentUser) {
             console.error('[RT-Chat] Cannot send message: no current user');
             return;
           }
-          
-          console.log('[RT-Chat] Sending message to:', conversationId, 'content:', content, 'replyToId:', replyToId);
-          
-          const clientMessageId = `${currentUser.id}-${Date.now()}-${Math.random()}`;
+
+          const reqId = nextReqId();
+          const clientMessageId = reqId;
           const createdAtClient = new Date().toISOString();
-          
+
+          const prevConv = get().conversations.find((c) => c.id === conversationId);
+          const prevLastMessage = prevConv?.lastMessage;
+          const prevUpdatedAt = prevConv?.updatedAt;
+
           const optimisticMsg: MessageUI = {
             id: clientMessageId,
             conversationId,
@@ -427,544 +518,559 @@ export const useRTChatStore = create<RTChatState>()(
             content,
             contentType,
             attachments,
-            replyToId, // Include reply reference
+            replyToId,
             createdAt: createdAtClient,
             senderEmail: currentUser.email,
             senderDisplayName: currentUser.display_name,
             senderAvatarUrl: currentUser.avatar_url,
-            status: 'pending'
+            status: 'pending',
           };
-          
+
           set((state) => {
-            const updatedConversations = state.conversations.map(conv => {
-              if (conv.id === conversationId) {
-                return {
-                  ...conv,
-                  lastMessage: {
-                    id: clientMessageId,
-                    content,
-                    senderId: currentUser.id,
-                    createdAt: createdAtClient
-                  },
-                  updatedAt: createdAtClient
-                };
-              }
-              return conv;
-            }).sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-            
+            const updatedConversations = state.conversations
+              .map((conv) => {
+                if (conv.id === conversationId) {
+                  return {
+                    ...conv,
+                    lastMessage: {
+                      id: clientMessageId,
+                      content,
+                      senderId: currentUser.id,
+                      createdAt: createdAtClient,
+                    },
+                    updatedAt: createdAtClient,
+                  };
+                }
+                return conv;
+              })
+              .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
             return {
               conversations: updatedConversations,
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: [
-                  ...(state.messagesByConv[conversationId] || []),
-                  optimisticMsg
-                ]
-              }
+                [conversationId]: [...(state.messagesByConv[conversationId] || []), optimisticMsg],
+              },
             };
           });
-          
-          const wsStatus = rtWSClient.getStatus();
-          console.log('[RT-Chat] WebSocket status:', wsStatus);
-          
+
+          registerPendingOp(reqId, 'send', conversationId, () => {
+            set((state) => ({
+              messagesByConv: {
+                ...state.messagesByConv,
+                [conversationId]: (state.messagesByConv[conversationId] || []).filter(
+                  (m) => m.clientMessageId !== clientMessageId && m.id !== clientMessageId
+                ),
+              },
+              conversations: state.conversations.map((conv) =>
+                conv.id === conversationId && conv.lastMessage?.id === clientMessageId
+                  ? {
+                      ...conv,
+                      lastMessage: prevLastMessage,
+                      updatedAt: prevUpdatedAt ?? conv.updatedAt,
+                    }
+                  : conv
+              ),
+            }));
+          });
+
           rtWSClient.send({
             type: 'msg:send',
-            reqId: clientMessageId,
+            reqId,
             data: {
               conversationId,
               clientMessageId,
               content,
               contentType,
               attachments,
-              replyToId, // Send reply reference to backend
-              createdAtClient
-            }
+              replyToId,
+              createdAtClient,
+            },
           });
         },
-        
-        editMessage: (conversationId, messageId, newContent) => {
-          /**
-           * API: WebSocket msg:edit
-           * Purpose: Edit message content (only own messages)
-           * Request (JSON): { conversationId, messageId, content }
-           * Response (JSON): WS event msg:edit with updated message
-           * Notes: Server sets edited_at timestamp
-           */
-          // Optimistic update
-          set((state) => {
-            const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg =>
-              msg.id === messageId
-                ? { ...msg, content: newContent, editedAt: new Date().toISOString() }
-                : msg
-            );
 
-            return {
+        editMessage: (conversationId, messageId, newContent) => {
+          const prevMessages = get().messagesByConv[conversationId] || [];
+          const prevMsg = prevMessages.find((m) => m.id === messageId);
+          if (!prevMsg) return;
+
+          const reqId = nextReqId();
+          const prevContent = prevMsg.content;
+          const prevEditedAt = prevMsg.editedAt;
+
+          set((state) => ({
+            messagesByConv: {
+              ...state.messagesByConv,
+              [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
+                msg.id === messageId
+                  ? { ...msg, content: newContent, editedAt: new Date().toISOString() }
+                  : msg
+              ),
+            },
+          }));
+
+          registerPendingOp(reqId, 'edit', conversationId, () => {
+            set((state) => ({
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
-              }
-            };
+                [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
+                  msg.id === messageId
+                    ? { ...msg, content: prevContent, editedAt: prevEditedAt }
+                    : msg
+                ),
+              },
+            }));
           });
 
-          // Send WebSocket event
           rtWSClient.send({
             type: 'msg:edit',
-            reqId: `edit-${Date.now()}`,
+            reqId,
             data: {
               conversationId,
               messageId,
-              content: newContent
-            }
+              content: newContent,
+            },
           });
         },
 
         deleteMessage: (conversationId, messageId, deleteForEveryone) => {
-          /**
-           * API: WebSocket msg:delete
-           * Purpose: Delete message for everyone or set deleted_at
-           * Request (JSON): { conversationId, messageId, deleteForEveryone }
-           * Response (JSON): WS event msg:delete broadcasted to all members
-           * Notes: If deleteForEveryone=false, only local hide (see hideMessage)
-           */
           if (!deleteForEveryone) {
-            // Local hide only
             get().hideMessage(conversationId, messageId);
             return;
           }
 
-          // Optimistic update - mark as deleted
-          set((state) => {
-            const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg =>
-              msg.id === messageId
-                ? { ...msg, deletedAt: new Date().toISOString(), content: 'Tin nhắn đã bị thu hồi' }
-                : msg
-            );
+          const prevMessages = get().messagesByConv[conversationId] || [];
+          const prevMsg = prevMessages.find((m) => m.id === messageId);
+          if (!prevMsg) return;
 
-            return {
+          const reqId = nextReqId();
+          const prevContent = prevMsg.content;
+          const prevDeletedAt = prevMsg.deletedAt;
+
+          set((state) => ({
+            messagesByConv: {
+              ...state.messagesByConv,
+              [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
+                msg.id === messageId
+                  ? { ...msg, deletedAt: new Date().toISOString(), content: 'Tin nhắn đã bị thu hồi' }
+                  : msg
+              ),
+            },
+          }));
+
+          registerPendingOp(reqId, 'delete', conversationId, () => {
+            set((state) => ({
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
-              }
-            };
+                [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
+                  msg.id === messageId
+                    ? { ...msg, content: prevContent, deletedAt: prevDeletedAt }
+                    : msg
+                ),
+              },
+            }));
           });
 
-          // Send WebSocket event
           rtWSClient.send({
             type: 'msg:delete',
-            reqId: `delete-${Date.now()}`,
+            reqId,
             data: {
               conversationId,
               messageId,
-              deleteForEveryone: true
-            }
+              deleteForEveryone: true,
+            },
           });
         },
 
         hideMessage: (conversationId, messageId) => {
-          // Hide message locally only (remove from messagesByConv and track in hiddenMessagesByConv)
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.filter(msg => msg.id !== messageId);
-            
             const hiddenMessages = state.hiddenMessagesByConv[conversationId] || [];
-            const updatedHidden = [...hiddenMessages, messageId];
-            
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
+                [conversationId]: messages.filter((msg) => msg.id !== messageId),
               },
               hiddenMessagesByConv: {
                 ...state.hiddenMessagesByConv,
-                [conversationId]: updatedHidden
-              }
+                [conversationId]: hiddenMessages.includes(messageId)
+                  ? hiddenMessages
+                  : [...hiddenMessages, messageId],
+              },
             };
           });
         },
-        
+
         toggleReaction: (conversationId, messageId, emoji) => {
-          /**
-           * API: WebSocket msg:react
-           * Purpose: Toggle emoji reaction on message (add if not exists, remove if exists)
-           * Request (JSON): { conversationId, messageId, emoji }
-           * Response (JSON): WS event msg:react broadcasted to all members
-           * Notes: Server handles toggle logic; optimistic update applied here
-           */
           const currentUser = useAuthStore.getState().user;
           if (!currentUser) {
             console.error('[RT-Chat] Cannot react: no current user');
             return;
           }
-          
-          // Optimistic update - toggle reaction locally
+
+          const prevMessages = get().messagesByConv[conversationId] || [];
+          const targetMsg = prevMessages.find((m) => m.id === messageId);
+          const prevReactions = targetMsg?.reactions ? [...targetMsg.reactions] : [];
+          const reqId = nextReqId();
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg => {
+            const updatedMessages = messages.map((msg) => {
               if (msg.id === messageId) {
                 let reactions = msg.reactions || [];
                 const existingIndex = reactions.findIndex(
-                  r => r.userId === currentUser.id && r.emoji === emoji
+                  (r) => r.userId === currentUser.id && r.emoji === emoji
                 );
-                
+
                 if (existingIndex >= 0) {
-                  // Remove reaction
                   reactions = reactions.filter((_, i) => i !== existingIndex);
                 } else {
-                  // Add reaction
-                  reactions = [...reactions, {
-                    userId: currentUser.id,
-                    emoji,
-                    createdAt: new Date().toISOString()
-                  }];
+                  reactions = [
+                    ...reactions,
+                    {
+                      userId: currentUser.id,
+                      emoji,
+                      createdAt: new Date().toISOString(),
+                    },
+                  ];
                 }
-                
+
                 return { ...msg, reactions };
               }
               return msg;
             });
-            
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
-              }
+                [conversationId]: updatedMessages,
+              },
             };
           });
-          
-          // Send WebSocket event
+
+          registerPendingOp(reqId, 'react', conversationId, () => {
+            set((state) => ({
+              messagesByConv: {
+                ...state.messagesByConv,
+                [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
+                  msg.id === messageId ? { ...msg, reactions: prevReactions } : msg
+                ),
+              },
+            }));
+          });
+
           rtWSClient.send({
             type: 'msg:react',
-            reqId: `react-${Date.now()}`,
+            reqId,
             data: {
               conversationId,
               messageId,
-              emoji
-            }
+              emoji,
+            },
           });
         },
 
         pinMessage: (conversationId, messageId) => {
-          /**
-           * API: WebSocket msg:pin
-           * Purpose: Pin a message in conversation (persisted in DB, synced to all clients)
-           * Request (JSON): { conversationId, messageId }
-           * Response: WS event msg:pinned broadcast to all members
-           */
           const currentPinned = get().pinnedMessagesByConv[conversationId] || [];
           if (currentPinned.includes(messageId)) return;
-          
+
+          const reqId = nextReqId();
+          const prevPinned = [...currentPinned];
+
           set((state) => ({
             pinnedMessagesByConv: {
               ...state.pinnedMessagesByConv,
-              [conversationId]: [...currentPinned, messageId],
+              [conversationId]: [...(state.pinnedMessagesByConv[conversationId] || []), messageId],
             },
           }));
-          
+
+          registerPendingOp(reqId, 'pin', conversationId, () => {
+            set((state) => ({
+              pinnedMessagesByConv: {
+                ...state.pinnedMessagesByConv,
+                [conversationId]: prevPinned,
+              },
+            }));
+          });
+
           rtWSClient.send({
             type: 'msg:pin',
-            reqId: `pin-${Date.now()}`,
-            data: { conversationId, messageId }
+            reqId,
+            data: { conversationId, messageId },
           });
         },
-        
+
         unpinMessage: (conversationId, messageId) => {
-          /**
-           * API: WebSocket msg:unpin
-           * Purpose: Unpin a message from conversation (removed from DB, synced to all clients)
-           * Request (JSON): { conversationId, messageId }
-           * Response: WS event msg:unpinned broadcast to all members
-           */
+          const prevPinned = [...(get().pinnedMessagesByConv[conversationId] || [])];
+          const reqId = nextReqId();
+
           set((state) => {
             const currentPinned = state.pinnedMessagesByConv[conversationId] || [];
             return {
               pinnedMessagesByConv: {
                 ...state.pinnedMessagesByConv,
-                [conversationId]: currentPinned.filter(id => id !== messageId),
+                [conversationId]: currentPinned.filter((id) => id !== messageId),
               },
             };
           });
-          
+
+          registerPendingOp(reqId, 'unpin', conversationId, () => {
+            set((state) => ({
+              pinnedMessagesByConv: {
+                ...state.pinnedMessagesByConv,
+                [conversationId]: prevPinned,
+              },
+            }));
+          });
+
           rtWSClient.send({
             type: 'msg:unpin',
-            reqId: `unpin-${Date.now()}`,
-            data: { conversationId, messageId }
+            reqId,
+            data: { conversationId, messageId },
           });
         },
-        
+
         loadPinnedMessages: async (conversationId: string) => {
-          /**
-           * API: GET /rt/conversations/{conversationId}/pinned
-           * Purpose: Load persisted pinned messages for a conversation
-           * Request (JSON): null
-           * Response (JSON) [200]: [{ messageId, conversationId, pinnedBy, pinnedAt }]
-           */
+          const gen = getSessionGeneration();
           try {
-            const token = useAuthStore.getState().token;
-            const response = await fetch(`${BASE_URL}/rt/conversations/${conversationId}/pinned`, {
-              headers: {
-                'Authorization': `Bearer ${token}`
-              }
-            });
-            
+            const response = await apiFetch(
+              `${BASE_URL}/rt/conversations/${conversationId}/pinned`
+            );
+            if (gen !== getSessionGeneration()) return;
+
             if (response.ok) {
               const data = await response.json();
-              const pinnedIds = data.map((p: { messageId: string }) => p.messageId);
-              
+              if (gen !== getSessionGeneration()) return;
+              const pinnedIds = (data || []).map((p: { messageId: string }) => p.messageId);
+
               set((state) => ({
                 pinnedMessagesByConv: {
                   ...state.pinnedMessagesByConv,
-                  [conversationId]: pinnedIds
-                }
+                  [conversationId]: pinnedIds,
+                },
               }));
-              
-              console.log(`[RT-Chat] Loaded ${pinnedIds.length} pinned messages for conversation ${conversationId}`);
             }
           } catch (e) {
             console.error('[RT-Chat] Failed to load pinned messages:', e);
           }
         },
-        
-        reportMessage: (conversationId, messageId, reason) => {
-          console.log('[RTChat] Reporting message:', messageId, 'Reason:', reason);
+
+        reportMessage: (_conversationId, messageId, reason) => {
+          console.log('[RT-Chat] Reporting message:', messageId, 'Reason:', reason);
           alert(`Đã báo cáo tin nhắn: ${reason}`);
         },
-        
+
         markRead: (conversationId, lastReadMessageId) => {
           rtWSClient.send({
             type: 'msg:read',
-            reqId: `read-${Date.now()}`,
-            data: { conversationId, lastReadMessageId }
+            reqId: nextReqId(),
+            data: { conversationId, lastReadMessageId },
           });
-          
+
           set((state) => ({
             lastReadByConv: {
               ...state.lastReadByConv,
-              [conversationId]: lastReadMessageId
-            }
+              [conversationId]: lastReadMessageId,
+            },
+            conversations: state.conversations.map((conv) =>
+              conv.id === conversationId ? { ...conv, unreadCount: 0 } : conv
+            ),
           }));
-          
-          const updatedConversations = get().conversations.map(conv => {
-            if (conv.id === conversationId) {
-              return { ...conv, unreadCount: 0 };
-            }
-            return conv;
-          });
-          set({ conversations: updatedConversations });
         },
-        
+
         syncConversation: (conversationId, afterMessageId) => {
-          /**
-           * API: WS conv:sync
-           * Purpose: Sync messages for a conversation
-           * Request (JSON): { conversationId, afterMessageId?, limit? }
-           * Response (JSON): { conversationId, messages: [...], hasMore }
-           */
-          const reqId = `sync-${conversationId}-${Date.now()}`;
           rtWSClient.send({
             type: 'conv:sync',
-            reqId,
+            reqId: nextReqId(),
             data: {
               conversationId,
               afterMessageId: afterMessageId || get().lastSyncByConv[conversationId],
-              limit: 50
-            }
+              limit: 50,
+            },
           });
         },
-        
+
         createDirectConversation: async (email: string): Promise<string> => {
-          /**
-           * API: POST /rt/conversations/direct
-           * Purpose: Create or get existing direct conversation
-           * Request (JSON): { email }
-           * Response (JSON) [200]: { conversation_id: "..." }
-           */
-          const token = useAuthStore.getState().token;
-          const response = await fetch(`${BASE_URL}/rt/conversations/direct`, {
+          const response = await apiFetch(`${BASE_URL}/rt/conversations/direct`, {
             method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ email })
+            body: JSON.stringify({ email }),
           });
-          
+
           if (!response.ok) {
-            const error = await response.json();
-            throw new Error(error.detail || 'Failed to create conversation');
+            await throwApiError(response, 'Failed to create conversation');
           }
-          
+
           const data = await response.json();
           await get().loadConversations();
           return data.conversation_id;
         },
-        
+
         uploadFile: async (file: File): Promise<Attachment> => {
-          /**
-           * API: POST /rt/files
-           * Purpose: Upload file for chat
-           * Request (JSON): multipart/form-data
-           * Response (JSON) [200]: { file_id, url, name, size, mime_type }
-           */
-          const token = useAuthStore.getState().token;
-          if (!token) {
-            throw new Error('No authentication token');
-          }
-          
           const formData = new FormData();
           formData.append('file', file);
-          
-          const response = await fetch(`${BASE_URL}/rt/files`, {
+
+          const response = await apiFetch(`${BASE_URL}/rt/files`, {
             method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${token}`
-            },
-            body: formData
+            body: formData,
           });
-          
-          if (response.status === 401) {
-            // Token expired or invalid - reset full user session
-            console.error('[RT-Chat] Upload failed: 401 Unauthorized, resetting session...');
-            const { resetUserSession } = await import('../app/auth_service');
-            resetUserSession();
-            throw new Error('Session expired. Please login again.');
-          }
-          
+
           if (!response.ok) {
-            const error = await response.json().catch(() => ({ detail: 'Upload failed' }));
-            throw new Error(error.detail || 'Failed to upload file');
+            await throwApiError(response, 'Failed to upload file');
           }
-          
-          return await response.json() as Attachment;
+
+          return (await response.json()) as Attachment;
         },
-        
-        handleServerHello: (data) => {
-          console.log('[RT-Chat] Server hello:', data);
+
+        handleServerHello: (_data) => {
+          // Handshake acknowledged
         },
-        
-        handleMsgAck: (data) => {
-          const { conversationId, clientMessageId, serverMessageId, createdAtServer } = data;
-          
+
+        handleMsgAck: (data, reqId) => {
+          const { conversationId, clientMessageId, serverMessageId, createdAtServer } = data || {};
+          resolvePendingOp(reqId || clientMessageId);
+          if (!conversationId || !serverMessageId) return;
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg => {
-              if (msg.clientMessageId === clientMessageId) {
-                return {
-                  ...msg,
-                  id: serverMessageId,
-                  createdAt: createdAtServer,
-                  status: 'sent'
-                };
-              }
-              return msg;
-            });
-            
+            const alreadyHasServerMsg = messages.some(
+              (m) => m.id === serverMessageId && m.clientMessageId !== clientMessageId
+            );
+            const updatedMessages = alreadyHasServerMsg
+              ? messages.filter((m) => m.clientMessageId !== clientMessageId)
+              : messages.map((msg) => {
+                  if (msg.clientMessageId === clientMessageId || msg.id === clientMessageId) {
+                    return {
+                      ...msg,
+                      id: serverMessageId,
+                      createdAt: createdAtServer || msg.createdAt,
+                      status: 'sent' as const,
+                    };
+                  }
+                  return msg;
+                });
+
             const pinnedMessages = state.pinnedMessagesByConv[conversationId] || [];
-            const updatedPinned = pinnedMessages.map(id => 
+            const updatedPinned = pinnedMessages.map((id) =>
               id === clientMessageId ? serverMessageId : id
             );
-            
-            const updatedConversations = state.conversations.map(conv => {
-              if (conv.id === conversationId && conv.lastMessage?.id === clientMessageId) {
-                return {
-                  ...conv,
-                  lastMessage: {
-                    ...conv.lastMessage,
-                    id: serverMessageId,
-                    createdAt: createdAtServer
-                  },
-                  updatedAt: createdAtServer
-                };
-              }
-              return conv;
-            }).sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-            
+
+            const updatedConversations = state.conversations
+              .map((conv) => {
+                if (conv.id === conversationId && conv.lastMessage?.id === clientMessageId) {
+                  return {
+                    ...conv,
+                    lastMessage: {
+                      ...conv.lastMessage,
+                      id: serverMessageId,
+                      createdAt: createdAtServer || conv.lastMessage.createdAt,
+                    },
+                    updatedAt: createdAtServer || conv.updatedAt,
+                  };
+                }
+                return conv;
+              })
+              .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
+                [conversationId]: updatedMessages,
               },
               pinnedMessagesByConv: {
                 ...state.pinnedMessagesByConv,
-                [conversationId]: updatedPinned
+                [conversationId]: updatedPinned,
               },
-              conversations: updatedConversations
+              conversations: updatedConversations,
             };
           });
         },
-        
+
         handleMsgNew: (data) => {
-          const { message } = data;
+          const message = data?.message;
+          if (!message) return;
           const currentUser = useAuthStore.getState().user;
-          
+
           set((state) => {
             const messages = state.messagesByConv[message.conversationId] || [];
-            
-            if (messages.find(m => m.id === message.id)) {
-              return state;
+            const existingIdx = messages.findIndex(
+              (m) =>
+                m.id === message.id ||
+                (Boolean(message.clientMessageId) && m.clientMessageId === message.clientMessageId)
+            );
+
+            let nextMessages: MessageUI[];
+            if (existingIdx >= 0) {
+              // Replace optimistic message in place when server broadcast arrives before ACK
+              nextMessages = messages.map((m, idx) =>
+                idx === existingIdx
+                  ? {
+                      ...m,
+                      ...message,
+                      status: message.senderId === currentUser?.id ? 'sent' : 'delivered',
+                    }
+                  : m
+              );
+            } else {
+              nextMessages = [...messages, { ...message, status: 'delivered' }];
             }
-            
+
+            const isFromOther = message.senderId !== currentUser?.id;
+            const isViewingRoom = state.activeConversationId === message.conversationId;
+            const updatedConversations = state.conversations
+              .map((conv) => {
+                if (conv.id === message.conversationId) {
+                  return {
+                    ...conv,
+                    lastMessage: {
+                      id: message.id,
+                      content: message.content,
+                      senderId: message.senderId,
+                      contentType: message.contentType,
+                      attachments: message.attachments,
+                      createdAt: message.createdAt,
+                    },
+                    unreadCount:
+                      isFromOther && !isViewingRoom && existingIdx < 0
+                        ? (conv.unreadCount || 0) + 1
+                        : conv.unreadCount,
+                    updatedAt: message.createdAt,
+                  };
+                }
+                return conv;
+              })
+              .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [message.conversationId]: [
-                  ...messages,
-                  { ...message, status: 'delivered' }
-                ]
-              }
+                [message.conversationId]: nextMessages,
+              },
+              conversations: updatedConversations,
             };
           });
-          
-          const updatedConversations = get().conversations.map(conv => {
-            if (conv.id === message.conversationId) {
-              const isFromOther = message.senderId !== currentUser?.id;
-              return {
-                ...conv,
-                lastMessage: {
-                  id: message.id,
-                  content: message.content,
-                  senderId: message.senderId,
-                  contentType: message.contentType,
-                  attachments: message.attachments,
-                  createdAt: message.createdAt
-                },
-                unreadCount: isFromOther ? (conv.unreadCount || 0) + 1 : conv.unreadCount,
-                updatedAt: message.createdAt
-              };
-            }
-            return conv;
-          }).sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-          set({ conversations: updatedConversations });
         },
 
         handleMsgEdit: (data) => {
-          /**
-           * Handle msg:edit event from server
-           * data: { message: { id, conversationId, content, editedAt, ... } }
-           */
-          const message = data.message;
+          const message = data?.message;
           if (!message) return;
-          
+
           const { id, conversationId, content, editedAt } = message;
-          
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg =>
-              msg.id === id
-                ? { ...msg, content, editedAt }
-                : msg
+            const updatedMessages = messages.map((msg) =>
+              msg.id === id ? { ...msg, content, editedAt } : msg
             );
 
-            const updatedConversations = state.conversations.map(conv => {
+            const updatedConversations = state.conversations.map((conv) => {
               if (conv.id === conversationId && conv.lastMessage?.id === id) {
                 return {
                   ...conv,
                   lastMessage: {
                     ...conv.lastMessage,
                     content,
-                    editedAt
-                  }
+                    editedAt,
+                  },
                 };
               }
               return conv;
@@ -973,40 +1079,40 @@ export const useRTChatStore = create<RTChatState>()(
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
+                [conversationId]: updatedMessages,
               },
-              conversations: updatedConversations
+              conversations: updatedConversations,
             };
           });
         },
 
+        handleMsgEditAck: (_data, reqId) => {
+          resolvePendingOp(reqId);
+        },
+
         handleMsgDelete: (data) => {
-          /**
-           * Handle msg:delete event from server
-           * data: { message: { id, conversationId, deletedAt, ... } }
-           */
-          const message = data.message;
+          const message = data?.message;
           if (!message) return;
-          
+
           const { id, conversationId, deletedAt } = message;
-          
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg =>
+            const updatedMessages = messages.map((msg) =>
               msg.id === id
                 ? { ...msg, deletedAt, content: 'Tin nhắn đã bị thu hồi' }
                 : msg
             );
 
-            const updatedConversations = state.conversations.map(conv => {
+            const updatedConversations = state.conversations.map((conv) => {
               if (conv.id === conversationId && conv.lastMessage?.id === id) {
                 return {
                   ...conv,
                   lastMessage: {
                     ...conv.lastMessage,
                     content: 'Tin nhắn đã bị thu hồi',
-                    deletedAt
-                  }
+                    deletedAt,
+                  },
                 };
               }
               return conv;
@@ -1015,301 +1121,324 @@ export const useRTChatStore = create<RTChatState>()(
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
+                [conversationId]: updatedMessages,
               },
-              conversations: updatedConversations
+              conversations: updatedConversations,
             };
           });
         },
-        
+
+        handleMsgDeleteAck: (_data, reqId) => {
+          resolvePendingOp(reqId);
+        },
+
         handleMsgReact: (data) => {
-          /**
-           * Handle msg:react event from server (realtime broadcast)
-           * data: { conversationId, messageId, emoji, userId, action: 'added'|'removed', createdAt }
-           */
-          const { conversationId, messageId, emoji, userId, action, createdAt } = data;
-          
+          const { conversationId, messageId, emoji, userId, action, createdAt } = data || {};
+          if (!conversationId || !messageId) return;
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg => {
+            const updatedMessages = messages.map((msg) => {
               if (msg.id === messageId) {
                 let reactions = msg.reactions || [];
-                
+
                 if (action === 'added') {
-                  // Add reaction if not exists
-                  const exists = reactions.some(r => r.userId === userId && r.emoji === emoji);
+                  const exists = reactions.some(
+                    (r) => r.userId === userId && r.emoji === emoji
+                  );
                   if (!exists) {
                     reactions = [...reactions, { userId, emoji, createdAt }];
                   }
                 } else if (action === 'removed') {
-                  // Remove reaction
-                  reactions = reactions.filter(r => !(r.userId === userId && r.emoji === emoji));
+                  reactions = reactions.filter(
+                    (r) => !(r.userId === userId && r.emoji === emoji)
+                  );
                 }
-                
+
                 return { ...msg, reactions };
               }
               return msg;
             });
-            
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
-              }
+                [conversationId]: updatedMessages,
+              },
             };
           });
         },
-        
-        handleMsgReactAck: (data) => {
-          /**
-           * Handle msg:react:ack from server (ACK after sending reaction)
-           * data: { conversationId, messageId, emoji, action, userId }
-           */
-          console.log('[RT Store] Reaction ACK:', data);
-          // No state update needed - already handled by optimistic update in toggleReaction
+
+        handleMsgReactAck: (_data, reqId) => {
+          resolvePendingOp(reqId);
         },
-        
+
+        handleMsgPinAck: (_data, reqId) => {
+          resolvePendingOp(reqId);
+        },
+
+        handleMsgUnpinAck: (_data, reqId) => {
+          resolvePendingOp(reqId);
+        },
+
         handleMsgDelivered: (data) => {
-          const { conversationId, messageId, userId, deliveredAt } = data;
-          
+          const { conversationId, messageId, userId, deliveredAt } = data || {};
+          if (!conversationId || !messageId) return;
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg => {
+            const updatedMessages = messages.map((msg) => {
               if (msg.id === messageId) {
                 const receipts = msg.receipts || [];
-                const updatedReceipts = receipts.map(r => 
+                const updatedReceipts = receipts.map((r) =>
                   r.userId === userId ? { ...r, deliveredAt } : r
                 );
-                
-                if (!updatedReceipts.find(r => r.userId === userId)) {
+
+                if (!updatedReceipts.find((r) => r.userId === userId)) {
                   updatedReceipts.push({ userId, deliveredAt });
                 }
-                
+
                 return {
                   ...msg,
                   receipts: updatedReceipts,
-                  status: 'delivered'
+                  status: 'delivered' as const,
                 };
               }
               return msg;
             });
-            
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
-              }
+                [conversationId]: updatedMessages,
+              },
             };
           });
         },
-        
+
         handleMsgRead: (data) => {
-          const { conversationId, messageId, userId, readAt } = data;
-          
+          const { conversationId, messageId, userId, readAt } = data || {};
+          if (!conversationId || !messageId) return;
+
           set((state) => {
             const messages = state.messagesByConv[conversationId] || [];
-            const updatedMessages = messages.map(msg => {
+            const updatedMessages = messages.map((msg) => {
               if (msg.id === messageId) {
                 const receipts = msg.receipts || [];
-                const updatedReceipts = receipts.map(r => 
+                const updatedReceipts = receipts.map((r) =>
                   r.userId === userId ? { ...r, readAt } : r
                 );
-                
-                if (!updatedReceipts.find(r => r.userId === userId)) {
+
+                if (!updatedReceipts.find((r) => r.userId === userId)) {
                   updatedReceipts.push({ userId, readAt });
                 }
-                
+
                 return {
                   ...msg,
                   receipts: updatedReceipts,
-                  status: 'read'
+                  status: 'read' as const,
                 };
               }
               return msg;
             });
-            
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: updatedMessages
-              }
+                [conversationId]: updatedMessages,
+              },
             };
           });
         },
-        
+
         handleTyping: (data) => {
-          const { conversationId, userId, isTyping } = data;
-          
-          set((state) => ({
-            typingByConv: {
-              ...state.typingByConv,
-              [conversationId]: {
-                ...(state.typingByConv[conversationId] || {}),
-                [userId]: isTyping
-              }
-            }
-          }));
-          
-          setTimeout(() => {
+          const { conversationId, userId, isTyping } = data || {};
+          if (!conversationId || !userId) return;
+
+          const timerKey = `${conversationId}:${userId}`;
+          const prevTimer = typingTimers.get(timerKey);
+          if (prevTimer) {
+            clearTimeout(prevTimer);
+            typingTimers.delete(timerKey);
+          }
+
+          if (!isTyping) {
             set((state) => {
               const typing = { ...(state.typingByConv[conversationId] || {}) };
               delete typing[userId];
               return {
                 typingByConv: {
                   ...state.typingByConv,
-                  [conversationId]: typing
-                }
+                  [conversationId]: typing,
+                },
+              };
+            });
+            return;
+          }
+
+          set((state) => ({
+            typingByConv: {
+              ...state.typingByConv,
+              [conversationId]: {
+                ...(state.typingByConv[conversationId] || {}),
+                [userId]: true,
+              },
+            },
+          }));
+
+          const timerId = setTimeout(() => {
+            typingTimers.delete(timerKey);
+            set((state) => {
+              const typing = { ...(state.typingByConv[conversationId] || {}) };
+              delete typing[userId];
+              return {
+                typingByConv: {
+                  ...state.typingByConv,
+                  [conversationId]: typing,
+                },
               };
             });
           }, 3000);
+
+          typingTimers.set(timerKey, timerId);
         },
-        
+
         handleConvSyncResult: (data) => {
-          const { conversationId, messages, hasMore } = data;
-          
+          const { conversationId, messages } = data || {};
+          if (!conversationId || !Array.isArray(messages)) return;
+
           set((state) => {
             const existing = state.messagesByConv[conversationId] || [];
             const hiddenIds = state.hiddenMessagesByConv[conversationId] || [];
             const merged = [...existing];
-            
+
             for (const msg of messages) {
-              // Skip hidden messages
               if (hiddenIds.includes(msg.id)) continue;
-              
-              if (!merged.find(m => m.id === msg.id)) {
+
+              const matchIdx = merged.findIndex(
+                (m) =>
+                  m.id === msg.id ||
+                  (Boolean(msg.clientMessageId) && m.clientMessageId === msg.clientMessageId)
+              );
+
+              if (matchIdx >= 0) {
+                merged[matchIdx] = { ...merged[matchIdx], ...msg };
+              } else {
                 merged.push(msg);
               }
             }
-            
-            merged.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-            
+
+            merged.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
             const lastMsg = messages[messages.length - 1];
             const newLastSync = lastMsg ? lastMsg.id : state.lastSyncByConv[conversationId];
-            
+
             return {
               messagesByConv: {
                 ...state.messagesByConv,
-                [conversationId]: merged
+                [conversationId]: merged,
               },
               lastSyncByConv: {
                 ...state.lastSyncByConv,
-                [conversationId]: newLastSync
-              }
+                [conversationId]: newLastSync,
+              },
             };
           });
         },
-        
-        handleError: (data) => {
+
+        handleError: (data, reqId) => {
           console.error('[RT-Chat] Error:', JSON.stringify(data, null, 2));
+          const targetReqId = reqId || data?.reqId;
+          if (targetReqId) {
+            rollbackPendingOp(targetReqId);
+          }
         },
-        
+
         handleConvUpsert: (data) => {
-          /**
-           * Handle conv:upsert event from server.
-           * Server sends full conversation DTO after message sent.
-           * This replaces polling for pending conversations.
-           */
-          const conv = data.conversation as ConversationUI;
+          const conv = data?.conversation as ConversationUI | undefined;
           if (!conv) return;
-          
+
           set((state) => {
-            // Check if pending or accepted based on current user's membership
             const currentUserId = useAuthStore.getState().user?.id;
-            const myMember = conv.members.find(m => m.userId === currentUserId);
+            const myMember = conv.members.find((m) => m.userId === currentUserId);
             const isPending = myMember && !myMember.isAccepted;
-            
+
             if (isPending) {
-              // Update or add to pendingConversations
-              const existing = state.pendingConversations.findIndex(c => c.id === conv.id);
+              const existing = state.pendingConversations.findIndex((c) => c.id === conv.id);
               if (existing >= 0) {
                 const updated = [...state.pendingConversations];
                 updated[existing] = conv;
                 return { pendingConversations: updated };
-              } else {
-                return { pendingConversations: [conv, ...state.pendingConversations] };
               }
-            } else {
-              // Update or add to accepted conversations
-              const existing = state.conversations.findIndex(c => c.id === conv.id);
-              if (existing >= 0) {
-                const updated = [...state.conversations];
-                updated[existing] = conv;
-                return { conversations: updated };
-              } else {
-                return { conversations: [conv, ...state.conversations] };
-              }
+              return { pendingConversations: [conv, ...state.pendingConversations] };
             }
+
+            const existing = state.conversations.findIndex((c) => c.id === conv.id);
+            if (existing >= 0) {
+              const updated = [...state.conversations];
+              updated[existing] = conv;
+              return { conversations: updated };
+            }
+            return { conversations: [conv, ...state.conversations] };
           });
         },
 
         handleConvRejected: (data) => {
-          /**
-           * Handle conv:rejected event from server.
-           * Sender receives notification that their conversation request was rejected.
-           * data: { conversationId: string, rejectedBy: string }
-           */
-          const { conversationId, rejectedBy } = data;
-          console.log('[RT-Chat] Conversation rejected:', conversationId, 'by:', rejectedBy);
+          const { conversationId, rejectedBy } = data || {};
+          if (!conversationId) return;
 
-          // Remove conversation from accepted list (if it was there)
           set((state) => ({
-            conversations: state.conversations.filter(c => c.id !== conversationId),
-            pendingConversations: state.pendingConversations.filter(c => c.id !== conversationId)
+            conversations: state.conversations.filter((c) => c.id !== conversationId),
+            pendingConversations: state.pendingConversations.filter(
+              (c) => c.id !== conversationId
+            ),
           }));
 
-          // Show notification to user (handled by UI layer with toast)
-          // Store rejection info for UI to display delete option
           if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('rt:conversation:rejected', { 
-              detail: { conversationId, rejectedBy } 
-            }));
+            window.dispatchEvent(
+              new CustomEvent('rt:conversation:rejected', {
+                detail: { conversationId, rejectedBy },
+              })
+            );
           }
         },
 
         handleMsgPinned: (data) => {
-          /**
-           * Handle msg:pinned event from server.
-           * Another user (or self from another device) pinned a message.
-           * data: { conversationId, messageId, pinnedBy, pinnedAt }
-           */
-          const { conversationId, messageId } = data;
-          console.log('[RT-Chat] Message pinned:', messageId, 'in conversation:', conversationId);
-          
+          const { conversationId, messageId } = data || {};
+          if (!conversationId || !messageId) return;
+
           set((state) => {
             const currentPinned = state.pinnedMessagesByConv[conversationId] || [];
             if (currentPinned.includes(messageId)) return state;
-            
+
             return {
               pinnedMessagesByConv: {
                 ...state.pinnedMessagesByConv,
-                [conversationId]: [...currentPinned, messageId]
-              }
+                [conversationId]: [...currentPinned, messageId],
+              },
             };
           });
         },
 
         handleMsgUnpinned: (data) => {
-          /**
-           * Handle msg:unpinned event from server.
-           * Another user (or self from another device) unpinned a message.
-           * data: { conversationId, messageId, unpinnedBy }
-           */
-          const { conversationId, messageId } = data;
-          console.log('[RT-Chat] Message unpinned:', messageId, 'in conversation:', conversationId);
-          
+          const { conversationId, messageId } = data || {};
+          if (!conversationId || !messageId) return;
+
           set((state) => {
             const currentPinned = state.pinnedMessagesByConv[conversationId] || [];
             return {
               pinnedMessagesByConv: {
                 ...state.pinnedMessagesByConv,
-                [conversationId]: currentPinned.filter(id => id !== messageId)
-              }
+                [conversationId]: currentPinned.filter((id) => id !== messageId),
+              },
             };
           });
         },
 
         reset: () => {
           cancelRTChatLoadTimer();
+          clearPendingOpsWithoutRollback();
+          clearAllTypingTimers();
           set({
             wsStatus: 'closed',
             conversations: [],
@@ -1323,7 +1452,7 @@ export const useRTChatStore = create<RTChatState>()(
             pinnedMessagesByConv: {},
             hiddenMessagesByConv: {},
           });
-        }
+        },
       };
     },
     {
@@ -1331,8 +1460,8 @@ export const useRTChatStore = create<RTChatState>()(
       partialize: (state) => ({
         lastReadByConv: state.lastReadByConv,
         lastSyncByConv: state.lastSyncByConv,
-        hiddenMessagesByConv: state.hiddenMessagesByConv
-      })
+        hiddenMessagesByConv: state.hiddenMessagesByConv,
+      }),
     }
   )
 );

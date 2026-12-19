@@ -139,6 +139,16 @@ import {
   faUniversity,
   faStickyNote,
   faInbox,
+  faBellSlash,
+  faCamera,
+  faCalendarTimes,
+  faPhoneSlash,
+  faMoneyBillWave,
+  faFileInvoice,
+  faClone,
+  faPlusCircle,
+  faUserSlash,
+  faTools,
 } from '@fortawesome/free-solid-svg-icons';
 
 import {
@@ -322,12 +332,26 @@ const iconMap: Record<string, IconDefinition> = {
   'refresh': faRotate,
   'database': faDatabase,
   'phone': faPhone,
+  'phone-slash': faPhoneSlash,
   'credit-card': faCreditCard,
   'hashtag': faHashtag,
   'university': faUniversity,
+  'bank': faUniversity,
   'sticky-note': faStickyNote,
   'note': faStickyNote,
   'inbox': faInbox,
+  'bell-slash': faBellSlash,
+  'camera': faCamera,
+  'exclamation-triangle': faExclamationTriangle,
+  'exclamation-circle': faExclamationCircle,
+  'info-circle': faInfoCircle,
+  'calendar-times': faCalendarTimes,
+  'money-bill-wave': faMoneyBillWave,
+  'file-invoice': faFileInvoice,
+  'clone': faClone,
+  'plus-circle': faPlusCircle,
+  'user-slash': faUserSlash,
+  'tools': faTools,
 };
 
 export interface IconProps {

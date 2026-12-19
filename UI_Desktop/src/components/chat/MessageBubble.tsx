@@ -134,7 +134,6 @@ export default function MessageBubble({
   const handleOpenActionsMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    console.log('[MessageBubble] Opening actions menu for message', messageId);
     const rect = e.currentTarget.getBoundingClientRect();
     // Position menu below and to the left of the button
     const anchorPos = { x: rect.left, y: rect.bottom };
@@ -149,7 +148,6 @@ export default function MessageBubble({
     // Small delay to ensure button click event completes before Popover listens
     setTimeout(() => {
       setShowActionsMenu(true);
-      console.log('[MessageBubble] Menu opened with anchor:', anchorPos);
       // Clear opening guard after menu is stable
       setTimeout(() => {
         isOpeningRef.current = false;
@@ -229,14 +227,24 @@ export default function MessageBubble({
       const fileName = attachment.name;
       
       try {
-        // Parse URL to get folder and filename
-        // attachment.url format: "/uploads/rt_files/filename.ext" or "/uploads/chat_files/filename.ext"
-        const urlParts = attachment.url.split('/');
-        const folder = urlParts[2]; // rt_files or chat_files
-        const file = urlParts[3]; // filename
-        
-        // Use dedicated download endpoint that forces Content-Disposition
-        const downloadUrl = `${BASE_URL}/download/${folder}/${file}`;
+        // Parse URL via URL() so both relative (/uploads/...) and absolute (http://.../uploads/...) URLs work
+        const parsedUrl = new URL(attachment.url, BASE_URL);
+        const pathSegments = parsedUrl.pathname.split('/').filter(Boolean);
+        const uploadsIdx = pathSegments.indexOf('uploads');
+        const folder =
+          uploadsIdx >= 0 ? pathSegments[uploadsIdx + 1] : pathSegments[pathSegments.length - 2];
+        const file =
+          uploadsIdx >= 0 ? pathSegments[uploadsIdx + 2] : pathSegments[pathSegments.length - 1];
+
+        const downloadUrl =
+          folder && file
+            ? `${BASE_URL}/download/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`
+            : resolveDownloadUrl(attachment.url);
+
+        if (!downloadUrl) {
+          showToast.error(`URL tải xuống không hợp lệ cho ${fileName}`);
+          continue;
+        }
         
         // Create link to trigger download
         const link = document.createElement('a');
@@ -547,7 +555,7 @@ export default function MessageBubble({
           placement={mine ? 'bottom-right' : 'bottom-left'}
           isDarkMode={isDarkMode}
         >
-          {mine && (
+          {mine && conversationId && (
             <>
               <PopoverItem
                 label="Chỉnh sửa"

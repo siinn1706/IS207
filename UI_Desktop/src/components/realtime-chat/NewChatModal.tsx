@@ -35,7 +35,14 @@ export default function NewChatModal({ onClose, onSuccess }: {
   
   useEffect(() => {
     inputRef.current?.focus();
-  }, []);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isCreating) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose, isCreating]);
   
   useEffect(() => {
     if (!email.trim()) {
@@ -129,6 +136,9 @@ export default function NewChatModal({ onClose, onSuccess }: {
   
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Tin nhắn mới"
       className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-fadeIn"
       onClick={onClose}
     >

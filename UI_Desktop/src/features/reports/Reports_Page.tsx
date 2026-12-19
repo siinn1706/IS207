@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useThemeStore } from "../../theme/themeStore";
-import { BASE_URL } from "../../app/api_client";
+import { apiFetch, BASE_URL } from "../../app/api_client";
 import Icon from "../../components/ui/Icon";
 
 /** /reports/inventory-by-category trả về giá trị tồn kho (số lượng × đơn giá), đơn vị VNĐ. */
@@ -21,9 +21,9 @@ export default function Reports_Page() {
     const fetchReportsData = async () => {
       try {
         const [inventoryRes, trendRes, lowStockRes] = await Promise.all([
-          fetch(`${BASE_URL}/reports/inventory-by-category`).catch(() => null),
-          fetch(`${BASE_URL}/reports/monthly-trend`).catch(() => null),
-          fetch(`${BASE_URL}/reports/low-stock-items`).catch(() => null),
+          apiFetch(`${BASE_URL}/reports/inventory-by-category`).catch(() => null),
+          apiFetch(`${BASE_URL}/reports/monthly-trend`).catch(() => null),
+          apiFetch(`${BASE_URL}/reports/low-stock-items`).catch(() => null),
         ]);
 
         if (inventoryRes?.ok) {
@@ -93,8 +93,9 @@ export default function Reports_Page() {
     fetchReportsData();
   }, []);
 
-  const maxValue = inventoryData.length > 0 ? Math.max(...inventoryData.map(d => d.value)) : 1;
-  const maxMonthly = monthlyTrend.length > 0 ? Math.max(...monthlyTrend.flatMap(d => [d.import, d.export])) : 1;
+  const totalInventoryValue = inventoryData.reduce((acc, item) => acc + item.value, 0);
+  const maxValue = Math.max(...inventoryData.map(d => d.value), 1);
+  const maxMonthly = Math.max(...monthlyTrend.flatMap(d => [d.import, d.export]), 1);
 
   return (
     <div className="space-y-6">
@@ -189,11 +190,11 @@ export default function Reports_Page() {
                       <div
                         className="h-full flex items-center justify-end pr-3 text-white text-xs font-bold transition-all duration-500"
                         style={{
-                          width: `${(item.value / maxValue) * 100}%`,
+                          width: `${Math.min(Math.max((item.value / maxValue) * 100, 0), 100)}%`,
                           backgroundColor: item.color,
                         }}
                       >
-                        {inventoryData.length > 0 ? Math.round((item.value / inventoryData.reduce((a, b) => a + b.value, 0)) * 100) : 0}%
+                        {totalInventoryValue > 0 ? Math.round((item.value / totalInventoryValue) * 100) : 0}%
                       </div>
                     </div>
                   </div>
@@ -231,7 +232,7 @@ export default function Reports_Page() {
           <div className="space-y-6">
             <h2 className="text-xl font-bold flex items-center gap-2">
               <Icon name="chart-line" className="text-success" />
-              Xu hướng nhập/xuất kho 6 tháng
+              Xu hướng nhập/xuất kho theo tháng
             </h2>
 
             <div className="space-y-8">
@@ -248,32 +249,39 @@ export default function Reports_Page() {
                   </div>
                 </div>
                 
-                <div className="grid grid-cols-6 gap-4 items-end h-80">
-                  {monthlyTrend.map((data) => (
-                    <div key={data.month} className="space-y-2 flex flex-col items-center h-full justify-end">
-                      <div className="flex gap-2 w-full justify-center items-end flex-1">
-                        <div className="relative group flex-1">
-                          <div
-                            className="bg-primary rounded-t transition-all duration-500 hover:opacity-80"
-                            style={{ height: `${(data.import / maxMonthly) * 100}%` }}
-                          />
-                          <div className="absolute -top-6 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 transition text-xs font-bold whitespace-nowrap">
-                            {data.import}
+                <div className="overflow-x-auto pt-6">
+                  <div
+                    className="grid gap-3 items-end h-80 min-w-[480px]"
+                    style={{
+                      gridTemplateColumns: `repeat(${Math.max(monthlyTrend.length, 1)}, minmax(0, 1fr))`,
+                    }}
+                  >
+                    {monthlyTrend.map((data) => (
+                      <div key={data.month} className="space-y-2 flex flex-col items-center h-full justify-end">
+                        <div className="flex gap-1.5 w-full justify-center items-end flex-1 h-full">
+                          <div className="relative group flex-1 h-full flex items-end">
+                            <div
+                              className="w-full bg-primary rounded-t transition-all duration-500 hover:opacity-80"
+                              style={{ height: `${Math.min(Math.max((data.import / maxMonthly) * 100, 0), 100)}%` }}
+                            />
+                            <div className="absolute -top-6 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 transition text-xs font-bold whitespace-nowrap">
+                              {data.import}
+                            </div>
+                          </div>
+                          <div className="relative group flex-1 h-full flex items-end">
+                            <div
+                              className="w-full bg-success rounded-t transition-all duration-500 hover:opacity-80"
+                              style={{ height: `${Math.min(Math.max((data.export / maxMonthly) * 100, 0), 100)}%` }}
+                            />
+                            <div className="absolute -top-6 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 transition text-xs font-bold whitespace-nowrap">
+                              {data.export}
+                            </div>
                           </div>
                         </div>
-                        <div className="relative group flex-1">
-                          <div
-                            className="bg-success rounded-t transition-all duration-500 hover:opacity-80"
-                            style={{ height: `${(data.export / maxMonthly) * 100}%` }}
-                          />
-                          <div className="absolute -top-6 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 transition text-xs font-bold whitespace-nowrap">
-                            {data.export}
-                          </div>
-                        </div>
+                        <div className="text-sm font-medium">{data.month}</div>
                       </div>
-                      <div className="text-sm font-medium">{data.month}</div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
               </div>
 
@@ -345,7 +353,9 @@ export default function Reports_Page() {
                           className={`h-full transition-all duration-500 ${
                             item.status === "danger" ? "bg-danger" : "bg-warning"
                           }`}
-                          style={{ width: `${(item.stock / item.min) * 100}%` }}
+                          style={{
+                            width: `${item.min > 0 ? Math.min(Math.max((item.stock / item.min) * 100, 0), 100) : 0}%`,
+                          }}
                         />
                       </div>
                     </div>

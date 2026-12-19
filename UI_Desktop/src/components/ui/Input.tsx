@@ -10,7 +10,7 @@
  * - Backdrop blur for glass effect
  */
 
-import React from 'react';
+import React, { useId } from 'react';
 
 // ==================== INPUT ====================
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
@@ -33,7 +33,8 @@ export function Input({
   id,
   ...props
 }: InputProps) {
-  const inputId = id || `input-${Math.random().toString(36).substr(2, 9)}`;
+  const generatedId = useId();
+  const inputId = id || `input-${generatedId}`;
   
   const baseStyles = variant === 'glass' 
     ? `
@@ -117,7 +118,8 @@ export function Select({
   id,
   ...props
 }: SelectProps) {
-  const selectId = id || `select-${Math.random().toString(36).substr(2, 9)}`;
+  const generatedId = useId();
+  const selectId = id || `select-${generatedId}`;
   
   return (
     <div className="w-full">
@@ -191,7 +193,8 @@ export function Textarea({
   id,
   ...props
 }: TextareaProps) {
-  const textareaId = id || `textarea-${Math.random().toString(36).substr(2, 9)}`;
+  const generatedId = useId();
+  const textareaId = id || `textarea-${generatedId}`;
   
   return (
     <div className="w-full">

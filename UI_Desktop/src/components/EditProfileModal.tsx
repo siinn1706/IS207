@@ -35,6 +35,17 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
     setAvatarError(false);
   }, [avatarSrc]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !loading) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, loading, onClose]);
+
   if (!isOpen || !user) return null;
 
   const handleAvatarClick = () => {
@@ -67,11 +78,32 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
     setAvatarFile(file);
   };
 
-  const handleRemoveAvatar = () => {
-    setAvatarPreview('');
-    setAvatarFile(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+  const handleRemoveAvatar = async () => {
+    // If user only picked a local preview, clear the unsaved selection first
+    if (avatarPreview || avatarFile) {
+      setAvatarPreview('');
+      setAvatarFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      return;
+    }
+
+    if (!user.avatar_url || loading) return;
+
+    setLoading(true);
+    try {
+      await authService.deleteAvatar();
+      setAvatarError(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      showToast.success('Đã xóa ảnh đại diện');
+    } catch (error: any) {
+      showToast.error(error?.message || 'Không thể xóa ảnh đại diện');
+      console.error('Delete avatar error:', error);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -111,7 +143,12 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Chỉnh sửa hồ sơ"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+    >
       <div className="w-full max-w-md bg-[var(--surface-1)] rounded-2xl shadow-2xl border border-[var(--border)]">
         {/* Header */}
         <div className="flex items-center justify-between p-6 border-b border-[var(--border)]">
@@ -174,6 +211,8 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
                   type="button"
                   onClick={handleRemoveAvatar}
                   disabled={loading}
+                  title={avatarPreview ? 'Hủy ảnh vừa chọn' : 'Xóa ảnh đại diện'}
+                  aria-label={avatarPreview ? 'Hủy ảnh vừa chọn' : 'Xóa ảnh đại diện'}
                   className="px-4 py-2 rounded-lg border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--danger-light)] transition-colors text-sm font-medium disabled:opacity-50"
                 >
                   <Icon name="trash" size="sm" />

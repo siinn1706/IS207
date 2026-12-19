@@ -46,20 +46,22 @@ export default function Dashboard_Page() {
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div 
-          onClick={() => navigate('/reports')}
+          onClick={() => navigate('/items')}
           className="bg-[var(--surface-1)] rounded-[var(--radius-2xl)] border border-[var(--border)] p-6 hover:border-[var(--border-hover)] cursor-pointer group"
         >
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-medium text-[var(--text-3)]">
-              Hiệu suất hệ thống
+              Tổng số mặt hàng
             </h3>
-            <span className="w-10 h-10 flex items-center justify-center rounded-[var(--radius-md)] bg-[var(--success)]/15">
-              <Icon name="chart-line" size="lg" className="text-[var(--success)]" />
+            <span className="w-10 h-10 flex items-center justify-center rounded-[var(--radius-md)] bg-[var(--primary)]/15">
+              <Icon name="boxes" size="lg" className="text-[var(--primary)]" />
             </span>
           </div>
-          <p className="text-4xl font-bold text-[var(--success)] mb-2">{safeStats.system_uptime || 0}%</p>
+          <p className="text-4xl font-bold text-[var(--primary)] mb-2">
+            {(safeStats.total_items || 0).toLocaleString('vi-VN')}
+          </p>
           <p className="text-sm text-[var(--text-3)]">
-            Uptime trong 7 ngày qua
+            Mặt hàng đang quản lý trong kho
           </p>
         </div>
 
@@ -82,27 +84,22 @@ export default function Dashboard_Page() {
         </div>
 
         <div 
-          onClick={() => navigate('/items/tracking')}
+          onClick={() => navigate('/reports')}
           className="bg-[var(--surface-1)] rounded-[var(--radius-2xl)] border border-[var(--border)] p-6 hover:border-[var(--border-hover)] cursor-pointer group"
         >
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-medium text-[var(--text-3)]">
-              Tỷ lệ sử dụng kho
+              Tổng giá trị tồn kho
             </h3>
-            <span className="w-10 h-10 flex items-center justify-center rounded-[var(--radius-md)] bg-[var(--primary)]/15">
-              <Icon name="archive" size="lg" className="text-[var(--primary)]" />
+            <span className="w-10 h-10 flex items-center justify-center rounded-[var(--radius-md)] bg-[var(--success)]/15">
+              <Icon name="dollar" size="lg" className="text-[var(--success)]" />
             </span>
           </div>
-          <div className="flex items-end gap-2 mb-2">
-            <p className="text-4xl font-bold">{safeStats.warehouse_usage || 0}%</p>
-            <div className="flex-1 mb-2">
-              <div className="h-3 bg-[var(--surface-2)] rounded-full overflow-hidden">
-                <div className="h-full bg-[var(--success)] rounded-full" style={{ width: `${safeStats.warehouse_usage || 0}%` }}></div>
-              </div>
-            </div>
-          </div>
+          <p className="text-3xl font-bold text-[var(--success)] mb-2 truncate" title={`${Math.round(safeStats.total_value || 0).toLocaleString('vi-VN')}₫`}>
+            {Math.round(safeStats.total_value || 0).toLocaleString('vi-VN')}₫
+          </p>
           <p className="text-sm text-[var(--text-3)]">
-            Công suất hiện tại
+            Ước tính theo tồn kho hiện tại
           </p>
         </div>
       </div>
@@ -190,66 +187,6 @@ export default function Dashboard_Page() {
         </div>
       </div>
 
-      {/* Equipment Status Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Card: Laboratory Equipment Status */}
-        <div className="bg-[var(--surface-1)] rounded-[var(--radius-2xl)] border border-[var(--border)] p-6 transition-all duration-200 hover:border-[var(--border-hover)]">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-lg font-semibold">Trạng thái Kho Nguyên liệu</h3>
-            <div className="w-3 h-3 bg-[var(--success)] rounded-full"></div>
-          </div>
-          <div className="space-y-4">
-            <div>
-              <div className="flex justify-between text-sm mb-2">
-                <span className="text-[var(--text-2)]">Mức độ sử dụng</span>
-                <span className="font-semibold">0%</span>
-              </div>
-              <div className="h-2 bg-[var(--surface-2)] rounded-full overflow-hidden">
-                <div className="h-full bg-[var(--success)] rounded-full transition-all duration-300" style={{ width: '0%' }}></div>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-4 text-sm">
-              <div>
-                <p className="text-[var(--text-3)]">Lần bảo trì cuối</p>
-                <p className="font-semibold">N/A</p>
-              </div>
-              <div>
-                <p className="text-[var(--text-3)]">Bảo trì tiếp theo</p>
-                <p className="font-semibold">N/A</p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Card: Radiology Equipment Maintenance */}
-        <div className="bg-[var(--surface-1)] rounded-[var(--radius-2xl)] border border-[var(--border)] p-6 transition-all duration-200 hover:border-[var(--border-hover)]">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-lg font-semibold">Trạng thái Kho Thành phẩm</h3>
-            <div className="w-3 h-3 bg-[var(--text-3)] rounded-full"></div>
-          </div>
-          <div className="space-y-4">
-            <div>
-              <div className="flex justify-between text-sm mb-2">
-                <span className="text-[var(--text-2)]">Bảo trì Máy đóng gói</span>
-                <span className="font-semibold">0%</span>
-              </div>
-              <div className="h-2 bg-[var(--surface-2)] rounded-full overflow-hidden">
-                <div className="h-full bg-[var(--text-3)] rounded-full transition-all duration-300" style={{ width: '0%' }}></div>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-4 text-sm">
-              <div>
-                <p className="text-[var(--text-3)]">Lần bảo trì cuối</p>
-                <p className="font-semibold">N/A</p>
-              </div>
-              <div>
-                <p className="text-[var(--text-3)]">Đã lên lịch</p>
-                <p className="font-semibold">N/A</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

@@ -30,8 +30,6 @@ export default function Popover({
   useEffect(() => {
     if (!isOpen) return;
 
-    console.log('[Popover] Opened with anchor:', anchorPosition, 'placement:', placement);
-
     const handleClickOutside = (e: MouseEvent) => {
       // Check if popover exists and click is outside
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
@@ -39,8 +37,7 @@ export default function Popover({
         const target = e.target as HTMLElement;
         const isButton = target.closest('button');
         if (isButton) return;
-        
-        console.log('[Popover] Click outside detected, closing');
+
         onClose();
       }
     };
@@ -70,8 +67,6 @@ export default function Popover({
 
   if (!isOpen) return null;
 
-  console.log('[Popover] Rendering with isOpen=true, anchorPosition:', anchorPosition, 'placement:', placement);
-
   // Calculate position based on anchor and placement
   const getPositionStyle = (): React.CSSProperties => {
     if (anchorPosition) {
@@ -96,7 +91,6 @@ export default function Popover({
         style.left = Math.max(edgePadding, Math.min(anchorPosition.x + gap, window.innerWidth - popoverWidth - edgePadding));
       }
       
-      console.log('[Popover] Calculated position style:', style);
       return style;
     }
     

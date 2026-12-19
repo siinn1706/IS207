@@ -44,6 +44,22 @@ export default function PendingConversationPreviewModal({
     loadMessages();
   }, [conversationId]);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isAccepting && !isRejecting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose, isAccepting, isRejecting]);
+
+  const formatMessageTime = (isoString: string) => {
+    const d = new Date(isoString);
+    if (Number.isNaN(d.getTime())) return isoString;
+    return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+  };
+
   const loadMessages = async () => {
     setIsLoading(true);
     setError(null);
@@ -118,6 +134,9 @@ export default function PendingConversationPreviewModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={conversationTitle}
       className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-fadeIn"
       onClick={onClose}
     >
@@ -192,7 +211,9 @@ export default function PendingConversationPreviewModal({
                 messageId={msg.id}
                 text={msg.content}
                 mine={msg.senderId === currentUser?.id}
-                time={msg.createdAt}
+                time={formatMessageTime(msg.createdAt)}
+                contentType={msg.contentType}
+                attachments={msg.attachments}
                 senderName={msg.senderDisplayName || msg.senderEmail || "User"}
                 senderAvatar={resolveMediaUrl(msg.senderAvatarUrl) || undefined}
                 isLastInGroup={

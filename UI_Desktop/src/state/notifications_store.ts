@@ -53,7 +53,7 @@ interface NotificationsState {
   markAllRead: (module?: NotificationModule) => void;
   dismiss: (id: string, until?: string) => void;
   deleteNotification: (id: string) => void;
-  setLastSeen: (module: NotificationModule, timestamp?: string) => void;
+  setLastSeen: (module: string, timestamp?: string) => void;
   updateConfig: (config: Partial<NotificationConfig>) => void;
   startPolling: () => void;
   stopPolling: () => void;
@@ -70,7 +70,7 @@ function computeCounts(
   readMap: Record<string, string>,
   dismissedUntilMap: Record<string, string>
 ): NotificationCounts {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
   
   const active = notifications.filter(n => {
     // Unread
@@ -78,7 +78,8 @@ function computeCounts(
     
     // Not dismissed or dismissed period expired
     const dismissedUntil = dismissedUntilMap[n.id];
-    if (dismissedUntil && dismissedUntil > now) return false;
+    const dismissedUntilMs = dismissedUntil ? Date.parse(dismissedUntil) : 0;
+    if (dismissedUntil && !Number.isNaN(dismissedUntilMs) && dismissedUntilMs > nowMs) return false;
     
     return true;
   });
@@ -171,7 +172,7 @@ function cleanupExpiredEntries(
   readMap: Record<string, string>,
   dismissedUntilMap: Record<string, string>
 ): { readMap: Record<string, string>; dismissedUntilMap: Record<string, string> } {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
   const activeIds = new Set(notifications.map(n => n.id));
   
   // Keep only active notification entries
@@ -182,8 +183,10 @@ function cleanupExpiredEntries(
     if (readMap[id]) {
       cleanReadMap[id] = readMap[id];
     }
-    if (dismissedUntilMap[id] && dismissedUntilMap[id] > now) {
-      cleanDismissedMap[id] = dismissedUntilMap[id];
+    const dismissedUntil = dismissedUntilMap[id];
+    const dismissedUntilMs = dismissedUntil ? Date.parse(dismissedUntil) : 0;
+    if (dismissedUntil && !Number.isNaN(dismissedUntilMs) && dismissedUntilMs > nowMs) {
+      cleanDismissedMap[id] = dismissedUntil;
     }
   }
   
@@ -339,7 +342,7 @@ export const useNotificationsStore = create<NotificationsState>()(
         });
       },
       
-      setLastSeen: (module: NotificationModule, timestamp?: string) => {
+      setLastSeen: (module: string, timestamp?: string) => {
         const ts = timestamp || new Date().toISOString();
         set({
           lastSeenMap: { ...get().lastSeenMap, [module]: ts },

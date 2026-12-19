@@ -46,6 +46,8 @@ export default function RealtimeChatRoom({ conversationId, sidebarCollapsed, onE
   const markRead = useRTChatStore(state => state.markRead);
   const uploadFile = useRTChatStore(state => state.uploadFile);
   const toggleReaction = useRTChatStore(state => state.toggleReaction);
+  const openConversation = useRTChatStore(state => state.openConversation);
+  const setActiveConversation = useRTChatStore(state => state.setActiveConversation);
   
   const [inputValue, setInputValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
@@ -117,6 +119,42 @@ export default function RealtimeChatRoom({ conversationId, sidebarCollapsed, onE
     }
   }, []);
   
+  // Open room lazily (hydrate history, pins, sync, markRead) and reset composer when switching conversations
+  useEffect(() => {
+    setInputValue("");
+    setSelectedFiles([]);
+    setUploadedAttachments([]);
+    setUploadProgress(new Map());
+    setReplyingTo(null);
+    setIsTyping(false);
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+
+    openConversation(conversationId);
+
+    return () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      rtWSClient.send({
+        type: 'typing',
+        reqId: '',
+        data: { conversationId, isTyping: false }
+      });
+      if (useRTChatStore.getState().activeConversationId === conversationId) {
+        setActiveConversation(null);
+      }
+    };
+  }, [conversationId, openConversation, setActiveConversation]);
+
+  const isUploadingFiles = useMemo(
+    () => Array.from(uploadProgress.values()).some((p) => p.status === 'uploading'),
+    [uploadProgress]
+  );
+
   useLayoutEffect(() => {
     if (conversationId !== prevConversationIdRef.current) {
       prevConversationIdRef.current = conversationId;
@@ -218,6 +256,7 @@ export default function RealtimeChatRoom({ conversationId, sidebarCollapsed, onE
   
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingFiles) return;
     if (!inputValue.trim() && uploadedAttachments.length === 0) return;
     
     const currentAttachments = [...uploadedAttachments];
@@ -507,12 +546,13 @@ export default function RealtimeChatRoom({ conversationId, sidebarCollapsed, onE
           />
           <button
             type="submit"
-            className={`p-3 rounded-full transition-all duration-200 hover:scale-105 shadow-lg ${
+            className={`p-3 rounded-full transition-all duration-200 hover:scale-105 shadow-lg disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100 ${
               isDarkMode
                 ? "bg-blue-600 hover:bg-blue-700 text-white"
                 : "liquid-glass-ui-primary text-white"
             }`}
-            disabled={!inputValue.trim() && uploadedAttachments.length === 0}
+            disabled={isUploadingFiles || (!inputValue.trim() && uploadedAttachments.length === 0)}
+            title={isUploadingFiles ? "Đang tải tệp lên..." : "Gửi"}
           >
             <Icon name="send" size="md" />
           </button>

@@ -128,11 +128,12 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
 
     // Toggle reaction in store (optimistic update)
     toggleMessageReaction(messageId, emoji, currentUserId);
-    
-    // Sync to server via API
-    const message = messages.find(m => m.id === messageId);
-    if (message) {
-      saveReactions(messageId, message.reactions || []);
+
+    // Read fresh post-toggle state from store before syncing to server
+    const freshMessages = useChatStore.getState().getMessages(conversationId);
+    const updatedMessage = freshMessages.find(m => m.id === messageId);
+    if (updatedMessage) {
+      saveReactions(messageId, updatedMessage.reactions || []);
     }
   };
 
@@ -181,7 +182,12 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
     }
   };
 
+  const isUploadingFiles = Array.from(uploadProgress.values()).some(
+    (p) => p.status === 'uploading'
+  );
+
   const handleSend = async () => {
+    if (isUploadingFiles) return;
     if (!inputValue.trim() && uploadedAttachments.length === 0) return;
     
     const currentReply = replyingTo ? { ...replyingTo } : null;
@@ -452,10 +458,12 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
               }}
             />
             <button 
-              className="text-white p-3 rounded-full hover:scale-105 transition-all duration-150 shadow-ios-lg liquid-glass-hover" 
+              type="button"
+              disabled={isUploadingFiles || (!inputValue.trim() && uploadedAttachments.length === 0)}
+              className="text-white p-3 rounded-full hover:scale-105 transition-all duration-150 shadow-ios-lg liquid-glass-hover disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100" 
               style={{ backgroundColor: 'var(--primary)' }}
               onClick={handleSend} 
-              title="Gửi"
+              title={isUploadingFiles ? "Đang tải tệp lên..." : "Gửi"}
             >
               <Icon name="send" size="md" />
             </button>
