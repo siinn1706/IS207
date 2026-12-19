@@ -10,10 +10,35 @@ use Illuminate\Support\Facades\RateLimiter;
 /** Port of auth_middleware.get_current_user and main.require_passkey. */
 class Auth
 {
+    public const ROLE_LEVEL = [
+        'staff' => 1,
+        'manager' => 2,
+        'admin' => 3,
+    ];
+
     /** Wrong passkeys allowed per user before a lock of PASSKEY_LOCK_SECONDS. */
     private const PASSKEY_MAX_FAILURES = 5;
 
     private const PASSKEY_LOCK_SECONDS = 300;
+
+    public static function hasRole(?string $role, string $minRole): bool
+    {
+        $have = self::ROLE_LEVEL[strtolower((string) $role)] ?? 0;
+        $need = self::ROLE_LEVEL[strtolower($minRole)] ?? PHP_INT_MAX;
+
+        return $have >= $need;
+    }
+
+    /** @return array{id:string,username:string,email:string,role:?string} */
+    public static function requireRole(Request $request, string $minRole): array
+    {
+        $user = self::user($request);
+        if (! self::hasRole($user['role'] ?? null, $minRole)) {
+            Http::fail(403, "Không có quyền truy cập (yêu cầu vai trò $minRole trở lên)");
+        }
+
+        return $user;
+    }
 
     /** @return array{id:string,username:string,email:string,role:?string} */
     public static function user(Request $request): array
@@ -71,9 +96,9 @@ class Auth
      * Destructive operations: header X-Passkey (or legacy ?passkey=) must match
      * the authenticated user's bcrypt passkey hash. The value is never logged.
      */
-    public static function passkey(Request $request, bool $allowQuery = true): array
+    public static function passkey(Request $request, ?string $minRole = null, bool $allowQuery = true): array
     {
-        $user = self::user($request);
+        $user = $minRole !== null ? self::requireRole($request, $minRole) : self::user($request);
         $provided = $request->headers->get('X-Passkey');
         if ((! is_string($provided) || $provided === '') && $allowQuery) {
             $provided = $request->query('passkey');

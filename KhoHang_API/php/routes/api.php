@@ -37,6 +37,7 @@ Route::post('/auth/passkey/confirm', [A::class, 'passkeyConfirm']);
 Route::get('/users', [U::class, 'search']);
 Route::get('/users/me', [U::class, 'me']);
 Route::patch('/users/me', [U::class, 'updateMe']);
+Route::patch('/users/{userId}/role', [U::class, 'updateRole']);
 Route::post('/users/me/avatar', [U::class, 'uploadAvatar']);
 Route::delete('/users/me/avatar', [U::class, 'deleteAvatar']);
 

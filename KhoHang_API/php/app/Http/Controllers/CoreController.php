@@ -24,16 +24,21 @@ class CoreController
 {
     private const CHAT_FILE_EXTS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt', '.zip', '.rar'];
 
+    private const PUBLIC_UPLOAD_FOLDERS = ['logos', 'chatbot', 'avatars', 'items'];
+
+    private const PRIVATE_UPLOAD_FOLDERS = ['rt_files', 'chat_files'];
+
     public function root()
     {
         return Http::json(['message' => 'N3T KhoHang API is running with JWT Auth']);
     }
 
-    public function debugPaths()
+    public function debugPaths(Request $r)
     {
         if (! config('app.debug')) {
             Http::fail(404, 'Not Found');
         }
+        Auth::requireRole($r, 'admin');
         $data = config('khohang.data_dir');
         $up = config('khohang.uploads_dir');
         $count = fn ($d) => is_dir($d) ? count(array_diff(scandir($d), ['.', '..'])) : 0;
@@ -59,12 +64,66 @@ class CoreController
         return $types[0] ?? 'application/octet-stream';
     }
 
-    /** StaticFiles mount: GET /uploads/{path}. Path traversal is rejected. */
-    public function uploads(string $path)
+    private static function assertPrivateFileAccess(array $user, string $folder, string $filename): void
     {
-        $base = realpath(config('khohang.uploads_dir'));
-        $full = $base ? realpath($base.'/'.$path) : false;
-        if (! $full || ! str_starts_with($full, $base.DIRECTORY_SEPARATOR) || ! is_file($full)) {
+        $uid = (string) $user['id'];
+        $isOwner = DB::table('uploaded_files')
+            ->where('folder', $folder)
+            ->where('filename', $filename)
+            ->where('owner_user_id', $uid)
+            ->exists();
+        if ($isOwner) {
+            return;
+        }
+        if ($folder === 'rt_files') {
+            $url = "/uploads/rt_files/$filename";
+            $convIds = DB::table('rt_conversation_members')
+                ->where('user_id', $uid)
+                ->pluck('conversation_id')
+                ->all();
+            if ($convIds) {
+                $candidates = DB::table('rt_messages')
+                    ->whereIn('conversation_id', $convIds)
+                    ->whereNull('deleted_at')
+                    ->whereRaw("attachments_json LIKE ? ESCAPE '\\'", [Http::likeEscape($filename)])
+                    ->get(['attachments_json']);
+                foreach ($candidates as $row) {
+                    $list = Legacy::json($row->attachments_json);
+                    if (! is_array($list)) {
+                        continue;
+                    }
+                    foreach ($list as $att) {
+                        if (is_array($att) && ($att['url'] ?? null) === $url) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        Http::fail(403, 'Access denied to this file');
+    }
+
+    /** Static uploads handler: GET /uploads/{path}. Public for logos/chatbot/avatars/items; private for rt_files/chat_files. */
+    public function uploads(Request $r, string $path)
+    {
+        $norm = ltrim(str_replace('\\', '/', $path), '/');
+        $parts = explode('/', $norm);
+        if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '' || str_contains($norm, '..')) {
+            Http::fail(404, 'Not Found');
+        }
+        [$folder, $filename] = $parts;
+        $isPublic = in_array($folder, self::PUBLIC_UPLOAD_FOLDERS, true);
+        $isPrivate = in_array($folder, self::PRIVATE_UPLOAD_FOLDERS, true);
+        if (! $isPublic && ! $isPrivate) {
+            Http::fail(404, 'Not Found');
+        }
+        if ($isPrivate) {
+            $user = Auth::user($r);
+            self::assertPrivateFileAccess($user, $folder, $filename);
+        }
+        $base = realpath(config('khohang.uploads_dir').'/'.$folder);
+        $full = $base ? realpath($base.'/'.$filename) : false;
+        if (! $full || dirname($full) !== $base || ! is_file($full)) {
             Http::fail(404, 'Not Found');
         }
         $res = new BinaryFileResponse($full);
@@ -75,10 +134,14 @@ class CoreController
         return $res;
     }
 
-    public function download(string $folder, string $filename)
+    public function download(Request $r, string $folder, string $filename)
     {
+        $user = Auth::user($r);
         if (! in_array($folder, ['rt_files', 'chat_files', 'chatbot', 'logos', 'avatars', 'items'], true)) {
             Http::fail(400, 'Invalid folder');
+        }
+        if (in_array($folder, self::PRIVATE_UPLOAD_FOLDERS, true)) {
+            self::assertPrivateFileAccess($user, $folder, $filename);
         }
         $dir = realpath(config('khohang.uploads_dir').'/'.$folder);
         $full = $dir ? realpath($dir.'/'.$filename) : false;
@@ -122,13 +185,10 @@ class CoreController
 
     public function chatbotAvatar(Request $r)
     {
-        $u = Auth::user($r);
+        Auth::requireRole($r, 'admin');
         $file = $r->file('file');
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
-        }
-        if ($u['role'] !== 'admin') {
-            Http::fail(403, 'Only admin can change chatbot avatar');
         }
         if (! $file->isValid()) {
             $err = $file->getError();
@@ -183,11 +243,8 @@ class CoreController
     /** bot_name / bot_description are query parameters in the legacy contract. */
     public function updateChatbotConfig(Request $r)
     {
-        $u = Auth::user($r);
+        Auth::requireRole($r, 'admin');
         $q = Validate::query($r, ['bot_name' => ['?str', 'default' => null], 'bot_description' => ['?str', 'default' => null]]);
-        if ($u['role'] !== 'admin') {
-            Http::fail(403, 'Only admin can change chatbot config');
-        }
         $c = self::botConfig();
         $update = array_filter($q, fn ($v) => $v !== null);
         if ($update) {
@@ -262,7 +319,8 @@ class CoreController
     /** @return array{0: string, 1: string} */
     private function aiReply(Request $r): array
     {
-        $rateKey = 'ai:'.($r->ip() ?: 'unknown');
+        $cu = Auth::user($r);
+        $rateKey = 'ai:'.$cu['id'].':'.($r->ip() ?: 'unknown');
         if (RateLimiter::tooManyAttempts($rateKey, 10)) {
             $retry = max(1, RateLimiter::availableIn($rateKey));
             Http::fail(429, 'Quá nhiều yêu cầu AI, vui lòng thử lại sau', ['Retry-After' => (string) $retry]);
@@ -341,6 +399,7 @@ class CoreController
 
     public function exportExcel(Request $r)
     {
+        Auth::user($r);
         [$d] = Validate::body($r, self::VOUCHER);
         if (! in_array($d['voucher_type'], ['PN', 'PX'], true)) {
             Http::fail(400, "voucher_type phải là 'PN' hoặc 'PX'");
@@ -361,6 +420,7 @@ class CoreController
 
     public function exportPdf(Request $r)
     {
+        Auth::user($r);
         [$d] = Validate::body($r, self::VOUCHER);
         if (! in_array($d['voucher_type'], ['PN', 'PX'], true)) {
             Http::fail(400, "voucher_type phải là 'PN' hoặc 'PX'");

@@ -46,6 +46,7 @@ class StockController
 
     public function stockIn(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['?str', 'default' => null], 'warehouse_code' => ['?str', 'default' => null],
             'supplier' => ['?str', 'default' => null], 'date_from' => ['?str', 'default' => null],
@@ -75,8 +76,9 @@ class StockController
         return Http::json(Http::paginate($query, $q['page'], $q['page_size'], [S::class, 'stockIn']));
     }
 
-    public function stockInOne(string $recordId)
+    public function stockInOne(Request $r, string $recordId)
     {
+        Auth::user($r);
         $rec = DB::table('stock_in_records')->find($recordId);
         if (! $rec) {
             Http::fail(404, 'Không tìm thấy phiếu nhập kho');
@@ -102,7 +104,7 @@ class StockController
 
     public function deleteStockIn(Request $r, string $recordId)
     {
-        $user = Auth::passkey($r);
+        $user = Auth::passkey($r, 'manager');
 
         return Http::json(S::stockIn(InventoryService::cancelStockIn($recordId, $user['id'])));
     }
@@ -111,6 +113,7 @@ class StockController
 
     public function stockOut(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['?str', 'default' => null], 'warehouse_code' => ['?str', 'default' => null],
             'recipient' => ['?str', 'default' => null], 'purpose' => ['?str', 'default' => null],
@@ -141,8 +144,9 @@ class StockController
         return Http::json(Http::paginate($query, $q['page'], $q['page_size'], [S::class, 'stockOut']));
     }
 
-    public function stockOutOne(string $recordId)
+    public function stockOutOne(Request $r, string $recordId)
     {
+        Auth::user($r);
         $rec = DB::table('stock_out_records')->find($recordId);
         if (! $rec) {
             Http::fail(404, 'Không tìm thấy phiếu xuất kho');
@@ -168,7 +172,7 @@ class StockController
 
     public function deleteStockOut(Request $r, string $recordId)
     {
-        $user = Auth::passkey($r);
+        $user = Auth::passkey($r, 'manager');
 
         return Http::json(S::stockOut(InventoryService::cancelStockOut($recordId, $user['id'])));
     }
@@ -179,6 +183,7 @@ class StockController
 
     public function uploadLogo(Request $r)
     {
+        Auth::requireRole($r, 'admin');
         $file = $r->file('file');
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
@@ -234,8 +239,9 @@ class StockController
         ]);
     }
 
-    public function company()
+    public function company(Request $r)
     {
+        Auth::user($r);
         $c = DB::table('company_info')->orderBy('id')->first();
 
         return Http::json($c ? S::company($c) : null);
@@ -243,7 +249,7 @@ class StockController
 
     public function createOrUpdateCompany(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'admin');
         [$data, $set] = Validate::body($r, array_fill_keys(self::COMPANY_FIELDS, ['str', 'default' => '']));
         $c = DB::table('company_info')->orderBy('id')->first();
         $now = Legacy::now();
@@ -259,7 +265,7 @@ class StockController
 
     public function updateCompany(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'admin');
         [$data] = Validate::body($r, array_fill_keys(self::COMPANY_FIELDS, ['?str', 'default' => null]));
         $c = DB::table('company_info')->orderBy('id')->first();
         if (! $c) {
@@ -275,15 +281,17 @@ class StockController
 
     private const MANAGER = ['list', 'item' => ['fields' => ['email' => 'email', 'position' => 'str']]];
 
-    public function warehouses()
+    public function warehouses(Request $r)
     {
+        Auth::user($r);
         $activeId = DB::table('warehouses')->where('is_active', true)->orderBy('id')->value('id');
 
         return Http::json(DB::table('warehouses')->get()->map(fn ($w) => S::warehouse($w, $w->id === $activeId))->all());
     }
 
-    public function activeWarehouse()
+    public function activeWarehouse(Request $r)
     {
+        Auth::user($r);
         $w = DB::table('warehouses')->where('is_active', true)->orderBy('id')->first();
 
         return Http::json($w ? S::warehouse($w) : null);
@@ -291,7 +299,7 @@ class StockController
 
     public function createWarehouse(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'admin');
         [$data] = Validate::body($r, [
             'name' => 'str', 'code' => 'str', 'address' => ['str', 'default' => ''], 'phone' => ['str', 'default' => ''],
             'managers' => self::MANAGER + ['default' => []], 'notes' => ['str', 'default' => ''],
@@ -307,10 +315,10 @@ class StockController
         return Http::json(S::warehouse(DB::table('warehouses')->find($id)));
     }
 
-    /** Approved security change: requires the caller's real passkey in X-Passkey. */
+    /** Requires manager+ role and caller's real passkey in X-Passkey. */
     public function updateWarehouse(Request $r, string $warehouseId)
     {
-        Auth::passkey($r, allowQuery: false);
+        Auth::passkey($r, 'manager', allowQuery: false);
         [$data, $set] = Validate::body($r, [
             'name' => ['?str', 'default' => null], 'code' => ['?str', 'default' => null],
             'address' => ['?str', 'default' => null], 'phone' => ['?str', 'default' => null],
@@ -348,10 +356,10 @@ class StockController
         return Http::json(S::warehouse($updated));
     }
 
-    /** Approved security change: requires the caller's real passkey in X-Passkey. */
+    /** Requires admin role and caller's real passkey in X-Passkey. */
     public function deleteWarehouse(Request $r, string $warehouseId)
     {
-        Auth::passkey($r, allowQuery: false);
+        Auth::passkey($r, 'admin', allowQuery: false);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
         DB::transaction(function () use ($id) {
             $w = DB::table('warehouses')->find($id);
@@ -378,7 +386,7 @@ class StockController
 
     public function setActiveWarehouse(Request $r, string $warehouseId)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'manager');
         $id = Http::pathInt($warehouseId, 'warehouse_id');
         if (! DB::table('warehouses')->where('id', $id)->exists()) {
             Http::fail(404, 'Không tìm thấy kho');
@@ -391,8 +399,9 @@ class StockController
         return Http::json(['message' => 'Đã đổi kho active', 'warehouse_id' => $id]);
     }
 
-    public function warehouseInventory(string $warehouseId)
+    public function warehouseInventory(Request $r, string $warehouseId)
     {
+        Auth::user($r);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
         $w = DB::table('warehouses')->find($id);
         if (! $w) {
@@ -478,8 +487,9 @@ class StockController
 
     // ---------------- REPORTS ----------------
 
-    public function inventoryByCategory()
+    public function inventoryByCategory(Request $r)
     {
+        Auth::user($r);
         $colors = ['#00BCD4', '#4CAF50', '#FF9800', '#9C27B0', '#F44336', '#2196F3', '#FFC107', '#795548', '#607D8B', '#E91E63'];
         $stats = [];
         foreach (DB::table('items')->get() as $i) {
@@ -496,8 +506,9 @@ class StockController
         return Http::json($out);
     }
 
-    public function monthlyTrendReport()
+    public function monthlyTrendReport(Request $r)
     {
+        Auth::user($r);
         $data = [];
         foreach (['stock_in_records' => 'import', 'stock_out_records' => 'export'] as $table => $key) {
             foreach (DB::table($table)
@@ -523,8 +534,9 @@ class StockController
         return Http::json(array_slice($out, -12));
     }
 
-    public function lowStockItems()
+    public function lowStockItems(Request $r)
     {
+        Auth::user($r);
         $out = [];
         foreach (DB::table('items')->get() as $i) {
             $qty = (int) ($i->quantity ?: 0);
@@ -540,6 +552,7 @@ class StockController
 
     public function profitAnalysis(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'warehouse_code' => ['?str', 'default' => null],
             'date_from' => ['?str', 'default' => null],

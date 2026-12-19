@@ -22,6 +22,8 @@ class AuthContractTest extends TestCase
                 'passkey_hash' => Passwords::hash('246810'), 'role' => 'admin', 'is_verified' => 1, 'created_at' => $now, 'updated_at' => $now],
             ['id' => 'u2', 'username' => 'nopk', 'email' => 'nopk@example.com', 'password_hash' => Passwords::hash('secret1'),
                 'passkey_hash' => null, 'role' => 'staff', 'is_verified' => 1, 'created_at' => $now, 'updated_at' => $now],
+            ['id' => 'u3', 'username' => 'mgrnopk', 'email' => 'mgrnopk@example.com', 'password_hash' => Passwords::hash('secret2'),
+                'passkey_hash' => null, 'role' => 'manager', 'is_verified' => 1, 'created_at' => $now, 'updated_at' => $now],
         ]);
         DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1, 'created_at' => $now, 'updated_at' => $now]);
     }
@@ -68,7 +70,8 @@ class AuthContractTest extends TestCase
         // query passkey is not accepted for warehouses (no secrets in new URLs)
         $this->putJson('/warehouses/1?passkey=246810', ['name' => 'X'], $h)->assertStatus(400);
         $this->putJson('/warehouses/1', ['name' => 'X'], $h + ['X-Passkey' => '123456'])->assertStatus(403)->assertExactJson(['detail' => 'Passkey không hợp lệ']);
-        $this->putJson('/warehouses/1', ['name' => 'X'], $this->token('u2') + ['X-Passkey' => '123456'])->assertStatus(403)->assertExactJson(['detail' => 'User chưa thiết lập passkey']);
+        $this->putJson('/warehouses/1', ['name' => 'X'], $this->token('u2') + ['X-Passkey' => '123456'])->assertStatus(403);
+        $this->putJson('/warehouses/1', ['name' => 'X'], $this->token('u3') + ['X-Passkey' => '123456'])->assertStatus(403)->assertExactJson(['detail' => 'User chưa thiết lập passkey']);
         $this->putJson('/warehouses/1', ['name' => 'X'], $h + ['X-Passkey' => '246810'])->assertOk()->assertJsonPath('name', 'X');
         $this->deleteJson('/warehouses/1', [], $h + ['X-Passkey' => '000000'])->assertStatus(403);
         $this->assertSame(1, DB::table('warehouses')->count());

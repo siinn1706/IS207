@@ -6,6 +6,7 @@ use App\Support\Auth;
 use App\Support\Http;
 use App\Support\Images;
 use App\Support\Legacy;
+use App\Support\Realtime;
 use App\Support\Serializers as S;
 use App\Support\Validate;
 use App\Support\ValidationFailed;
@@ -31,23 +32,93 @@ class UserController
         $q = Validate::query($r, [
             'search' => ['?str', 'default' => null, 'min' => 1],
             'limit' => ['int', 'default' => 10, 'ge' => 1, 'le' => 50],
+            'all' => ['bool', 'default' => false],
         ]);
-        if (! $q['search']) {
-            return Http::json(['users' => []]);
+        if ($q['all']) {
+            if (! Auth::hasRole($cu['role'] ?? null, 'admin')) {
+                Http::fail(403, 'Chỉ admin mới được xem toàn bộ danh sách người dùng');
+            }
+            $users = DB::table('users')
+                ->where('is_verified', true)
+                ->orderBy('username')
+                ->limit($q['limit'])
+                ->get();
+        } else {
+            if (! $q['search']) {
+                return Http::json(['users' => []]);
+            }
+            $term = mb_strtolower($q['search']);
+            $users = DB::table('users')
+                ->where(function ($w) use ($term) {
+                    Http::whereLike($w, 'email', $term);
+                    Http::orWhereLike($w, 'display_name', $term);
+                    Http::orWhereLike($w, 'username', $term);
+                })
+                ->limit($q['limit'])->get();
         }
-        $term = mb_strtolower($q['search']);
-        $users = DB::table('users')
-            ->where(function ($w) use ($term) {
-                Http::whereLike($w, 'email', $term);
-                Http::orWhereLike($w, 'display_name', $term);
-                Http::orWhereLike($w, 'username', $term);
-            })
-            ->limit($q['limit'])->get();
 
         return Http::json(['users' => $users->map(fn ($u) => [
             'id' => $u->id, 'username' => $u->username, 'email' => $u->email,
             'display_name' => $u->display_name, 'avatar_url' => $u->avatar_url,
+            'role' => $u->role, 'is_verified' => (bool) $u->is_verified,
         ])->all()]);
+    }
+
+    public function updateRole(Request $r, string $userId)
+    {
+        Auth::passkey($r, 'admin');
+        [$d] = Validate::body($r, ['role' => 'str']);
+        $newRole = strtolower(trim($d['role']));
+        if (! in_array($newRole, ['staff', 'manager', 'admin'], true)) {
+            Http::fail(400, "Vai trò không hợp lệ (chỉ chấp nhận 'staff', 'manager', 'admin')");
+        }
+
+        $demoted = false;
+        $updated = DB::transaction(function () use ($userId, $newRole, &$demoted): object {
+            $target = DB::table('users')->find($userId);
+            if (! $target) {
+                Http::fail(404, 'User not found');
+            }
+            if (! $target->is_verified) {
+                Http::fail(400, 'Cannot change role of an unverified user');
+            }
+            $oldRole = strtolower((string) ($target->role ?: 'staff'));
+            if ($oldRole === 'admin' && $newRole !== 'admin') {
+                $adminCount = DB::table('users')->where('role', 'admin')->where('is_verified', true)->count();
+                if ($adminCount <= 1) {
+                    Http::fail(400, 'Không thể hạ quyền admin duy nhất cuối cùng');
+                }
+            }
+            $oldLevel = Auth::ROLE_LEVEL[$oldRole] ?? 0;
+            $newLevel = Auth::ROLE_LEVEL[$newRole] ?? 0;
+            $payload = [
+                'role' => $newRole,
+                'updated_at' => Legacy::now(),
+            ];
+            if ($newLevel < $oldLevel) {
+                $payload['token_version'] = DB::raw('COALESCE(token_version, 1) + 1');
+                $demoted = true;
+            }
+            DB::table('users')->where('id', $target->id)->update($payload);
+
+            return DB::table('users')->find($target->id);
+        });
+
+        if ($demoted) {
+            Realtime::kickUser((string) $updated->id);
+        }
+
+        return Http::json([
+            'message' => 'Role updated successfully',
+            'user' => [
+                'id' => $updated->id,
+                'username' => $updated->username,
+                'email' => $updated->email,
+                'display_name' => $updated->display_name,
+                'avatar_url' => $updated->avatar_url,
+                'role' => $updated->role,
+            ],
+        ]);
     }
 
     private static function current(Request $r): object

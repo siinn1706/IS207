@@ -65,6 +65,7 @@ class CatalogController
 
     public function suppliers(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['?str', 'default' => null],
             'page' => ['?int', 'default' => null, 'ge' => 1],
@@ -86,7 +87,7 @@ class CatalogController
 
     public function createSupplier(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'manager');
         $spec = ['name' => 'str'];
         foreach (array_slice(self::SUPPLIER_FIELDS, 1) as $f) {
             $spec[$f] = ['str', 'default' => ''];
@@ -113,7 +114,7 @@ class CatalogController
 
     public function updateSupplier(Request $r, string $supplierId)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'manager');
         $spec = array_fill_keys(self::SUPPLIER_FIELDS, ['?str', 'default' => null]);
         [$data, $set] = Validate::body($r, $spec);
         $id = Http::pathInt($supplierId, 'supplier_id');
@@ -154,7 +155,7 @@ class CatalogController
 
     public function deleteSupplier(Request $r, string $supplierId)
     {
-        Auth::passkey($r);
+        Auth::passkey($r, 'manager');
         $id = Http::pathInt($supplierId, 'supplier_id');
         if (! DB::table('suppliers')->where('id', $id)->exists()) {
             Http::fail(404, 'Không tìm thấy nhà cung cấp');
@@ -170,6 +171,7 @@ class CatalogController
 
     public function supplierTransactions(Request $r, string $supplierId)
     {
+        Auth::user($r);
         $id = Http::pathInt($supplierId, 'supplier_id');
         $supplier = DB::table('suppliers')->find($id);
         if (! $supplier) {
@@ -194,6 +196,7 @@ class CatalogController
 
     public function items(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['?str', 'default' => null],
             'category' => ['?str', 'default' => null],
@@ -233,7 +236,7 @@ class CatalogController
 
     public function createItem(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'manager');
         [$data] = Validate::body($r, [
             'name' => 'str',
             'sku' => 'str',
@@ -285,7 +288,7 @@ class CatalogController
 
     public function updateItem(Request $r, string $itemId)
     {
-        Auth::user($r);
+        $actor = Auth::requireRole($r, 'manager');
         [$data, $set] = Validate::body($r, [
             'name' => ['?str', 'default' => null],
             'sku' => ['?str', 'default' => null],
@@ -321,6 +324,11 @@ class CatalogController
         if (! $item) {
             Http::fail(404, 'Không tìm thấy hàng hoá');
         }
+        if (array_key_exists('quantity', $update) && $update['quantity'] !== null
+            && (int) $update['quantity'] !== (int) ($item->quantity ?? 0)
+            && ! Auth::hasRole($actor['role'] ?? null, 'admin')) {
+            Http::fail(403, 'Chỉ admin mới được điều chỉnh trực tiếp số lượng tồn kho');
+        }
         $oldImageUrl = $item->image_url ?? null;
         if (array_key_exists('sku', $update) && $update['sku'] !== $item->sku
             && DB::table('items')->where('sku', $update['sku'])->exists()) {
@@ -344,7 +352,7 @@ class CatalogController
 
     public function uploadItemImage(Request $r, ?string $itemId = null)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'manager');
         $item = null;
         if ($itemId !== null) {
             $id = Http::pathInt($itemId, 'item_id');
@@ -419,7 +427,7 @@ class CatalogController
 
     public function deleteItem(Request $r, string $itemId)
     {
-        Auth::passkey($r);
+        Auth::passkey($r, 'manager');
         $id = Http::pathInt($itemId, 'item_id');
         $oldImageUrl = DB::transaction(function () use ($id): ?string {
             $item = DB::table('items')->find($id);
@@ -440,8 +448,9 @@ class CatalogController
         return Http::noContent();
     }
 
-    public function alerts()
+    public function alerts(Request $r)
     {
+        Auth::user($r);
         $alerts = [];
         foreach (DB::table('items')->get() as $item) {
             $current = (int) ($item->quantity ?: 0);
@@ -474,15 +483,17 @@ class CatalogController
         return Http::json($alerts);
     }
 
-    public function topItems()
+    public function topItems(Request $r)
     {
+        Auth::user($r);
         $rows = DB::table('items')->orderByDesc('quantity')->limit(10)->get();
 
         return Http::json($rows->map(fn ($i) => ['name' => $i->name, 'value' => (int) ($i->quantity ?: 0)])->all());
     }
 
-    public function itemsMonthlyTrend()
+    public function itemsMonthlyTrend(Request $r)
     {
+        Auth::user($r);
         $months = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12'];
         $since = Legacy::nowDt()->modify('-365 days');
         $data = array_fill_keys($months, 0);
@@ -499,8 +510,9 @@ class CatalogController
         return Http::json(array_map(fn ($m) => ['month' => $m, 'value' => $data[$m]], $months));
     }
 
-    public function categoryDistribution()
+    public function categoryDistribution(Request $r)
     {
+        Auth::user($r);
         $colors = ['#00BCD4', '#4CAF50', '#FF9800', '#F44336', '#9C27B0', '#2196F3', '#FFC107', '#795548', '#607D8B', '#E91E63'];
         $data = [];
         foreach (DB::table('items')->get() as $item) {
@@ -524,6 +536,7 @@ class CatalogController
 
     public function globalSearch(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['str', 'min' => 1],
             'limit' => ['int', 'default' => 5, 'ge' => 1, 'le' => 50],
@@ -565,14 +578,16 @@ class CatalogController
 
     // ---------------- STOCK TRANSACTIONS ----------------
 
-    public function transactions()
+    public function transactions(Request $r)
     {
+        Auth::user($r);
+
         return Http::json(DB::table('stock_transactions')->orderByDesc('timestamp')->get()->map([S::class, 'transaction'])->all());
     }
 
     public function createTransaction(Request $r)
     {
-        $user = Auth::user($r);
+        $user = Auth::requireRole($r, 'admin');
         [$tx] = Validate::body($r, [
             'type' => 'str', 'item_id' => 'int', 'quantity' => ['int', 'ge' => 1],
             'note' => ['?str', 'default' => null], 'warehouse_code' => ['?str', 'default' => null],
@@ -623,8 +638,9 @@ class CatalogController
 
     // ---------------- DASHBOARD ----------------
 
-    public function dashboardStats()
+    public function dashboardStats(Request $r)
     {
+        Auth::user($r);
         $items = DB::table('items')->get();
         $low = 0;
         $value = 0.0;

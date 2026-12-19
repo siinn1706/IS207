@@ -115,7 +115,7 @@ class InventoryAndFixesTest extends TestCase
     public function test_items_include_quantity(): void
     {
         $this->stockIn(7, 100);
-        $this->getJson('/items')->assertOk()->assertJsonPath('0.quantity', 7);
+        $this->getJson('/items', $this->h)->assertOk()->assertJsonPath('0.quantity', 7);
     }
 
     public function test_bot_chat_is_isolated_per_user(): void
@@ -131,7 +131,7 @@ class InventoryAndFixesTest extends TestCase
     public function test_inventory_uses_each_items_min_stock(): void
     {
         $this->stockIn(3, 100);   // item 1 has min_stock 5
-        $this->getJson('/warehouses/1/inventory')->assertOk()
+        $this->getJson('/warehouses/1/inventory', $this->h)->assertOk()
             ->assertJsonPath('items.0.min_stock', 5)
             ->assertJsonPath('items.0.status', 'low_stock')
             ->assertJsonPath('items.0.missing', 2);
@@ -142,7 +142,7 @@ class InventoryAndFixesTest extends TestCase
         $keep = $this->stockIn(3, 100);
         $drop = $this->stockIn(5, 100);
         $this->deleteJson("/stock/in/$drop", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
-        $this->getJson('/warehouses/1/inventory')->assertOk()->assertJsonPath('items.0.total_in', 3);
+        $this->getJson('/warehouses/1/inventory', $this->h)->assertOk()->assertJsonPath('items.0.total_in', 3);
         $this->assertNotSame($keep, $drop);
     }
 
