@@ -201,7 +201,7 @@ class CoreController
     /** Shared by /api/chatbot/files and /rt/files. */
     public static function storeChatFile(Request $r, string $folder, array $exts, string $allowedText)
     {
-        Auth::user($r);
+        $cu = Auth::user($r);
         $file = $r->file('file');
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
@@ -227,13 +227,25 @@ class CoreController
             Http::fail(413, 'File too large (max 10MB)');
         }
         $id = Legacy::uuid4();
+        $storedName = $id.$ext;
         $dir = config('khohang.uploads_dir').'/'.$folder;
         @mkdir($dir, 0775, true);
-        $file->move($dir, $id.$ext);
+        $file->move($dir, $storedName);
+        try {
+            DB::table('uploaded_files')->insert([
+                'folder' => $folder,
+                'filename' => $storedName,
+                'owner_user_id' => (string) $cu['id'],
+                'created_at' => Legacy::now(),
+            ]);
+        } catch (\Throwable $e) {
+            @unlink("$dir/$storedName");
+            throw $e;
+        }
 
         return Http::json([
             'file_id' => $id,
-            'url' => "/uploads/$folder/$id$ext",
+            'url' => "/uploads/$folder/$storedName",
             'name' => $name,
             'size' => $size,
             'mime_type' => $file->getClientMimeType() ?: 'application/octet-stream',

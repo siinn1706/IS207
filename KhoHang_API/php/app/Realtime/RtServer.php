@@ -2,6 +2,7 @@
 
 namespace App\Realtime;
 
+use App\Support\Http;
 use App\Support\Jwt;
 use App\Support\Legacy;
 use App\Support\Realtime;
@@ -354,7 +355,7 @@ class RtServer
             };
         } catch (\Throwable $e) {
             Worker::safeEcho('[WS] Error handling event: '.$e->getMessage()."\n");
-            $this->toSocket($c, ['type' => 'error', 'data' => ['code' => 'INTERNAL_ERROR', 'message' => $e->getMessage()]]);
+            $this->toSocket($c, ['type' => 'error', 'data' => ['code' => 'INTERNAL_ERROR', 'message' => 'Internal server error']]);
         }
     }
 
@@ -416,6 +417,67 @@ class RtServer
         $this->connRooms[$c->id][$cid] = true;
     }
 
+    private function userCanUseAttachment(string $uid, string $url, string $filename): bool
+    {
+        $isOwner = DB::table('uploaded_files')
+            ->where('folder', 'rt_files')
+            ->where('filename', $filename)
+            ->where('owner_user_id', $uid)
+            ->exists();
+        if ($isOwner) {
+            return true;
+        }
+        $convIds = DB::table('rt_conversation_members')
+            ->where('user_id', $uid)
+            ->pluck('conversation_id')
+            ->all();
+        if (! $convIds) {
+            return false;
+        }
+        $candidates = DB::table('rt_messages')
+            ->whereIn('conversation_id', $convIds)
+            ->whereNull('deleted_at')
+            ->whereRaw("attachments_json LIKE ? ESCAPE '\\'", [Http::likeEscape($filename)])
+            ->get(['attachments_json']);
+        foreach ($candidates as $row) {
+            $list = Legacy::json($row->attachments_json);
+            if (! is_array($list)) {
+                continue;
+            }
+            foreach ($list as $att) {
+                if (is_array($att) && ($att['url'] ?? null) === $url) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function validateAttachments(mixed $attachments, string $uid): bool
+    {
+        if ($attachments === null) {
+            return true;
+        }
+        if (! is_array($attachments) || ! array_is_list($attachments) || count($attachments) > 20) {
+            return false;
+        }
+        foreach ($attachments as $att) {
+            if (! is_array($att) || ! is_string($att['url'] ?? null)) {
+                return false;
+            }
+            $url = $att['url'];
+            if (! preg_match('#^/uploads/rt_files/([0-9a-f-]{36}\.[A-Za-z0-9]+)$#i', $url, $m)) {
+                return false;
+            }
+            if (! $this->userCanUseAttachment($uid, $url, $m[1])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private function send(TcpConnection $c, string $uid, array $d): void
     {
         $cid = $d['conversationId'] ?? null;
@@ -436,7 +498,7 @@ class RtServer
 
             return;
         }
-        if (! self::member($cid, $uid)) {
+        if (! self::member((string) $cid, $uid)) {
             $this->error($c, $req, 'FORBIDDEN', 'Not a member');
 
             return;
@@ -445,6 +507,18 @@ class RtServer
             $this->error($c, $req, 'INVALID_REQUEST', 'Content too long (max 4000 chars)');
 
             return;
+        }
+        if (! $this->validateAttachments($attachments, $uid)) {
+            $this->error($c, $req, 'FORBIDDEN', 'Invalid or unauthorized attachment URL');
+
+            return;
+        }
+        if ($replyTo !== null && $replyTo !== '') {
+            if (! is_string($replyTo) || ! DB::table('rt_messages')->where('id', $replyTo)->where('conversation_id', $cid)->exists()) {
+                $this->error($c, $req, 'NOT_FOUND', 'Reply target message not found');
+
+                return;
+            }
         }
         $existing = DB::table('rt_messages')->where('sender_id', $uid)->where('client_message_id', $clientId)->first();
         if ($existing) {
@@ -534,7 +608,12 @@ class RtServer
 
             return;
         }
-        $last = DB::table('rt_messages')->find($lastId);
+        if (! self::member((string) $cid, $uid)) {
+            $this->error($c, $d['reqId'] ?? null, 'FORBIDDEN', 'Not a member');
+
+            return;
+        }
+        $last = DB::table('rt_messages')->where('id', $lastId)->where('conversation_id', $cid)->first();
         if (! $last) {
             return;
         }
@@ -561,11 +640,17 @@ class RtServer
     private function typing(TcpConnection $c, string $uid, array $d): void
     {
         $cid = $d['conversationId'] ?? null;
-        if (! $cid) {
+        if (! is_string($cid) || $cid === '') {
             return;
         }
-        $this->toRoom((string) $cid, ['type' => 'typing', 'data' => [
-            'conversationId' => $cid, 'userId' => $uid, 'isTyping' => $d['isTyping'] ?? false,
+        if (! self::member($cid, $uid)) {
+            return;
+        }
+        if (! $this->rateOk("typing:$uid", 10, 2.0)) {
+            return;
+        }
+        $this->toRoom($cid, ['type' => 'typing', 'data' => [
+            'conversationId' => $cid, 'userId' => $uid, 'isTyping' => (bool) ($d['isTyping'] ?? false),
         ]], $c);
     }
 
@@ -648,6 +733,11 @@ class RtServer
 
             return;
         }
+        if (! self::member((string) $cid, $uid)) {
+            $this->error($c, $req, 'FORBIDDEN', 'Not a member');
+
+            return;
+        }
         $msg = DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->first();
         if (! $msg) {
             $this->error($c, $req, 'NOT_FOUND', 'Message not found');
@@ -684,6 +774,11 @@ class RtServer
         $req = $d['_reqId'] ?? null;
         if (! self::truthy($cid, $mid)) {
             $this->error($c, $req, 'INVALID_REQUEST', 'conversationId and messageId required');
+
+            return;
+        }
+        if (! self::member((string) $cid, $uid)) {
+            $this->error($c, $req, 'FORBIDDEN', 'Not a member');
 
             return;
         }
@@ -732,13 +827,13 @@ class RtServer
 
             return;
         }
-        if (! DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->exists()) {
-            $this->error($c, $req, 'NOT_FOUND', 'Message not found');
+        if (! self::member((string) $cid, $uid)) {
+            $this->error($c, $req, 'FORBIDDEN', 'Not a member');
 
             return;
         }
-        if (! self::member($cid, $uid)) {
-            $this->error($c, $req, 'FORBIDDEN', 'Not a member');
+        if (! DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->exists()) {
+            $this->error($c, $req, 'NOT_FOUND', 'Message not found');
 
             return;
         }
@@ -777,20 +872,22 @@ class RtServer
             return;
         }
         if (! is_int($limit) && ! is_float($limit)) {
-            throw new \RuntimeException('can only concatenate str (not "int") to str');
+            $this->error($c, $req, 'INVALID_REQUEST', 'limit must be a number');
+
+            return;
         }
-        $limit = (int) $limit;
+        $limit = max(1, min(100, (int) $limit));
         $q = DB::table('rt_messages')->where('conversation_id', $cid)->whereNull('deleted_at');
         if ($after) {
-            $ref = DB::table('rt_messages')->where('id', $after)->value('created_at');
+            $ref = DB::table('rt_messages')->where('id', $after)->where('conversation_id', $cid)->value('created_at');
             if ($ref) {
                 $q->where('created_at', '>', $ref);
             }
         }
-        $rows = $q->orderBy('created_at')->limit(max($limit + 1, 0))->get()->all();
+        $rows = $q->orderBy('created_at')->limit($limit + 1)->get()->all();
         $hasMore = count($rows) > $limit;
         if ($hasMore) {
-            $rows = array_slice($rows, 0, max($limit, 0));
+            $rows = array_slice($rows, 0, $limit);
         }
         $users = Dto::users(array_map(fn ($m) => $m->sender_id, $rows));
         $this->toSocket($c, ['type' => 'conv:sync:result', 'reqId' => $req, 'data' => [
