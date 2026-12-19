@@ -156,6 +156,10 @@ class ItemBase(BaseModel):
     supplier_id: Optional[int] = None
     # Thêm trường này để biết khi nào là "Hàng thiếu"
     min_stock: int = 10  # Định mức tồn kho tối thiểu
+    purchase_price: Optional[float] = None
+    image_url: Optional[str] = None
+    description: Optional[str] = ""
+    expiry_date: Optional[str] = None
 
 
 class ItemCreate(ItemBase):
@@ -170,10 +174,16 @@ class ItemUpdate(BaseModel):
     price: Optional[float] = None
     category: Optional[str] = None
     supplier_id: Optional[int] = None
+    min_stock: Optional[int] = None
+    purchase_price: Optional[float] = None
+    image_url: Optional[str] = None
+    description: Optional[str] = None
+    expiry_date: Optional[str] = None
 
 
 class Item(ItemBase, ORMModel):
     id: int
+    quantity: int = 0
 
 
 class ItemAlert(BaseModel):

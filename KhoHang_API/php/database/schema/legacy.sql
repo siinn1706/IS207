@@ -162,6 +162,8 @@ CREATE TABLE IF NOT EXISTS items (
 	quantity INTEGER, 
 	description TEXT, 
 	expiry_date DATETIME, 
+	purchase_price FLOAT, 
+	image_url TEXT, 
 	created_at DATETIME, 
 	updated_at DATETIME, 
 	PRIMARY KEY (id), 

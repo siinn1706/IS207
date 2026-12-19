@@ -147,6 +147,8 @@ class ItemModel(Base):
     quantity = Column(Integer, default=0)
     description = Column(Text, default="")
     expiry_date = Column(DateTime, nullable=True)
+    purchase_price = Column(Float, nullable=True)
+    image_url = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
     supplier = relationship("SupplierModel", backref="items")
@@ -423,9 +425,23 @@ def ensure_rt_message_unique_constraint(engine):
         print(f"[WARN] Could not create rt_messages unique index: {e}")
 
 
+def ensure_item_extra_columns(engine):
+    """Ensure additive item columns exist for backward compatibility."""
+    try:
+        with engine.begin() as conn:
+            existing_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(items)"))]
+            if "purchase_price" not in existing_cols:
+                conn.execute(text("ALTER TABLE items ADD COLUMN purchase_price FLOAT"))
+            if "image_url" not in existing_cols:
+                conn.execute(text("ALTER TABLE items ADD COLUMN image_url TEXT"))
+    except Exception as e:
+        print(f"[WARN] Could not migrate items columns: {e}")
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     ensure_stock_transaction_columns(engine)
+    ensure_item_extra_columns(engine)
     ensure_rt_message_unique_constraint(engine)
     print(f"Database initialized at {DATABASE_URL}")
 
