@@ -345,8 +345,14 @@ const SAMPLE_PNG_B64 =
     const inputs = page.locator('input[maxlength="1"]');
     await inputs.first().waitFor({ timeout: 5000 });
     for (let i = 0; i < 6; i++) await inputs.nth(i).fill(code[i]);
-    await page.getByRole('button', { name: /Xác nhận|Xác thực/ }).last().click();
-    await page.waitForTimeout(1500);
+    await Promise.all([
+      page.waitForResponse(
+        r => r.url().includes('/warehouses/1') && r.request().method() === 'PUT',
+        { timeout: 15000 }
+      ),
+      page.getByRole('button', { name: /Xác nhận|Xác thực/ }).last().click(),
+    ]);
+    await settle();
   };
   await open(APP + '/warehouses');
   await page.locator('tbody tr').first().locator('button').first().click();
