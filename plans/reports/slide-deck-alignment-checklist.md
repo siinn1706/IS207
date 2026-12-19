@@ -1,0 +1,75 @@
+# Checklist Cập Nhật Slide Thuyết Trình IS207 (`Suon-slide-QuanLyKho.pdf`)
+
+Tài liệu đối chiếu trực tiếp mã nguồn hiện tại của kho lưu trữ `IS207` (cả backend mặc định PHP Laravel 13 + Workerman, backend FastAPI rollback, và frontend React/Tauri) để nhóm cập nhật chính xác từng slide trước buổi bảo vệ đồ án.
+
+## Tổng quan số liệu xác minh từ mã nguồn
+
+| Hạng mục | Số liệu cũ trên slide | Số liệu hiện tại trong mã nguồn | Nguồn xác minh |
+|---|---:|---:|---|
+| Route HTTP | 83 route REST | **90 route HTTP** (89 API/tải tệp + `/uploads/{path}` kiểm soát quyền), đồng bộ 90/90 giữa PHP và FastAPI | `KhoHang_API/php/routes/api.php`, `KhoHang_API/app/*.py` |
+| WebSocket | 1 endpoint `/ws/rt` | **1 endpoint `/ws/rt`** (PHP Workerman `:8001` + loopback `:8002` ký HMAC; FastAPI `:8000`) | `RtServer.php`, `rt_chat_ws.py` |
+| Bảng SQLite | 18 bảng | **19 bảng** (+ `uploaded_files`) và **6 migration cộng thêm** (+ `users.token_version`, `items.purchase_price`, `items.image_url`, chỉ mục báo cáo) | `legacy.sql`, `database/migrations/`, `app/database.py` |
+| Bộ test PHPUnit | 20/20 | **64 test** thuộc **6 bộ Feature test** | `KhoHang_API/php/tests/Feature/*.php` |
+| Contract suite | 16 khác biệt cũ | **`EXPECTED_DIFF_CHECKS`: 13 khác biệt kỹ thuật** có hàm assert tường minh + kiểm **19/19 bảng** + bước **rollback thật** chạy FastAPI trên bản sao DB của PHP | `tests/contract/compare_backends.py`, `compare_databases.py`, `run.sh` |
+| Playwright E2E | 7 luồng | **8 luồng / 20 kiểm tra** (thêm ảnh WebP, `DatePicker` ngày tương lai, tab Lợi nhuận FIFO, chiều cao cột biểu đồ `> 0px`, xuất PDF trình duyệt, WS `inventory:updated`, `AuthenticatedMedia`, RBAC `staff` vs `admin`) | `tests/e2e/smoke.js` |
+
+---
+
+## Checklist chi tiết từng slide
+
+### Slide 11 — Kiến trúc Backend & Hợp đồng API
+- [ ] Cập nhật số lượng route từ `83 route REST` thành **`90 route HTTP`** (gồm các route mới: `POST /auth/change-password`, `POST /auth/logout`, `PATCH /users/{userId}/role`, `POST /items/upload-image`, `POST /items/{itemId}/image`, `GET /reports/profit-analysis`, và route `/uploads/{path}` có kiểm soát quyền thay cho static serving không xác thực).
+- [ ] Cập nhật số bảng cơ sở dữ liệu từ `18 bảng` thành **`19 bảng SQLite`** (chế độ `WAL` + `busy_timeout=5000`, thêm bảng `uploaded_files` và các cột cộng thêm `users.token_version`, `items.purchase_price`, `items.image_url` qua 6 migration an toàn).
+- [ ] Bổ sung ghi chú: cả **PHP (Laravel 13 + Workerman)** và **FastAPI rollback** đều chia sẻ chung 90 route, 19 bảng, `JWT_SECRET` fail-closed, OTP HMAC `otp-v1`, FIFO 2 bước và cấu hình `CORS_ALLOWED_ORIGINS` qua `KhoHang_API/.env`.
+
+### Slide 14 — Bảo mật, Xác thực & Phân quyền (RBAC)
+- [ ] Cập nhật hành vi Passkey: không chỉ trả `403` khi sai — sau **5 lần nhập sai liên tiếp**, API trả **`429 Too Many Attempts` + header `Retry-After`** trong 5 phút; hộp thoại `PasskeyModal` trên UI hiển thị rõ thông báo khóa tạm.
+- [ ] Ghi rõ đã **loại bỏ hoàn toàn `?passkey=` trên query string** — mọi thao tác yêu cầu passkey (xóa sản phẩm/NCC, hủy phiếu nhập/xuất, sửa/xóa kho, đổi vai trò) bắt buộc truyền qua header **`X-Passkey`**.
+- [ ] Bổ sung cơ chế thu hồi phiên tức thì bằng **`users.token_version`**: đổi mật khẩu, đặt lại mật khẩu, đăng xuất hoặc hạ vai trò đều tăng `token_version` trong DB và gửi lệnh `user:kick` qua kênh loopback ký HMAC (`rt-internal`) để đóng WebSocket ngay với mã RFC 6455 **`4401`**.
+- [ ] Cập nhật phần xác thực & OTP: `JWT_SECRET` bắt buộc tối thiểu 32 ký tự (fail-closed ở cả hai backend), OTP băm **HMAC-SHA256 tách miền (`otp-v1`)** tiêu thụ nguyên tử, `password/request-otp` không rò rỉ địa chỉ email.
+- [ ] Làm nổi bật **RBAC 3 cấp (`admin > manager > staff`)** đã thực thi thật trên toàn bộ route API và giao diện (bảo vệ toàn bộ các route từng để công khai, chặn sửa trực tiếp tồn kho với non-admin, bảo vệ tệp chat riêng `chat_files`/`rt_files` qua `uploaded_files` + `AuthenticatedMedia`, và màn hình quản trị vai trò cho `admin`).
+
+### Slide 17 & Slide 22 — Danh mục sản phẩm & Báo cáo Lợi nhuận FIFO
+- [ ] **Slide 17 (Quản lý danh mục)**: thay ảnh chụp màn hình mới thể hiện **ảnh đại diện sản phẩm định dạng WebP** (upload tối đa 10 MB, tự nén tối đa 800px qua `POST /items/upload-image` & `POST /items/{itemId}/image`), hai trường giá tách biệt **Giá mua (`purchase_price`)** và **Giá bán (`price`)**, cùng hạn sử dụng `expiry_date` (`YYYY-MM-DD`).
+- [ ] **Slide 22 (Báo cáo & Định giá FIFO)**: bổ sung ảnh chụp **tab Lợi nhuận (FIFO)** trong `Reports_Page` và **thẻ KPI lợi nhuận** trên `Dashboard_Page` đọc dữ liệu từ `GET /reports/profit-analysis`.
+- [ ] Minh họa đầy đủ 4 thành phần của báo cáo lợi nhuận FIFO:
+  1. Tổng quan (`summary`): Tổng doanh thu, Tổng giá vốn FIFO (COGS), Lợi nhuận gộp, Biên lợi nhuận (%), Giá trị tồn kho FIFO thực tế trên tất cả các kho.
+  2. Chi tiết theo sản phẩm (`by_item`): số lượng bán, doanh thu, COGS, lợi nhuận, biên lợi nhuận.
+  3. Chi tiết theo kho (`by_warehouse`): tổng hợp trên **toàn bộ các kho** (không chỉ kho đang active) kèm giá trị tồn FIFO từng kho.
+  4. Xu hướng theo tháng (`monthly`): biểu đồ doanh thu / COGS / lợi nhuận.
+- [ ] Giữ ví dụ minh họa số học FIFO (nhập 10×100k + 10×150k, xuất bán 15×200k → COGS = 1.750k, Lợi nhuận = 1.250k, Tồn FIFO còn lại = 750k) và ghi chú đã kiểm chứng trực tiếp bằng `CatalogAndProfitReportTest.php`.
+
+### Slide 28 — Kiểm thử & Đảm bảo chất lượng
+- [ ] Cập nhật bảng tổng hợp kiểm thử:
+  - **PHPUnit (64 test / 6 Feature suites)**:
+    - `AuthContractTest.php` — 16 test (OTP nguyên tử, `token_version`, rate limit, upload XSS, LIKE escape, `bot_` isolation)
+    - `CatalogAndProfitReportTest.php` — 4 test (upload ảnh WebP, giá mua/bán, báo cáo lợi nhuận FIFO đa kho)
+    - `DatabaseCompatibilityTest.php` — 6 test (tương thích 19 bảng, `expiry_date`, migrations)
+    - `InventoryAndFixesTest.php` — 24 test (FIFO 2 bước, tồn theo kho không rò rỉ, hủy phiếu `409`/double-cancel/dòng trùng, `nextId`, Excel formula neutralization, `NumberToWordsVi`)
+    - `RbacAuthorizationTest.php` — 5 test (RBAC 3 cấp, JWT route protection, `X-Passkey` bắt buộc, bảo vệ tệp chat riêng)
+    - `RealtimeAndCliTest.php` — 9 test (WS HMAC loopback, `4401` eviction, member guards, attachment ownership, `khohang:backup`/`restore`)
+  - **Contract suite (`tests/contract/run.sh`)**: chạy song song PHP vs FastAPI với đủ 3 tài khoản (`admin`, `manager`, `staff`), kiểm **19/19 bảng**, magic bytes `PK\x03\x04` & `%PDF-`, **`13` khác biệt kỹ thuật** được assert tường minh trong `EXPECTED_DIFF_CHECKS`, và bước **rollback thật** boot FastAPI trực tiếp trên bản sao DB do PHP ghi.
+  - **Playwright E2E (`tests/e2e/smoke.js`)**: **8 luồng / 20 kiểm tra** phủ đủ luồng đăng nhập, ảnh sản phẩm + `DatePicker` ngày tương lai, báo cáo Lợi nhuận FIFO + chiều cao cột biểu đồ `> 0px`, tải PDF trình duyệt, WebSocket `inventory:updated` + `AuthenticatedMedia`, passkey kho, đổi mật khẩu và kiểm tra phân quyền `staff` vs `admin`.
+- [ ] **Phân tách trung thực biên nhận kiểm thử tĩnh và thực thi động**:
+  - Đã xác minh đạt trên máy phát triển hiện tại (Windows, XAMPP PHP 8.2.12 + Python 3 + Node.js): `php -l` toàn bộ tệp PHP (0 lỗi), `python -B` AST toàn bộ 48 tệp `.py` (0 lỗi), `node --check smoke.js` (PASS), `UI_Desktop` `npx tsc --noEmit` + `npx vite build` + `npm audit --omit=dev` (0 lỗ hổng).
+  - **Việc cần làm trước giờ bảo vệ**: chạy lại 3 lệnh kiểm thử động (`php artisan test`, `tests/contract/run.sh`, `tests/e2e/run.sh`) trên máy cài **PHP 8.3+ & Composer** và điền kết quả thực thi thực tế (ngày chạy, số test pass) vào Slide 28 — không sử dụng số liệu cũ `20/20` của lần chạy 2026-11-24 như kết quả hiện tại.
+
+### Slide 29 — Kịch bản Demo trực tiếp (Tình trạng sẵn sàng)
+- [ ] Xác nhận các điểm từng cản trở kịch bản demo đã được khắc phục hoàn toàn trong mã nguồn:
+  - **Bước 2 (Danh mục & Kho)**: có upload ảnh sản phẩm WebP và giá mua/giá bán; `DatePicker` chọn được ngày hết hạn trong tương lai; lưu đầy đủ `min_stock`, `expiry_date`, `description`; tìm kiếm quản lý kho gửi đúng Bearer token từ auth store.
+  - **Bước 3 (Nhập / Xuất kho)**: chọn nhà cung cấp trong `SupplierAutocomplete` không còn tự submit form; nút lưu có chống bấm đúp (double-submit); tồn khả dụng được tính riêng theo kho; hủy phiếu nhập đã tiêu thụ FIFO trả về `409 Conflict` rõ ràng.
+  - **Bước 6 (Báo cáo & Xuất PDF trên trình duyệt)**: cột biểu đồ xu hướng tháng và biểu đồ lợi nhuận FIFO có chiều cao thực (`> 0px`); xuất PDF/Excel hoạt động mượt trên cả trình duyệt web (Blob download fallback) lẫn Tauri desktop; hiển thị đúng đơn giá xuất kho, mã phiếu thực và thông tin công ty/kho từ DB.
+  - **Bước 7 (Chat & Realtime)**: đã loại bỏ bão tự đánh dấu đã đọc khi vừa đăng nhập; ảnh và lightbox trong chat riêng tải an toàn qua `AuthenticatedMedia`; WebSocket nhận sự kiện `inventory:updated` tức thời và tự ngắt (`4401`) khi thu hồi phiên.
+- [ ] Chuẩn bị sẵn 2 tài khoản khi demo: 1 `admin` (đã thiết lập Passkey) và 1 `staff` để minh họa trực tiếp phân quyền RBAC 3 cấp trên UI và phản hồi `403` từ API.
+
+### Slide 32–33 — Hạn chế & Hướng phát triển
+- [ ] **Gỡ bỏ khỏi mục "Hạn chế hiện tại"** (các hạng mục đã hoàn thiện):
+  - ~~Chưa có màn hình/báo cáo lợi nhuận dùng giá vốn FIFO~~ → Đã hoàn thiện `GET /reports/profit-analysis`, tab Lợi nhuận (FIFO) và KPI Dashboard.
+  - ~~Thiếu phân quyền RBAC trên các route ghi và giao diện~~ → Đã triển khai RBAC 3 cấp (`admin > manager > staff`) đồng bộ Backend và Frontend.
+  - ~~Thiếu upload ảnh sản phẩm và tách giá mua/giá bán~~ → Đã hoàn thiện upload WebP + `purchase_price`.
+  - ~~Nhánh FastAPI rollback chưa đồng bộ bảo mật/FIFO~~ → Đã đồng bộ parity đầy đủ (90 route, 19 bảng, FIFO 2 bước, RBAC, bảo mật file & WebSocket).
+  - ~~Còn tham số query `?passkey=` và chưa xóa reactions/pins khi từ chối hội thoại~~ → Đã bỏ `?passkey=`, giới hạn `reject(delete_history=true)` cho hội thoại pending và dọn sạch reactions/pins/receipts.
+- [ ] **Giữ trung thực trong mục "Hạn chế còn lại & Hướng mở rộng"**:
+  - Chưa chạy kiểm thử tích hợp thực tế với máy chủ SMTP thật, khóa API dịch vụ AI bên ngoài thật và tập dữ liệu vận hành thực tế (hiện dùng fixture tổng hợp).
+  - Môi trường chạy phát triển Windows sử dụng `php artisan serve` (xử lý tuần tự); khi triển khai vận hành thực tế cần dùng Nginx + PHP-FPM và chạy Workerman trên máy chủ Linux.
+  - Chưa hỗ trợ chuyển đổi đa cơ sở dữ liệu (PostgreSQL/MySQL) — hiện tối ưu cho SQLite ở chế độ `WAL` kèm công cụ sao lưu `khohang:backup`/`restore` có kiểm chứng SHA-256.
