@@ -135,7 +135,7 @@ class RtController
         $uid = Auth::user($r)['id'];
         $q = Validate::query($r, [
             'after' => ['?str', 'default' => null], 'before' => ['?str', 'default' => null],
-            'limit' => ['int', 'default' => 50, 'le' => 100],
+            'limit' => ['int', 'default' => 50, 'ge' => 1, 'le' => 100],
         ]);
         if (! DB::table('rt_conversations')->where('id', $conversationId)->exists()) {
             Http::fail(404, 'Conversation not found');
@@ -145,13 +145,19 @@ class RtController
         }
         $query = DB::table('rt_messages')->where('conversation_id', $conversationId)->whereNull('deleted_at');
         if ($q['after']) {
-            $ref = DB::table('rt_messages')->where('id', $q['after'])->value('created_at');
+            $ref = DB::table('rt_messages')
+                ->where('id', $q['after'])
+                ->where('conversation_id', $conversationId)
+                ->value('created_at');
             if ($ref) {
                 $query->where('created_at', '>', $ref);
             }
             $query->orderBy('created_at');
         } elseif ($q['before']) {
-            $ref = DB::table('rt_messages')->where('id', $q['before'])->value('created_at');
+            $ref = DB::table('rt_messages')
+                ->where('id', $q['before'])
+                ->where('conversation_id', $conversationId)
+                ->value('created_at');
             if ($ref) {
                 $query->where('created_at', '<', $ref);
             }
@@ -200,19 +206,33 @@ class RtController
     {
         $uid = Auth::user($r)['id'];
         [$d] = Validate::body($r, ['delete_history' => ['bool', 'default' => false]]);
-        if (! self::isMember($conversationId, $uid)) {
-            Http::fail(404, 'Conversation not found or you are not a member');
-        }
         DB::transaction(function () use ($d, $conversationId, $uid) {
+            $member = self::isMember($conversationId, $uid);
+            if (! $member) {
+                Http::fail(404, 'Conversation not found or you are not a member');
+            }
             if ($d['delete_history']) {
+                if ((bool) $member->is_accepted) {
+                    Http::fail(403, 'Cannot delete history of an accepted conversation');
+                }
                 $ids = DB::table('rt_messages')->where('conversation_id', $conversationId)->pluck('id')->all();
                 if ($ids) {
                     DB::table('rt_message_receipts')->whereIn('message_id', $ids)->delete();
+                    DB::table('rt_message_reactions')->whereIn('message_id', $ids)->delete();
                 }
+                DB::table('rt_pinned_messages')->where('conversation_id', $conversationId)->delete();
                 DB::table('rt_messages')->where('conversation_id', $conversationId)->delete();
                 DB::table('rt_conversation_members')->where('conversation_id', $conversationId)->delete();
                 DB::table('rt_conversations')->where('id', $conversationId)->delete();
             } else {
+                $ids = DB::table('rt_messages')->where('conversation_id', $conversationId)->pluck('id')->all();
+                if ($ids) {
+                    DB::table('rt_message_receipts')
+                        ->whereIn('message_id', $ids)
+                        ->where('user_id', $uid)
+                        ->whereNull('read_at')
+                        ->delete();
+                }
                 DB::table('rt_conversation_members')->where('conversation_id', $conversationId)->where('user_id', $uid)->delete();
             }
         });
@@ -250,11 +270,8 @@ class RtController
     private static function messageForMember(string $messageId, string $uid): object
     {
         $m = DB::table('rt_messages')->find($messageId);
-        if (! $m) {
+        if (! $m || ! self::isMember($m->conversation_id, $uid)) {
             Http::fail(404, 'Message not found');
-        }
-        if (! self::isMember($m->conversation_id, $uid)) {
-            Http::fail(403, 'Not a conversation member');
         }
 
         return $m;
