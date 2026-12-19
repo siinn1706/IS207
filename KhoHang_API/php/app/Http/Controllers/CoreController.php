@@ -16,7 +16,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
-use Symfony\Component\HttpFoundation\HeaderUtils;
 use Symfony\Component\Mime\MimeTypes;
 
 /** Root/debug, static uploads, downloads, chatbot config/files, AI chat, voucher export. */
@@ -151,7 +150,7 @@ class CoreController
         $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', basename($full)) ?: 'download';
         $res = new BinaryFileResponse($full);
         $res->headers->set('Content-Type', self::mime($full));
-        $res->headers->set('Content-Disposition', HeaderUtils::makeDisposition(HeaderUtils::DISPOSITION_ATTACHMENT, $safeName));
+        $res->headers->set('Content-Disposition', 'attachment; filename="'.$safeName.'"');
         $res->headers->set('Access-Control-Expose-Headers', 'Content-Disposition');
         $res->headers->set('X-Content-Type-Options', 'nosniff');
         $res->headers->set('Content-Security-Policy', "default-src 'none'; sandbox");
@@ -391,7 +390,7 @@ class CoreController
 
         return response($content, 200, [
             'Content-Type' => $mime,
-            'Content-Disposition' => HeaderUtils::makeDisposition(HeaderUtils::DISPOSITION_ATTACHMENT, $safeName),
+            'Content-Disposition' => 'attachment; filename="'.$safeName.'"',
             'Access-Control-Expose-Headers' => 'Content-Disposition',
             'X-Content-Type-Options' => 'nosniff',
         ]);
