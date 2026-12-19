@@ -11,7 +11,7 @@ Tài liệu đối chiếu trực tiếp mã nguồn hiện tại của kho lưu
 | Bảng SQLite | 18 bảng | **19 bảng** (+ `uploaded_files`) và **6 migration cộng thêm** (+ `users.token_version`, `items.purchase_price`, `items.image_url`, chỉ mục báo cáo) | `legacy.sql`, `database/migrations/`, `app/database.py` |
 | Bộ test PHPUnit | 20/20 | **64 test** thuộc **6 bộ Feature test** | `KhoHang_API/php/tests/Feature/*.php` |
 | Contract suite | 16 khác biệt cũ | **`EXPECTED_DIFF_CHECKS`: 13 khác biệt kỹ thuật** có hàm assert tường minh + kiểm **19/19 bảng** + bước **rollback thật** chạy FastAPI trên bản sao DB của PHP | `tests/contract/compare_backends.py`, `compare_databases.py`, `run.sh` |
-| Playwright E2E | 7 luồng | **8 luồng / 20 kiểm tra** (thêm ảnh WebP, `DatePicker` ngày tương lai, tab Lợi nhuận FIFO, chiều cao cột biểu đồ `> 0px`, xuất PDF trình duyệt, WS `inventory:updated`, `AuthenticatedMedia`, RBAC `staff` vs `admin`) | `tests/e2e/smoke.js` |
+| Playwright E2E | 7 luồng | **8 luồng / 19 kiểm tra web** (thêm ảnh WebP, `DatePicker` ngày tương lai, tab Lợi nhuận FIFO, chiều cao cột biểu đồ `> 0px`, xuất PDF trình duyệt, WS `inventory:updated`, `AuthenticatedMedia`, RBAC `staff` vs `admin`) | `tests/e2e/smoke.js` |
 
 ---
 
@@ -49,10 +49,12 @@ Tài liệu đối chiếu trực tiếp mã nguồn hiện tại của kho lưu
     - `RbacAuthorizationTest.php` — 5 test (RBAC 3 cấp, JWT route protection, `X-Passkey` bắt buộc, bảo vệ tệp chat riêng)
     - `RealtimeAndCliTest.php` — 9 test (WS HMAC loopback, `4401` eviction, member guards, attachment ownership, `khohang:backup`/`restore`)
   - **Contract suite (`tests/contract/run.sh`)**: chạy song song PHP vs FastAPI với đủ 3 tài khoản (`admin`, `manager`, `staff`), kiểm **19/19 bảng**, magic bytes `PK\x03\x04` & `%PDF-`, **`13` khác biệt kỹ thuật** được assert tường minh trong `EXPECTED_DIFF_CHECKS`, và bước **rollback thật** boot FastAPI trực tiếp trên bản sao DB do PHP ghi.
-  - **Playwright E2E (`tests/e2e/smoke.js`)**: **8 luồng / 20 kiểm tra** phủ đủ luồng đăng nhập, ảnh sản phẩm + `DatePicker` ngày tương lai, báo cáo Lợi nhuận FIFO + chiều cao cột biểu đồ `> 0px`, tải PDF trình duyệt, WebSocket `inventory:updated` + `AuthenticatedMedia`, passkey kho, đổi mật khẩu và kiểm tra phân quyền `staff` vs `admin`.
-- [ ] **Phân tách trung thực biên nhận kiểm thử tĩnh và thực thi động**:
-  - Đã xác minh đạt trên máy phát triển hiện tại (Windows, XAMPP PHP 8.2.12 + Python 3 + Node.js): `php -l` toàn bộ tệp PHP (0 lỗi), `python -B` AST toàn bộ 48 tệp `.py` (0 lỗi), `node --check smoke.js` (PASS), `UI_Desktop` `npx tsc --noEmit` + `npx vite build` + `npm audit --omit=dev` (0 lỗ hổng).
-  - **Việc cần làm trước giờ bảo vệ**: chạy lại 3 lệnh kiểm thử động (`php artisan test`, `tests/contract/run.sh`, `tests/e2e/run.sh`) trên máy cài **PHP 8.3+ & Composer** và điền kết quả thực thi thực tế (ngày chạy, số test pass) vào Slide 28 — không sử dụng số liệu cũ `20/20` của lần chạy 2026-11-24 như kết quả hiện tại.
+  - **Playwright E2E (`tests/e2e/smoke.js`)**: **8 luồng / 19 kiểm tra web** phủ đủ luồng đăng nhập, ảnh sản phẩm + `DatePicker` ngày tương lai, báo cáo Lợi nhuận FIFO + chiều cao cột biểu đồ `> 0px`, tải PDF trình duyệt, WebSocket `inventory:updated` + `AuthenticatedMedia`, passkey kho, đổi mật khẩu và kiểm tra phân quyền `staff` vs `admin`.
+- [ ] **Điền biên nhận kiểm thử thực thi động mới nhất (2026-12-19, Windows, PHP 8.3.38 NTS x64 + Composer 2.11.4 + Python 3.12.10 + Node.js v26.7.0 + Playwright Chromium)** lên Slide 28 (thay số liệu cũ `20/20` ngày 2026-11-24):
+  - `php artisan test`: **64 test (63 passed, 1 skipped [`test_restore_rejects_symlinks_in_backup` cần quyền symlink Windows], 612 assertions, exit 0)**.
+  - `tests/contract/run.sh`: **279 bước HTTP + WebSocket (272 giống hệt, 7 khác biệt đã duyệt theo `EXPECTED_DIFF_CHECKS`, 0 ngoài dự kiến, 0 `mandatory_failures`)**, **`compare_databases.py` khớp 19/19 bảng**, cross-compat JWT (HTTP 200) + bcrypt (`True`), và **rollback PHP→FastAPI PASS** (`items`/`expiry_date`, FIFO, `profit-analysis`, `token_version`).
+  - `tests/e2e/run.sh` (web Vite + PHP `:8000` + Workerman `:8001`): **8 luồng / 19/19 kiểm tra PASS, 0 lỗi console/HTTP, exit 0**.
+  - Kiểm tra tĩnh & build: `php -l` (PHP 8.2 & 8.3.38), `python -B` AST, `node --check smoke.js`, `UI_Desktop` `npx tsc --noEmit`, `npx vite build`, `npm audit --omit=dev` (0 lỗ hổng) đều **PASS**. Giữ ghi chú trung thực rằng SMTP thật, Gemini thật và dữ liệu vận hành thật chưa chạy tích hợp.
 
 ### Slide 29 — Kịch bản Demo trực tiếp (Tình trạng sẵn sàng)
 - [ ] Xác nhận các điểm từng cản trở kịch bản demo đã được khắc phục hoàn toàn trong mã nguồn:
