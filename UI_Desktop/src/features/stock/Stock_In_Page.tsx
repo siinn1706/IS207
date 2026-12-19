@@ -7,17 +7,24 @@
  * - Modal tạo phiếu nhập kho mới (nhập nhiều sản phẩm cùng lúc)
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import Modal from '../../components/ui/Modal';
 import DatePicker from '../../components/ui/DatePicker';
 import ProductCodeInput from '../../components/ui/ProductCodeInput';
 import PasskeyModal from '../../components/ui/PasskeyModal';
 import SupplierAutocomplete from '../../components/ui/SupplierAutocomplete';
 import Icon from '../../components/ui/Icon';
-import { ProductLookupResult } from '../../app/product_lookup';
+import { ProductLookupResult, clearProductCache } from '../../app/product_lookup';
 import { ExportVoucherButtons } from '../../components/export/ExportVoucherButtons';
 import { stockInToVoucherData } from '../../utils/export/voucherConverter';
-import { apiGetStockInRecords, apiCreateStockIn, apiDeleteStockIn, StockInRecord as APIStockInRecord, Supplier } from '../../app/api_client';
+import {
+  apiGetStockInRecords,
+  apiCreateStockIn,
+  apiDeleteStockIn,
+  ApiError,
+  Supplier,
+} from '../../app/api_client';
+import { rtWSClient } from '../../services/rt_ws_client';
 import { useCompanyStore } from '../../state/company_store';
 import { showToast } from '../../utils/toast';
 
@@ -81,7 +88,23 @@ const createEmptyRow = (): ProductRow => ({
   isLookedUp: false,
 });
 
+const getLocalDateString = (date: Date = new Date()): string => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
 const formatDate = (dateString: string): string => {
+  const datePart = dateString.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
+    const [year, month, day] = datePart.split('-').map(Number);
+    return new Date(year, month - 1, day).toLocaleDateString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+  }
   const date = new Date(dateString);
   return date.toLocaleDateString('vi-VN', {
     day: '2-digit',
@@ -117,9 +140,11 @@ export default function Stock_In_Page() {
   const [showModal, setShowModal] = useState(false);
   const [products, setProducts] = useState<ProductRow[]>([createEmptyRow()]);
   const [selectedSupplier, setSelectedSupplier] = useState<Supplier | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [batchInfo, setBatchInfo] = useState({
     supplier: '',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateString(),
     note: '',
     tax_rate: 0,  // Thuế suất (%)
     payment_method: 'tiền_mặt' as 'tiền_mặt' | 'chuyển_khoản' | 'công_nợ',
@@ -134,13 +159,11 @@ export default function Stock_In_Page() {
   // Delete passkey modal
   const [showDeletePasskeyModal, setShowDeletePasskeyModal] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteRetryAfter, setDeleteRetryAfter] = useState<number | null>(null);
 
-  // Load data
-  useEffect(() => {
-    loadRecords();
-  }, []);
-
-  const loadRecords = async () => {
+  const loadRecords = useCallback(async () => {
     setLoading(true);
     try {
       const data = await apiGetStockInRecords();
@@ -156,21 +179,32 @@ export default function Stock_In_Page() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  // Load data & subscribe to realtime inventory updates
+  useEffect(() => {
+    loadRecords();
+    const handleInventoryUpdated = () => {
+      clearProductCache();
+      loadRecords();
+    };
+    rtWSClient.on('inventory:updated', handleInventoryUpdated);
+    return () => {
+      rtWSClient.off('inventory:updated', handleInventoryUpdated);
+    };
+  }, [loadRecords]);
 
   // Product row handlers
   const addProduct = () => {
-    setProducts([...products, createEmptyRow()]);
+    setProducts(prev => [...prev, createEmptyRow()]);
   };
 
   const removeProduct = (id: string) => {
-    if (products.length > 1) {
-      setProducts(products.filter(p => p.id !== id));
-    }
+    setProducts(prev => (prev.length > 1 ? prev.filter(p => p.id !== id) : prev));
   };
 
   const updateProduct = (id: string, updates: Partial<ProductRow>) => {
-    setProducts(products.map(p => p.id === id ? { ...p, ...updates } : p));
+    setProducts(prev => prev.map(p => p.id === id ? { ...p, ...updates } : p));
   };
 
   const handleProductFound = (rowId: string, product: ProductLookupResult) => {
@@ -199,40 +233,83 @@ export default function Stock_In_Page() {
   // Delete handlers
   const handleDeleteClick = (id: string) => {
     setPendingDeleteId(id);
+    setDeleteError(null);
+    setDeleteRetryAfter(null);
     setShowDeletePasskeyModal(true);
   };
   
   const handleDeleteConfirm = async (passkey: string) => {
-    if (!pendingDeleteId) return;
-    
+    if (!pendingDeleteId || isDeleting) return;
+
+    setIsDeleting(true);
+    setDeleteError(null);
+    setDeleteRetryAfter(null);
+
     try {
       await apiDeleteStockIn(pendingDeleteId, passkey);
-      setRecords(records.filter(r => r.id !== pendingDeleteId));
-      showToast.success('Đã xóa phiếu nhập kho thành công!');
-    } catch (error) {
-      console.error('Delete stock in error:', error);
-      showToast.error(error instanceof Error ? error.message : 'Không thể xóa phiếu nhập kho!');
-    } finally {
+      clearProductCache();
+      await loadRecords();
       setShowDeletePasskeyModal(false);
       setPendingDeleteId(null);
+      showToast.success('Đã hủy phiếu nhập kho thành công!');
+    } catch (error) {
+      console.error('Delete stock in error:', error);
+      const message = error instanceof Error ? error.message : 'Không thể hủy phiếu nhập kho!';
+      setDeleteError(message);
+      if (error instanceof ApiError && error.status === 429 && error.retryAfter) {
+        setDeleteRetryAfter(error.retryAfter);
+      }
+      showToast.error(message);
+    } finally {
+      setIsDeleting(false);
     }
   };
   
   const handleDeleteCancel = () => {
+    if (isDeleting) return;
     setShowDeletePasskeyModal(false);
     setPendingDeleteId(null);
+    setDeleteError(null);
+    setDeleteRetryAfter(null);
   };
 
   // Submit handler
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    
-    const validProducts = products.filter(p => 
-      p.itemName && p.itemCode && p.quantity && p.unit
+    if (isSubmittingRef.current) return;
+
+    const filledRows = products.filter(
+      p => p.itemCode.trim() || p.itemName.trim() || p.quantity.trim()
     );
-    
-    if (validProducts.length === 0) {
+
+    if (filledRows.length === 0) {
       showToast.warning('Vui lòng nhập ít nhất 1 sản phẩm!');
+      return;
+    }
+
+    const unverifiedRows = filledRows.filter(p => !p.itemId || !p.isLookedUp || !p.unit);
+    if (unverifiedRows.length > 0) {
+      showToast.warning('Vui lòng tra cứu và chọn sản phẩm hợp lệ từ danh mục (nhấn Enter hoặc nút tìm kiếm)!');
+      return;
+    }
+
+    for (const row of filledRows) {
+      const qtyStr = row.quantity.trim();
+      const qty = Number(qtyStr);
+      if (!/^\d+$/.test(qtyStr) || !Number.isInteger(qty) || qty <= 0) {
+        showToast.warning(`Số lượng của "${row.itemName || row.itemCode}" phải là số nguyên lớn hơn 0!`);
+        return;
+      }
+      const priceStr = row.price.trim();
+      const price = priceStr === '' ? 0 : Number(priceStr);
+      if (!Number.isFinite(price) || price < 0) {
+        showToast.warning(`Đơn giá nhập của "${row.itemName || row.itemCode}" không được âm!`);
+        return;
+      }
+    }
+
+    if (!Number.isFinite(batchInfo.tax_rate) || batchInfo.tax_rate < 0 || batchInfo.tax_rate > 100) {
+      showToast.warning('Thuế suất phải nằm trong khoảng 0% đến 100%!');
       return;
     }
 
@@ -246,39 +323,47 @@ export default function Stock_In_Page() {
       return;
     }
 
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+
     try {
       // Gọi API tạo phiếu nhập kho
       const newRecord = await apiCreateStockIn({
-        warehouse_code: activeWarehouse.code,  // Thêm mã kho
-        supplier: batchInfo.supplier,
+        warehouse_code: activeWarehouse.code,
+        supplier: batchInfo.supplier.trim(),
         date: batchInfo.date,
         note: batchInfo.note,
         tax_rate: batchInfo.tax_rate,
         payment_method: batchInfo.payment_method,
         payment_bank_account: batchInfo.payment_method === 'chuyển_khoản' ? batchInfo.payment_bank_account : undefined,
         payment_bank_name: batchInfo.payment_method === 'chuyển_khoản' ? batchInfo.payment_bank_name : undefined,
-        items: validProducts.map(p => ({
+        items: filledRows.map(p => ({
           item_id: p.itemId,
           item_code: p.itemCode,
           item_name: p.itemName,
-          quantity: parseInt(p.quantity),
+          quantity: parseInt(p.quantity.trim(), 10),
           unit: p.unit,
-          price: parseFloat(p.price) || 0,
+          price: p.price.trim() === '' ? 0 : parseFloat(p.price),
         })),
       });
+
+      clearProductCache();
 
       // Thêm vào danh sách local
       const convertedRecord: StockInRecord = {
         ...newRecord,
         status: newRecord.status as 'completed' | 'pending' | 'cancelled',
       };
-      setRecords([convertedRecord, ...records]);
+      setRecords(prev => [convertedRecord, ...prev]);
       setShowModal(false);
       resetForm();
       showToast.success('Nhập kho thành công!');
     } catch (error) {
       console.error('Lỗi tạo phiếu nhập:', error);
       showToast.error(error instanceof Error ? error.message : 'Không thể tạo phiếu nhập kho');
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -287,7 +372,7 @@ export default function Stock_In_Page() {
     setSelectedSupplier(null);
     setBatchInfo({
       supplier: '',
-      date: new Date().toISOString().split('T')[0],
+      date: getLocalDateString(),
       note: '',
       tax_rate: 0,
       payment_method: 'tiền_mặt',
@@ -353,6 +438,8 @@ export default function Stock_In_Page() {
           <p className="text-[13px] text-[var(--text-3)] mt-1">Quản lý các phiếu nhập kho</p>
         </div>
         <button
+          type="button"
+          data-shortcut="add"
           onClick={handleOpenModal}
           className="flex items-center gap-2 h-11 px-5 rounded-[var(--radius-lg)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity"
         >
@@ -492,18 +579,22 @@ export default function Stock_In_Page() {
                     <td className="px-4 py-3.5 text-center">
                       <div className="flex items-center justify-center gap-2">
                         <button
+                          type="button"
                           onClick={() => handleViewDetail(record)}
                           className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
                         >
                           Chi tiết
                         </button>
-                        <button
-                          onClick={() => handleDeleteClick(record.id)}
-                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
-                          title="Xóa phiếu"
-                        >
-                          <Icon name="trash" size="sm" />
-                        </button>
+                        {record.status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteClick(record.id)}
+                            className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
+                            title="Hủy phiếu"
+                          >
+                            <Icon name="trash" size="sm" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -687,7 +778,15 @@ export default function Stock_In_Page() {
                   {/* Mã hàng */}
                   <ProductCodeInput
                     value={product.itemCode}
-                    onChange={(val) => updateProduct(product.id, { itemCode: val })}
+                    onChange={(val) =>
+                      updateProduct(product.id, {
+                        itemCode: val,
+                        itemId: '',
+                        unit: '',
+                        availableStock: null,
+                        isLookedUp: false,
+                      })
+                    }
                     onProductFound={(p) => handleProductFound(product.id, p)}
                     onProductNotFound={() => handleProductNotFound(product.id)}
                     placeholder="Mã SKU"
@@ -698,7 +797,15 @@ export default function Stock_In_Page() {
                   {/* Tên hàng - Cho phép tìm kiếm */}
                   <ProductCodeInput
                     value={product.itemName}
-                    onChange={(val) => updateProduct(product.id, { itemName: val })}
+                    onChange={(val) =>
+                      updateProduct(product.id, {
+                        itemName: val,
+                        itemId: '',
+                        unit: '',
+                        availableStock: null,
+                        isLookedUp: false,
+                      })
+                    }
                     onProductFound={(p) => handleProductFound(product.id, p)}
                     onProductNotFound={() => handleProductNotFound(product.id)}
                     placeholder="Tên hàng hoá"
@@ -836,15 +943,19 @@ export default function Stock_In_Page() {
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
-                className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors"
+                disabled={isSubmitting}
+                className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors disabled:opacity-50"
               >
                 Hủy
               </button>
               <button
                 type="submit"
-                className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity"
+                disabled={isSubmitting}
+                className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Xác nhận nhập kho ({products.filter(p => p.itemCode && p.quantity).length} sản phẩm)
+                {isSubmitting
+                  ? 'Đang lưu...'
+                  : `Xác nhận nhập kho (${products.filter(p => p.itemId && p.quantity).length} sản phẩm)`}
               </button>
             </div>
           </div>
@@ -985,7 +1096,10 @@ export default function Stock_In_Page() {
         isOpen={showDeletePasskeyModal}
         onClose={handleDeleteCancel}
         onConfirm={handleDeleteConfirm}
-        title="Xác nhận xóa phiếu nhập kho"
+        loading={isDeleting}
+        error={deleteError}
+        retryAfter={deleteRetryAfter}
+        title="Xác nhận hủy phiếu nhập kho"
         message="Vui lòng nhập Passkey 6 chữ số để xác thực"
       />
     </div>

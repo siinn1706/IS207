@@ -10,6 +10,7 @@
 
 import { Item, apiGetItems } from './api_client';
 import { getSessionGeneration } from '../state/auth_store';
+import { rtWSClient } from '../services/rt_ws_client';
 
 // Interface cho kết quả tra cứu sản phẩm
 export interface ProductLookupResult {
@@ -66,6 +67,11 @@ export function clearProductCache(): void {
   productCache = null;
   cacheTimestamp = 0;
 }
+
+// Xóa cache ngay khi máy chủ phát sự kiện thay đổi tồn kho realtime
+rtWSClient.on('inventory:updated', () => {
+  clearProductCache();
+});
 
 /**
  * Tra cứu sản phẩm theo mã SKU hoặc barcode
