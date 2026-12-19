@@ -1096,3 +1096,68 @@ export async function apiGetCategoryDistribution(): Promise<CategoryDistribution
   if (!res.ok) return [];
   return res.json();
 }
+
+// =============================================================
+// FIFO PROFIT ANALYSIS API
+// =============================================================
+
+export interface ProfitAnalysisSummary {
+  total_revenue: number;
+  total_cogs: number;
+  gross_profit: number;
+  margin_percent: number;
+  fifo_inventory_value: number;
+}
+
+export interface ProfitAnalysisByItem {
+  item_id: string;
+  sku: string;
+  name: string;
+  unit: string;
+  quantity_sold: number;
+  revenue: number;
+  cogs: number;
+  profit: number;
+  margin_percent: number;
+}
+
+export interface ProfitAnalysisByWarehouse {
+  warehouse_code: string;
+  warehouse_name: string;
+  revenue: number;
+  cogs: number;
+  profit: number;
+  margin_percent: number;
+  fifo_inventory_value: number;
+}
+
+export interface ProfitAnalysisMonthly {
+  month: string;
+  revenue: number;
+  cogs: number;
+  profit: number;
+}
+
+export interface ProfitAnalysisResponse {
+  summary: ProfitAnalysisSummary;
+  by_item: ProfitAnalysisByItem[];
+  by_warehouse: ProfitAnalysisByWarehouse[];
+  monthly: ProfitAnalysisMonthly[];
+}
+
+export async function apiGetProfitAnalysis(params?: {
+  warehouse_code?: string;
+  date_from?: string;
+  date_to?: string;
+}): Promise<ProfitAnalysisResponse> {
+  const search = new URLSearchParams();
+  if (params?.warehouse_code) search.set('warehouse_code', params.warehouse_code);
+  if (params?.date_from) search.set('date_from', params.date_from);
+  if (params?.date_to) search.set('date_to', params.date_to);
+  const query = search.toString();
+  const url = `${BASE_URL}/reports/profit-analysis${query ? `?${query}` : ''}`;
+
+  const res = await apiFetch(url);
+  if (!res.ok) await throwApiError(res, 'Không thể tải báo cáo lợi nhuận FIFO');
+  return res.json();
+}

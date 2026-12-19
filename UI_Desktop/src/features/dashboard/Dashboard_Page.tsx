@@ -6,21 +6,38 @@
 
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { apiGetDashboardStats, DashboardStats } from '../../app/api_client';
+import {
+  apiGetDashboardStats,
+  apiGetProfitAnalysis,
+  DashboardStats,
+  ProfitAnalysisResponse,
+} from '../../app/api_client';
 import CustomSelect from '../../components/ui/CustomSelect';
 import Icon from '../../components/ui/Icon';
 
 export default function Dashboard_Page() {
   const navigate = useNavigate();
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [profitAnalysis, setProfitAnalysis] = useState<ProfitAnalysisResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [timeRange, setTimeRange] = useState('7days');
 
   useEffect(() => {
-    apiGetDashboardStats()
-      .then(setStats)
-      .catch((err) => console.error('Error loading dashboard stats:', err))
+    Promise.all([
+      apiGetDashboardStats().catch((err) => {
+        console.error('Error loading dashboard stats:', err);
+        return null;
+      }),
+      apiGetProfitAnalysis().catch((err) => {
+        console.error('Error loading FIFO profit summary:', err);
+        return null;
+      }),
+    ])
+      .then(([dashboardStats, fifoProfit]) => {
+        setStats(dashboardStats);
+        setProfitAnalysis(fifoProfit);
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -42,9 +59,14 @@ export default function Dashboard_Page() {
     recent_transactions: [],
   };
 
+  const fifoInventoryValue =
+    profitAnalysis ? profitAnalysis.summary.fifo_inventory_value : safeStats.total_value || 0;
+  const grossProfit = profitAnalysis?.summary.gross_profit ?? 0;
+  const grossMargin = profitAnalysis?.summary.margin_percent ?? 0;
+
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
         <div 
           onClick={() => navigate('/items')}
           className="bg-[var(--surface-1)] rounded-[var(--radius-2xl)] border border-[var(--border)] p-6 hover:border-[var(--border-hover)] cursor-pointer group"
@@ -89,17 +111,37 @@ export default function Dashboard_Page() {
         >
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-medium text-[var(--text-3)]">
-              Tổng giá trị tồn kho
+              Giá trị tồn kho (FIFO)
+            </h3>
+            <span className="w-10 h-10 flex items-center justify-center rounded-[var(--radius-md)] bg-[var(--info)]/15">
+              <Icon name="archive" size="lg" className="text-[var(--info)]" />
+            </span>
+          </div>
+          <p className="text-3xl font-bold text-[var(--info)] mb-2 truncate tabular-nums" title={`${Math.round(fifoInventoryValue).toLocaleString('vi-VN')}₫`}>
+            {Math.round(fifoInventoryValue).toLocaleString('vi-VN')}₫
+          </p>
+          <p className="text-sm text-[var(--text-3)]">
+            Định giá theo giá vốn nhập FIFO
+          </p>
+        </div>
+
+        <div 
+          onClick={() => navigate('/reports')}
+          className="bg-[var(--surface-1)] rounded-[var(--radius-2xl)] border border-[var(--border)] p-6 hover:border-[var(--border-hover)] cursor-pointer group"
+        >
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-sm font-medium text-[var(--text-3)]">
+              Lợi nhuận gộp (FIFO)
             </h3>
             <span className="w-10 h-10 flex items-center justify-center rounded-[var(--radius-md)] bg-[var(--success)]/15">
               <Icon name="dollar" size="lg" className="text-[var(--success)]" />
             </span>
           </div>
-          <p className="text-3xl font-bold text-[var(--success)] mb-2 truncate" title={`${Math.round(safeStats.total_value || 0).toLocaleString('vi-VN')}₫`}>
-            {Math.round(safeStats.total_value || 0).toLocaleString('vi-VN')}₫
+          <p className={`text-3xl font-bold mb-2 truncate tabular-nums ${grossProfit >= 0 ? 'text-[var(--success)]' : 'text-[var(--danger)]'}`} title={`${Math.round(grossProfit).toLocaleString('vi-VN')}₫`}>
+            {Math.round(grossProfit).toLocaleString('vi-VN')}₫
           </p>
           <p className="text-sm text-[var(--text-3)]">
-            Ước tính theo tồn kho hiện tại
+            Biên lợi nhuận: {grossMargin.toFixed(1)}%
           </p>
         </div>
       </div>
