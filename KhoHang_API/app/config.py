@@ -66,8 +66,8 @@ SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASS = os.getenv("SMTP_PASS", "")
 FROM_EMAIL = os.getenv("FROM_EMAIL", SMTP_USER)
 
-# Database
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data.db")
+# Database (explicit override only; defaults to DATA_DIR/data.db in database.py)
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or None
 
 # Gemini AI (optional)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")

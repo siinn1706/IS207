@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional, List, Any
 
-from pydantic import BaseModel, ConfigDict , EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from .enums import PaymentMethod, RecordStatus, InventoryStatus
 
@@ -151,12 +151,12 @@ class ItemBase(BaseModel):
     name: str
     sku: str
     unit: str
-    price: float
+    price: float = Field(..., ge=0)
     category: str
     supplier_id: Optional[int] = None
     # Thêm trường này để biết khi nào là "Hàng thiếu"
-    min_stock: int = 10  # Định mức tồn kho tối thiểu
-    purchase_price: Optional[float] = None
+    min_stock: int = Field(10, ge=0)  # Định mức tồn kho tối thiểu
+    purchase_price: Optional[float] = Field(None, ge=0)
     image_url: Optional[str] = None
     description: Optional[str] = ""
     expiry_date: Optional[str] = None
@@ -169,13 +169,13 @@ class ItemCreate(ItemBase):
 class ItemUpdate(BaseModel):
     name: Optional[str] = None
     sku: Optional[str] = None
-    quantity: Optional[int] = None
+    quantity: Optional[int] = Field(None, ge=0)
     unit: Optional[str] = None
-    price: Optional[float] = None
+    price: Optional[float] = Field(None, ge=0)
     category: Optional[str] = None
     supplier_id: Optional[int] = None
-    min_stock: Optional[int] = None
-    purchase_price: Optional[float] = None
+    min_stock: Optional[int] = Field(None, ge=0)
+    purchase_price: Optional[float] = Field(None, ge=0)
     image_url: Optional[str] = None
     description: Optional[str] = None
     expiry_date: Optional[str] = None
@@ -223,7 +223,7 @@ class CategoryDistribution(BaseModel):
 class StockTransactionBase(BaseModel):
     type: str  # 'in' | 'out'
     item_id: int
-    quantity: int
+    quantity: int = Field(..., ge=1)
     note: Optional[str] = None
     warehouse_code: Optional[str] = None
     voucher_id: Optional[str] = None
@@ -384,9 +384,9 @@ class StockInItemCreate(BaseModel):
     item_id: str
     item_code: str
     item_name: str
-    quantity: int
+    quantity: int = Field(..., ge=1)
     unit: str
-    price: float = 0
+    price: float = Field(0, ge=0)
 
 
 class StockInBatchCreate(BaseModel):
@@ -394,11 +394,11 @@ class StockInBatchCreate(BaseModel):
     supplier: str
     date: str
     note: str = ""
-    tax_rate: float = 0
+    tax_rate: float = Field(0, ge=0, le=100)
     payment_method: str = PaymentMethod.CASH.value  # tiền_mặt, chuyển_khoản, công_nợ
     payment_bank_account: str = ""  # Số TK nếu chuyển khoản
     payment_bank_name: str = ""  # Tên ngân hàng nếu chuyển khoản
-    items: List[StockInItemCreate]
+    items: List[StockInItemCreate] = Field(..., min_length=1)
 
 
 class StockInItem(BaseModel):
@@ -431,9 +431,9 @@ class StockOutItemCreate(BaseModel):
     item_id: str
     item_code: str
     item_name: str
-    quantity: int
+    quantity: int = Field(..., ge=1)
     unit: str
-    sell_price: float | None = None
+    sell_price: float | None = Field(None, ge=0)
 
 
 class StockOutBatchCreate(BaseModel):
@@ -442,11 +442,11 @@ class StockOutBatchCreate(BaseModel):
     purpose: str
     date: str
     note: str = ""
-    tax_rate: float = 0
+    tax_rate: float = Field(0, ge=0, le=100)
     payment_method: str = PaymentMethod.CASH.value  # tiền_mặt, chuyển_khoản, công_nợ
     payment_bank_account: str = ""  # Số TK nếu chuyển khoản
     payment_bank_name: str = ""  # Tên ngân hàng nếu chuyển khoản
-    items: List[StockOutItemCreate]
+    items: List[StockOutItemCreate] = Field(..., min_length=1)
 
 
 class StockOutItem(BaseModel):

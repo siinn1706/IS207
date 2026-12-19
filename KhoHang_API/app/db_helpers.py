@@ -168,7 +168,26 @@ def stock_in_record_model_to_schema(model: StockInRecordModel) -> schemas.StockI
 
 def stock_out_record_model_to_schema(model: StockOutRecordModel) -> schemas.StockOutRecord:
     """Convert StockOutRecordModel to StockOutRecord schema"""
-    items = model.items if model.items else []
+    raw_items = model.items if model.items else []
+    serialized_items = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            sell_price = item.get("sell_price")
+            if sell_price is None:
+                sell_price = item.get("price")
+            serialized_items.append(
+                schemas.StockOutItem(
+                    item_id=str(item.get("item_id", "")),
+                    item_code=str(item.get("item_code", "")),
+                    item_name=str(item.get("item_name", "")),
+                    quantity=int(item.get("quantity", 0)),
+                    unit=str(item.get("unit", "")),
+                    sell_price=float(sell_price) if sell_price is not None else None,
+                )
+            )
+        else:
+            serialized_items.append(item)
+
     return schemas.StockOutRecord(
         id=model.id,
         warehouse_code=model.warehouse_code,
@@ -177,7 +196,7 @@ def stock_out_record_model_to_schema(model: StockOutRecordModel) -> schemas.Stoc
         date=model.date,
         note=model.note or "",
         tax_rate=model.tax_rate or 0.0,
-        items=[schemas.StockOutItem(**item) if isinstance(item, dict) else item for item in items],
+        items=serialized_items,
         total_quantity=model.total_quantity or 0,
         total_amount=model.total_amount,
         created_at=model.created_at.isoformat() if isinstance(model.created_at, datetime) else model.created_at,

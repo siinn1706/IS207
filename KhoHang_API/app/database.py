@@ -9,44 +9,52 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 import sys
+from dotenv import load_dotenv
 
 from .enums import PaymentMethod, RecordStatus, TransactionType
 
+# Ensure .env is loaded before resolving DATA_DIR or DATABASE_URL regardless of import order
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+
 # --- SỬA ĐỔI QUAN TRỌNG: LƯU DB VÀO THƯ MỤC CỐ ĐỊNH ---
 def get_datadir() -> Path:
-    """Lấy đường dẫn lưu dữ liệu trong project directory (KhoHang_API/data)"""
-    # Use project directory instead of AppData for easier development
-    project_root = Path(__file__).parent.parent  # KhoHang_API folder
-    data_dir = project_root / "data"
+    """Lấy đường dẫn lưu dữ liệu (ưu tiên KHOHANG_DATA_DIR, mặc định KhoHang_API/data)."""
+    override = (os.getenv("KHOHANG_DATA_DIR") or "").strip()
+    if override:
+        data_dir = Path(override).expanduser().resolve()
+    else:
+        data_dir = BASE_DIR / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
+
 
 # Thiết lập đường dẫn file DB cố định
 DATA_DIR = get_datadir()
 DB_FILE = DATA_DIR / "data.db"
-DATABASE_URL = f"sqlite:///{DB_FILE}"
+_env_db_url = (os.getenv("DATABASE_URL") or "").strip()
+DATABASE_URL = _env_db_url if _env_db_url else f"sqlite:///{DB_FILE}"
 
 print(f"--- DATABASE PATH: {DB_FILE} ---") # In ra để bạn kiểm tra
 
 # Create engine
+_connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    echo=False 
+    connect_args=_connect_args,
+    echo=False,
 )
 
-@event.listens_for(engine, "connect")
-def _set_sqlite_pragma(dbapi_connection, connection_record):
-    """
-    dbapi_connection là connection object của DB-API (ví dụ sqlite3.Connection).
-    Thực thi PRAGMA để bật WAL và (tùy chọn) giảm độ trễ ghi.
-    """
-    cursor = dbapi_connection.cursor()
-    # Bật Write-Ahead Logging (WAL) để cho phép đọc/ghi song song
-    cursor.execute("PRAGMA journal_mode=WAL;")
-    # Tùy chọn: giảm mức đồng bộ để cải thiện hiệu năng ghi (mất mát dữ liệu trong trường hợp mất điện hiếm)
-    cursor.execute("PRAGMA synchronous=NORMAL;")
-    cursor.close()
+if DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, connection_record):
+        """Enable SQLite WAL mode, busy_timeout, and normal sync on every connection."""
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
+        cursor.execute("PRAGMA busy_timeout=5000;")
+        cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -212,8 +220,20 @@ class UserModel(Base):
     passkey_hash = Column(String, nullable=True)
     role = Column(String, default="staff")
     is_verified = Column(Boolean, default=False)
+    token_version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class UploadedFileModel(Base):
+    """Ownership registry for uploaded private files (chat_files, rt_files)."""
+    __tablename__ = "uploaded_files"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    folder = Column(String(32), nullable=False)
+    filename = Column(String(255), nullable=False)
+    owner_user_id = Column(String(36), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 class EmailOtpModel(Base):
@@ -438,11 +458,61 @@ def ensure_item_extra_columns(engine):
         print(f"[WARN] Could not migrate items columns: {e}")
 
 
+def ensure_user_token_version(engine):
+    """Ensure users.token_version column exists for session revocation."""
+    try:
+        with engine.begin() as conn:
+            existing_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(users)"))]
+            if "token_version" not in existing_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"))
+    except Exception as e:
+        print(f"[WARN] Could not migrate users.token_version column: {e}")
+
+
+def ensure_uploaded_files_table(engine):
+    """Ensure uploaded_files table and unique index exist."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS uploaded_files ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "folder VARCHAR(32) NOT NULL, "
+                "filename VARCHAR(255) NOT NULL, "
+                "owner_user_id VARCHAR(36) NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            ))
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_uploaded_files_folder_filename "
+                "ON uploaded_files(folder, filename)"
+            ))
+    except Exception as e:
+        print(f"[WARN] Could not create uploaded_files table/index: {e}")
+
+
+def ensure_report_indexes(engine):
+    """Ensure composite indexes for inventory and report queries exist."""
+    stmts = [
+        "CREATE INDEX IF NOT EXISTS idx_stock_in_wh_status_created ON stock_in_records(warehouse_code, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_stock_out_wh_status_created ON stock_out_records(warehouse_code, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_stock_out_purpose_status_date ON stock_out_records(purpose, status, date)",
+        "CREATE INDEX IF NOT EXISTS idx_stock_tx_type_ts ON stock_transactions(type, timestamp)",
+    ]
+    try:
+        with engine.begin() as conn:
+            for stmt in stmts:
+                conn.execute(text(stmt))
+    except Exception as e:
+        print(f"[WARN] Could not create report indexes: {e}")
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     ensure_stock_transaction_columns(engine)
     ensure_item_extra_columns(engine)
+    ensure_user_token_version(engine)
+    ensure_uploaded_files_table(engine)
     ensure_rt_message_unique_constraint(engine)
+    ensure_report_indexes(engine)
     print(f"Database initialized at {DATABASE_URL}")
 
 init_db()

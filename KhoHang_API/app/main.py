@@ -12,7 +12,7 @@ import asyncio
 import threading
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, status, File, UploadFile, Depends, Query, Header
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
@@ -38,6 +38,9 @@ from .inventory_service import (
     create_stock_out_record,
     cancel_stock_in_record,
     cancel_stock_out_record,
+    ensure_warehouse_exists,
+    available_stock_in_warehouse,
+    profit_analysis,
 )
 from .search_service import paginate_query, global_search
 from .security import verify_password, rate_limiter
@@ -466,17 +469,30 @@ def update_supplier(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager)
 ):
-    # Chủ kho và Trưởng kho có quyền cập nhật NCC
-    pass  # No role restriction for now - any authenticated user can update suppliers
-    
     db_supplier = db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
     if not db_supplier:
         raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
-    
+
     update_data = supplier.model_dump(exclude_unset=True)
+    old_name = db_supplier.name
+    if "name" in update_data and update_data["name"] is not None and update_data["name"] != old_name:
+        dup = db.query(SupplierModel).filter(
+            SupplierModel.name == update_data["name"],
+            SupplierModel.id != supplier_id,
+        ).first()
+        if dup:
+            raise HTTPException(status_code=400, detail="Nhà cung cấp đã tồn tại")
+
     for key, value in update_data.items():
         setattr(db_supplier, key, value)
-    
+    db_supplier.updated_at = datetime.now(timezone.utc)
+
+    if "name" in update_data and update_data["name"] is not None and update_data["name"] != old_name:
+        db.query(StockInRecordModel).filter(StockInRecordModel.supplier == old_name).update(
+            {StockInRecordModel.supplier: update_data["name"]},
+            synchronize_session=False,
+        )
+
     db.commit()
     db.refresh(db_supplier)
     return supplier_model_to_schema(db_supplier)
@@ -511,7 +527,11 @@ def get_supplier_transactions(
         raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
     
     db_stock_in_records = db.query(StockInRecordModel).filter(
-        StockInRecordModel.supplier == supplier.name
+        StockInRecordModel.supplier == supplier.name,
+        or_(
+            StockInRecordModel.status.is_(None),
+            StockInRecordModel.status != RecordStatus.CANCELLED.value,
+        ),
     ).all()
     stock_in_records = [stock_in_record_model_to_schema(r) for r in db_stock_in_records]
     
@@ -716,9 +736,16 @@ def delete_item(
     db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
     if not db_item:
         raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
-    
+
+    has_tx = db.query(StockTransactionModel).filter(StockTransactionModel.item_id == item_id).first()
+    if has_tx:
+        raise HTTPException(status_code=409, detail="Không thể xóa hàng hoá đã có lịch sử giao dịch")
+
+    old_image_url = db_item.image_url
     db.delete(db_item)
     db.commit()
+    if old_image_url:
+        _safe_unlink_item_image(db, old_image_url)
     return None
 
 
@@ -838,32 +865,43 @@ def create_transaction(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
-    # Any authenticated user can create transactions
+    if tx.voucher_id is not None and str(tx.voucher_id).strip() != "":
+        raise HTTPException(status_code=400, detail="Không được gán voucher_id thủ công cho giao dịch điều chỉnh")
+
+    warehouse_code = tx.warehouse_code.strip() if (tx.warehouse_code and tx.warehouse_code.strip()) else None
+    if warehouse_code:
+        ensure_warehouse_exists(db, warehouse_code)
+
     db_item = db.query(ItemModel).filter(ItemModel.id == tx.item_id).first()
     if not db_item:
         raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
-    
+
     current_qty = db_item.quantity or 0
     if tx.type == TransactionType.IN.value:
         new_qty = current_qty + tx.quantity
     elif tx.type == TransactionType.OUT.value:
-        if current_qty < tx.quantity:
+        available = (
+            available_stock_in_warehouse(db, db_item.id, warehouse_code, q_global=current_qty)
+            if warehouse_code
+            else current_qty
+        )
+        if available < tx.quantity:
             raise HTTPException(status_code=400, detail="Không đủ tồn kho để xuất")
         new_qty = current_qty - tx.quantity
     else:
         raise HTTPException(status_code=400, detail="Loại giao dịch phải là 'in' hoặc 'out'")
-    
+
     db_item.quantity = new_qty
     db_item.updated_at = datetime.now(timezone.utc)
-    
+
     db_tx = StockTransactionModel(
         type=tx.type,
         item_id=tx.item_id,
         quantity=tx.quantity,
         note=tx.note,
         timestamp=datetime.now(timezone.utc),
-        warehouse_code=tx.warehouse_code,
-        voucher_id=tx.voucher_id,
+        warehouse_code=warehouse_code,
+        voucher_id=None,
         actor_user_id=current_user.get("id") if current_user else None,
     )
     db.add(db_tx)
@@ -972,31 +1010,18 @@ def ai_chat_markdown(req: schemas.AIChatRequest, current_user: dict = Depends(re
 # STOCK IN
 # -------------------------------------------------
 
-def _next_stock_in_id(warehouse_code: str, date_str: str, db: Session) -> str:
-    try:
-        date_obj = datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-    except:
-        date_obj = datetime.now()
-    
-    month_year_key = date_obj.strftime("%m%y")
-    prefix = f"{warehouse_code}_PN_{month_year_key}_"
-    
-    # Tìm mã phiếu có số thứ tự lớn nhất
-    max_record = db.query(StockInRecordModel.id).filter(
-        StockInRecordModel.id.like(f"{prefix}%")
-    ).order_by(StockInRecordModel.id.desc()).first()
-    
-    if max_record:
-        # Parse số thứ tự từ id (ví dụ: WH01_PN_0124_0001 -> 1)
+def _apply_date_to_filter(query, column, date_to: Optional[str]):
+    if not date_to:
+        return query
+    trimmed = date_to.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", trimmed):
         try:
-            last_sequence = int(max_record[0].replace(prefix, ''))
-            next_sequence = last_sequence + 1
-        except (ValueError, AttributeError):
-            next_sequence = 1
-    else:
-        next_sequence = 1
-    
-    return f"{prefix}{next_sequence:04d}"
+            dt = datetime.fromisoformat(trimmed)
+            next_day = (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+            return query.filter(column < next_day)
+        except ValueError:
+            pass
+    return query.filter(column <= trimmed)
 
 
 @app.get("/stock/in", response_model=schemas.PaginatedStockInRecords | List[schemas.StockInRecord])
@@ -1014,7 +1039,12 @@ def get_stock_in_records(
 ):
     query = db.query(StockInRecordModel)
     if not include_cancelled:
-        query = query.filter(StockInRecordModel.status != RecordStatus.CANCELLED.value)
+        query = query.filter(
+            or_(
+                StockInRecordModel.status.is_(None),
+                StockInRecordModel.status != RecordStatus.CANCELLED.value,
+            )
+        )
     if q:
         pattern = _like_escape(q)
         query = query.filter(
@@ -1031,7 +1061,7 @@ def get_stock_in_records(
     if date_from:
         query = query.filter(StockInRecordModel.date >= date_from)
     if date_to:
-        query = query.filter(StockInRecordModel.date <= date_to)
+        query = _apply_date_to_filter(query, StockInRecordModel.date, date_to)
 
     query = query.order_by(StockInRecordModel.created_at.desc())
     records, total, page_val, page_size_val, paginated = paginate_query(query, page, page_size)
@@ -1060,27 +1090,21 @@ async def create_stock_in(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_auth)
 ):
-    # Any authenticated user can create stock-in records
     max_retries = 5
     for attempt in range(max_retries):
         try:
-            record_id = _next_stock_in_id(data.warehouse_code, data.date, db)
-            db_record = await create_stock_in_record(db, data, record_id, current_user)
+            db_record = await create_stock_in_record(db, data, None, current_user)
             return stock_in_record_model_to_schema(db_record)
-        except (IntegrityError, OperationalError) as e:
+        except (IntegrityError, OperationalError):
             db.rollback()
             if attempt == max_retries - 1:
-                # Lần thử cuối cùng vẫn lỗi, raise exception
                 raise HTTPException(
                     status_code=409,
                     detail=f"Không thể tạo phiếu nhập sau {max_retries} lần thử. Vui lòng thử lại."
                 )
-            # Tạm dừng với độ trễ tăng dần: 0.1s, 0.2s, 0.3s, 0.4s
-            delay = (attempt + 1) * 0.1
-            await asyncio.sleep(delay)
+            await asyncio.sleep((attempt + 1) * 0.1)
             continue
-        except Exception as e:
-            # Các lỗi khác không phải IntegrityError/OperationalError thì raise ngay
+        except Exception:
             raise
 
 
@@ -1103,33 +1127,6 @@ async def delete_stock_in(
 # STOCK OUT
 # -------------------------------------------------
 
-def _next_stock_out_id(warehouse_code: str, date_str: str, db: Session) -> str:
-    try:
-        date_obj = datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-    except:
-        date_obj = datetime.now()
-    
-    month_year_key = date_obj.strftime("%m%y")
-    prefix = f"{warehouse_code}_PX_{month_year_key}_"
-    
-    # Tìm mã phiếu có số thứ tự lớn nhất
-    max_record = db.query(StockOutRecordModel.id).filter(
-        StockOutRecordModel.id.like(f"{prefix}%")
-    ).order_by(StockOutRecordModel.id.desc()).first()
-    
-    if max_record:
-        # Parse số thứ tự từ id (ví dụ: WH01_PX_0124_0001 -> 1)
-        try:
-            last_sequence = int(max_record[0].replace(prefix, ''))
-            next_sequence = last_sequence + 1
-        except (ValueError, AttributeError):
-            next_sequence = 1
-    else:
-        next_sequence = 1
-    
-    return f"{prefix}{next_sequence:04d}"
-
-
 @app.get("/stock/out", response_model=schemas.PaginatedStockOutRecords | List[schemas.StockOutRecord])
 def get_stock_out_records(
     q: Optional[str] = Query(None, description="Tìm theo mã phiếu / ghi chú / người nhận"),
@@ -1146,7 +1143,12 @@ def get_stock_out_records(
 ):
     query = db.query(StockOutRecordModel)
     if not include_cancelled:
-        query = query.filter(StockOutRecordModel.status != RecordStatus.CANCELLED.value)
+        query = query.filter(
+            or_(
+                StockOutRecordModel.status.is_(None),
+                StockOutRecordModel.status != RecordStatus.CANCELLED.value,
+            )
+        )
     if q:
         pattern = _like_escape(q)
         query = query.filter(
@@ -1165,7 +1167,7 @@ def get_stock_out_records(
     if date_from:
         query = query.filter(StockOutRecordModel.date >= date_from)
     if date_to:
-        query = query.filter(StockOutRecordModel.date <= date_to)
+        query = _apply_date_to_filter(query, StockOutRecordModel.date, date_to)
 
     query = query.order_by(StockOutRecordModel.created_at.desc())
     records, total, page_val, page_size_val, paginated = paginate_query(query, page, page_size)
@@ -1194,27 +1196,21 @@ async def create_stock_out(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_auth)
 ):
-    # Any authenticated user can create stock-out records
     max_retries = 5
     for attempt in range(max_retries):
         try:
-            record_id = _next_stock_out_id(data.warehouse_code, data.date, db)
-            db_record = await create_stock_out_record(db, data, record_id, current_user)
+            db_record = await create_stock_out_record(db, data, None, current_user)
             return stock_out_record_model_to_schema(db_record)
-        except (IntegrityError, OperationalError) as e:
+        except (IntegrityError, OperationalError):
             db.rollback()
             if attempt == max_retries - 1:
-                # Lần thử cuối cùng vẫn lỗi, raise exception
                 raise HTTPException(
                     status_code=409,
                     detail=f"Không thể tạo phiếu xuất sau {max_retries} lần thử. Vui lòng thử lại."
                 )
-            # Tạm dừng với độ trễ tăng dần: 0.1s, 0.2s, 0.3s, 0.4s
-            delay = (attempt + 1) * 0.1
-            await asyncio.sleep(delay)
+            await asyncio.sleep((attempt + 1) * 0.1)
             continue
-        except Exception as e:
-            # Các lỗi khác không phải IntegrityError/OperationalError thì raise ngay
+        except Exception:
             raise
 
 
@@ -1239,42 +1235,62 @@ async def delete_stock_out(
 
 @app.post("/export/excel")
 def export_voucher_excel(data: VoucherExportRequest, current_user: dict = Depends(require_auth)):
+    if data.voucher_type not in ("PN", "PX"):
+        raise HTTPException(status_code=400, detail="voucher_type phải là 'PN' hoặc 'PX'")
+    if len(data.items) > 18:
+        raise HTTPException(status_code=400, detail="Template chỉ hỗ trợ tối đa 18 dòng hàng hóa")
     try:
-        if len(data.items) > 18:
-            raise HTTPException(status_code=400, detail="Template chỉ hỗ trợ tối đa 18 dòng hàng hóa")
-        
         buffer, filename = export_to_excel(data)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "export.xlsx"
         return StreamingResponse(
             buffer,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Access-Control-Expose-Headers": "Content-Disposition"
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+                "X-Content-Type-Options": "nosniff",
             }
         )
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Export Excel error: {str(e)}")
+        debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
+        raise HTTPException(
+            status_code=500,
+            detail=f"Export Excel error: {str(e)}" if debug_mode else "Export Excel error",
+        )
 
 
 @app.post("/export/pdf")
-def export_voucher_pdf(data: VoucherExportRequest, current_user: dict = Depends(require_auth)):
+def export_voucher_pdf(
+    data: VoucherExportRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
+):
+    if data.voucher_type not in ("PN", "PX"):
+        raise HTTPException(status_code=400, detail="voucher_type phải là 'PN' hoặc 'PX'")
+    if len(data.items) > 18:
+        raise HTTPException(status_code=400, detail="Template chỉ hỗ trợ tối đa 18 dòng hàng hóa")
     try:
-        if len(data.items) > 18:
-            raise HTTPException(status_code=400, detail="Template chỉ hỗ trợ tối đa 18 dòng hàng hóa")
-        
-        buffer, filename = export_to_pdf(data)
+        buffer, filename = export_to_pdf(data, db=db)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "export.pdf"
         return StreamingResponse(
             buffer,
             media_type="application/pdf",
             headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Access-Control-Expose-Headers": "Content-Disposition"
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+                "X-Content-Type-Options": "nosniff",
             }
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Export PDF error: {str(e)}")
+        debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
+        raise HTTPException(
+            status_code=500,
+            detail=f"Export PDF error: {str(e)}" if debug_mode else "Export PDF error",
+        )
 
 
 # -------------------------------------------------
@@ -1449,27 +1465,41 @@ def update_warehouse(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager_passkey)
 ):
-    # Any authenticated user can update warehouse
     db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
     if not db_warehouse:
         raise HTTPException(status_code=404, detail="Không tìm thấy kho")
-    
-    if data.code and data.code != db_warehouse.code:
+
+    old_code = db_warehouse.code
+    if data.code and data.code != old_code:
         existing = db.query(WarehouseModel).filter(
             WarehouseModel.code == data.code,
             WarehouseModel.id != warehouse_id
         ).first()
         if existing:
             raise HTTPException(status_code=400, detail=f"Mã kho '{data.code}' đã tồn tại")
-    
+
     update_data = data.model_dump(exclude_unset=True)
-    if 'managers' in update_data:
+    if 'managers' in update_data and update_data['managers'] is not None:
         update_data['managers'] = [m if isinstance(m, dict) else m.model_dump() for m in update_data['managers']]
-    
+
     for key, value in update_data.items():
         if value is not None:
             setattr(db_warehouse, key, value)
-    
+
+    if data.code and data.code != old_code:
+        db.query(StockInRecordModel).filter(StockInRecordModel.warehouse_code == old_code).update(
+            {StockInRecordModel.warehouse_code: data.code},
+            synchronize_session=False,
+        )
+        db.query(StockOutRecordModel).filter(StockOutRecordModel.warehouse_code == old_code).update(
+            {StockOutRecordModel.warehouse_code: data.code},
+            synchronize_session=False,
+        )
+        db.query(StockTransactionModel).filter(StockTransactionModel.warehouse_code == old_code).update(
+            {StockTransactionModel.warehouse_code: data.code},
+            synchronize_session=False,
+        )
+
     db_warehouse.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(db_warehouse)
@@ -1482,20 +1512,31 @@ def delete_warehouse(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin_passkey)
 ):
-    # Any authenticated user can delete warehouse
     db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
     if not db_warehouse:
         raise HTTPException(status_code=404, detail="Không tìm thấy kho")
-    
+
+    wh_code = db_warehouse.code
+    has_refs = (
+        db.query(StockInRecordModel).filter(StockInRecordModel.warehouse_code == wh_code).first()
+        or db.query(StockOutRecordModel).filter(StockOutRecordModel.warehouse_code == wh_code).first()
+        or db.query(StockTransactionModel).filter(StockTransactionModel.warehouse_code == wh_code).first()
+    )
+    if has_refs:
+        raise HTTPException(
+            status_code=409,
+            detail="Không thể xóa kho đang có phiếu nhập/xuất hoặc giao dịch liên quan",
+        )
+
     was_active = db_warehouse.is_active
     db.delete(db_warehouse)
-    
+    db.flush()
+
     if was_active:
         first_warehouse = db.query(WarehouseModel).first()
         if first_warehouse:
             first_warehouse.is_active = True
-            db.commit()
-    
+
     db.commit()
     return {"message": "Đã xóa kho"}
 
@@ -1531,10 +1572,18 @@ def get_warehouse_inventory(
     warehouse_code = warehouse.code
     
     stock_in_records = db.query(StockInRecordModel).filter(
-        StockInRecordModel.warehouse_code == warehouse_code
+        StockInRecordModel.warehouse_code == warehouse_code,
+        or_(
+            StockInRecordModel.status.is_(None),
+            StockInRecordModel.status != RecordStatus.CANCELLED.value,
+        ),
     ).all()
     stock_out_records = db.query(StockOutRecordModel).filter(
-        StockOutRecordModel.warehouse_code == warehouse_code
+        StockOutRecordModel.warehouse_code == warehouse_code,
+        or_(
+            StockOutRecordModel.status.is_(None),
+            StockOutRecordModel.status != RecordStatus.CANCELLED.value,
+        ),
     ).all()
     
     item_stats: Dict[str, schemas.WarehouseItemStatus] = {}
@@ -1655,8 +1704,18 @@ def get_inventory_by_category(db: Session = Depends(get_db), current_user: dict 
 
 @app.get("/reports/monthly-trend")
 def get_monthly_trend_report(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
-    db_stock_in_records = db.query(StockInRecordModel).all()
-    db_stock_out_records = db.query(StockOutRecordModel).all()
+    db_stock_in_records = db.query(StockInRecordModel).filter(
+        or_(
+            StockInRecordModel.status.is_(None),
+            StockInRecordModel.status != RecordStatus.CANCELLED.value,
+        )
+    ).all()
+    db_stock_out_records = db.query(StockOutRecordModel).filter(
+        or_(
+            StockOutRecordModel.status.is_(None),
+            StockOutRecordModel.status != RecordStatus.CANCELLED.value,
+        )
+    ).all()
     
     monthly_data: Dict[str, Dict[str, int]] = {}
     
@@ -1667,7 +1726,8 @@ def get_monthly_trend_report(db: Session = Depends(get_db), current_user: dict =
             if month_key not in monthly_data:
                 monthly_data[month_key] = {"import": 0, "export": 0}
             monthly_data[month_key]["import"] += db_record.total_quantity or 0
-        except: pass
+        except Exception:
+            pass
     
     for db_record in db_stock_out_records:
         try:
@@ -1676,7 +1736,8 @@ def get_monthly_trend_report(db: Session = Depends(get_db), current_user: dict =
             if month_key not in monthly_data:
                 monthly_data[month_key] = {"import": 0, "export": 0}
             monthly_data[month_key]["export"] += db_record.total_quantity or 0
-        except: pass
+        except Exception:
+            pass
     
     result = []
     month_names = ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"]
@@ -1701,14 +1762,25 @@ def get_low_stock_items(db: Session = Depends(get_db), current_user: dict = Depe
         quantity = item.quantity or 0
         min_stock = item.min_stock or 10
         if quantity < min_stock:
-            status = "danger" if quantity == 0 else "warning"
+            item_status = "danger" if quantity <= 0 else "warning"
             result.append({
                 "name": item.name,
                 "stock": quantity,
                 "min": min_stock,
-                "status": status
+                "status": item_status
             })
-    return sorted(result, key=lambda x: (x["status"] == "danger", x["stock"]))
+    return sorted(result, key=lambda x: (x["status"] != "danger", x["stock"]))
+
+
+@app.get("/reports/profit-analysis")
+def get_profit_analysis_report(
+    warehouse_code: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
+):
+    return profit_analysis(db, warehouse_code=warehouse_code, date_from=date_from, date_to=date_to)
 
 
 # -------------------------------------------------

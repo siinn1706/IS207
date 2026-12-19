@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr, Field
@@ -23,7 +24,7 @@ from .security import (
     rate_limiter,
 )
 from .email_service import send_otp_email, send_welcome_email
-from .auth_middleware import get_current_user
+from .auth_middleware import get_current_user, security as bearer_security
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -71,6 +72,12 @@ class PasskeyChangeRequestOTP(BaseModel):
 class PasskeyChangeConfirm(BaseModel):
     otp: str = Field(..., min_length=6, max_length=6)
     new_passkey: str = Field(..., min_length=4, max_length=50)
+
+
+class ChangePasswordRequest(BaseModel):
+    email: EmailStr
+    old_password: str
+    new_password: str = Field(..., min_length=6, max_length=100)
 
 
 # ============================================
@@ -589,3 +596,52 @@ def passkey_change_confirm(
     rate_limiter.reset(confirm_key)
 
     return {"message": "Passkey updated successfully"}
+
+
+# ============================================
+# CHANGE PASSWORD & LOGOUT ENDPOINTS
+# ============================================
+
+@router.post("/change-password")
+def change_password(
+    data: ChangePasswordRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Change password for the currently logged-in user and revoke active sessions."""
+    _ensure_bcrypt_limit(data.new_password, "Password")
+
+    change_key = f"change-password:{current_user['id']}"
+    _throttle(change_key, 5, 300)
+
+    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+    if not user or user.email.lower() != str(data.email).strip().lower():
+        raise HTTPException(status_code=400, detail="Email không khớp với tài khoản đang đăng nhập")
+
+    if not verify_password(data.old_password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Mật khẩu cũ không đúng")
+
+    if data.old_password == data.new_password:
+        raise HTTPException(status_code=400, detail="Mật khẩu mới phải khác mật khẩu cũ")
+
+    user.password_hash = hash_password(data.new_password)
+    user.updated_at = datetime.now(timezone.utc)
+    _bump_user_token_version(db, user.id)
+    db.commit()
+    rate_limiter.reset(change_key)
+
+    return {"message": "Password changed successfully"}
+
+
+@router.post("/logout")
+def logout(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_security),
+    db: Session = Depends(get_db),
+):
+    """Revoke active tokens for the authenticated caller by incrementing token_version."""
+    if credentials is not None:
+        current_user = get_current_user(credentials, db)
+        _bump_user_token_version(db, current_user["id"])
+        db.commit()
+
+    return {"message": "Logged out"}
