@@ -551,7 +551,8 @@ export default function Items_List_Page() {
                           <div>
                             <span className={`text-[14px] ${expired ? 'text-[var(--danger)] font-medium' : expiring ? 'text-[var(--warning)] font-medium' : 'text-[var(--text-2)]'}`}>{formatDate(item.expiry_date)}</span>
                             {daysUntilExpiry !== null && daysUntilExpiry > 0 && daysUntilExpiry <= 30 && <p className="text-[11px] text-[var(--warning)]">Còn {daysUntilExpiry} ngày</p>}
-                            {daysUntilExpiry !== null && daysUntilExpiry <= 0 && <p className="text-[11px] text-[var(--danger)]">Đã hết hạn {Math.abs(daysUntilExpiry)} ngày</p>}
+                            {daysUntilExpiry === 0 && <p className="text-[11px] text-[var(--warning)]">Hết hạn hôm nay</p>}
+                            {daysUntilExpiry !== null && daysUntilExpiry < 0 && <p className="text-[11px] text-[var(--danger)]">Đã hết hạn {Math.abs(daysUntilExpiry)} ngày</p>}
                           </div>
                         ) : <span className="text-[var(--text-3)]">—</span>}
                       </td>

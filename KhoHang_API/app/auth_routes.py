@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr, Field
 
@@ -127,14 +127,13 @@ def _issue_token(db: Session, user: UserModel) -> str:
 def _find_by_login(db: Session, username_or_email: str) -> Optional[UserModel]:
     trimmed = username_or_email.strip()
     norm_user = normalize_username(trimmed)
-    norm_email = trimmed.lower() if "@" in trimmed else trimmed
+    lower_email = trimmed.lower()
     return (
         db.query(UserModel)
         .filter(
             or_(
                 UserModel.username == norm_user,
-                UserModel.email == norm_email,
-                UserModel.email == trimmed,
+                func.lower(UserModel.email) == lower_email,
             )
         )
         .first()
@@ -161,10 +160,13 @@ def cleanup_expired_otps(db: Session, email: str, purpose: str) -> None:
     ).delete(synchronize_session=False)
 
 
-def get_valid_otp(db: Session, email: str, purpose: str) -> Optional[EmailOtpModel]:
+def get_valid_otp(db: Session, email: str, purpose: str, *, commit: bool = True) -> Optional[EmailOtpModel]:
     """Get valid (non-expired, non-consumed) OTP"""
     cleanup_expired_otps(db, email, purpose)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     now = datetime.now(timezone.utc)
     return (
         db.query(EmailOtpModel)
@@ -289,39 +291,51 @@ def register_request_otp(
         avatar_url = None
 
     email = str(data.email).strip().lower()
-
-    # Allow retrying an unverified registration with the same email
-    pending = (
-        db.query(UserModel)
-        .filter(UserModel.email == email, UserModel.is_verified == False)
-        .first()
-    )
-    by_name = db.query(UserModel).filter(UserModel.username == username).first()
-    if by_name and (not pending or by_name.id != pending.id):
-        raise HTTPException(status_code=400, detail="Username already exists")
-
-    if not pending and db.query(UserModel).filter(UserModel.email == email).first():
-        raise HTTPException(status_code=400, detail="Email already exists")
-
-    existing_otp = get_valid_otp(db, email, "register")
-    wait = _resend_wait_seconds(existing_otp)
-    if wait is not None:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Please wait {wait} seconds before requesting a new OTP",
-        )
-
-    now = datetime.now(timezone.utc)
+    # Compute bcrypt outside the write transaction so slow hashing does not hold the SQLite write lock.
     password_hash = hash_password(data.password)
     created_new_user_id: Optional[str] = None
 
     with immediate_transaction(db):
+        existing_by_email = (
+            db.query(UserModel)
+            .filter(func.lower(UserModel.email) == email)
+            .first()
+        )
+        if existing_by_email and existing_by_email.is_verified:
+            raise HTTPException(status_code=400, detail="Email already exists")
+
+        pending = existing_by_email if (existing_by_email and not existing_by_email.is_verified) else None
+        by_name = db.query(UserModel).filter(UserModel.username == username).first()
+        if by_name and (not pending or by_name.id != pending.id):
+            raise HTTPException(status_code=400, detail="Username already exists")
+
+        existing_otp = get_valid_otp(db, email, "register", commit=False)
+        wait = _resend_wait_seconds(existing_otp)
+        if wait is not None:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Please wait {wait} seconds before requesting a new OTP",
+            )
+
+        now = datetime.now(timezone.utc)
         if pending:
-            pending.username = username
-            pending.display_name = data.display_name
-            pending.avatar_url = avatar_url
-            pending.password_hash = password_hash
-            pending.updated_at = now
+            updated = (
+                db.query(UserModel)
+                .filter(UserModel.id == pending.id, UserModel.is_verified == False)
+                .update(
+                    {
+                        UserModel.username: username,
+                        UserModel.email: email,
+                        UserModel.display_name: data.display_name,
+                        UserModel.avatar_url: avatar_url,
+                        UserModel.password_hash: password_hash,
+                        UserModel.updated_at: now,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if updated != 1:
+                raise HTTPException(status_code=400, detail="Email already exists")
         else:
             created_new_user_id = str(uuid.uuid4())
             new_user = UserModel(
@@ -333,6 +347,7 @@ def register_request_otp(
                 password_hash=password_hash,
                 role="staff",
                 is_verified=False,
+                token_version=1,
                 created_at=now,
                 updated_at=now,
             )
@@ -364,17 +379,31 @@ def register_confirm(
     confirm_key = f"otp-confirm:register:{_client_ip(request)}|{email}"
     _throttle(confirm_key, 10, 600)
 
-    user = db.query(UserModel).filter(UserModel.email == email).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    if user.is_verified:
-        raise HTTPException(status_code=400, detail="Account already verified")
-
     with immediate_transaction(db):
+        user = db.query(UserModel).filter(func.lower(UserModel.email) == email).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        if user.is_verified:
+            raise HTTPException(status_code=400, detail="Account already verified")
+
         consume_otp(db, email, "register", data.otp)
-        user.is_verified = True
-        user.updated_at = datetime.now(timezone.utc)
+        affected = (
+            db.query(UserModel)
+            .filter(UserModel.id == user.id, UserModel.is_verified == False)
+            .update(
+                {
+                    UserModel.is_verified: True,
+                    UserModel.updated_at: datetime.now(timezone.utc),
+                },
+                synchronize_session=False,
+            )
+        )
+        if affected != 1:
+            raise HTTPException(status_code=400, detail="Account already verified")
+        user_id = str(user.id)
         db.flush()
+
+    user = db.query(UserModel).filter(UserModel.id == user_id).first()
     rate_limiter.reset(confirm_key)
 
     send_welcome_email(email, user.username)

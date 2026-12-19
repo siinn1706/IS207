@@ -68,91 +68,94 @@ class AuthController
         $created = Legacy::parse($otp->created_at);
         $elapsed = $created ? (microtime(true) - (float) $created->format('U.u')) : self::RESEND_SECONDS;
 
-        return $elapsed < self::RESEND_SECONDS ? (int) (self::RESEND_SECONDS - $elapsed) : null;
+        return $elapsed < self::RESEND_SECONDS ? max(1, (int) (self::RESEND_SECONDS - $elapsed)) : null;
+    }
+
+    private static function normalizeEmail(string $email): string
+    {
+        return strtolower(trim($email));
+    }
+
+    /** @return array{0: string, 1: int} [plainCode, otpRowId] */
+    private static function storeOtpInTransaction(string $email, string $purpose): array
+    {
+        $code = self::generateOtp();
+        $now = Legacy::nowDt();
+        $nowStr = Legacy::toDb($now);
+        DB::table('email_otps')
+            ->where('email', $email)
+            ->where('purpose', $purpose)
+            ->whereNull('consumed_at')
+            ->update(['consumed_at' => $nowStr]);
+
+        $otpId = (int) DB::table('email_otps')->insertGetId([
+            'email' => $email,
+            'purpose' => $purpose,
+            'code_hash' => self::hashOtp($email, $purpose, $code),
+            'expires_at' => Legacy::toDb($now->modify('+'.self::OTP_TTL_MINUTES.' minutes')),
+            'attempts_left' => 5,
+            'created_at' => $nowStr,
+        ]);
+
+        return [$code, $otpId];
     }
 
     /** @return array{0: string, 1: int} [plainCode, otpRowId] */
     private static function storeOtp(string $email, string $purpose): array
     {
-        $code = self::generateOtp();
-        $now = Legacy::nowDt();
-        $nowStr = Legacy::toDb($now);
-        $otpId = DB::transaction(function () use ($email, $purpose, $code, $now, $nowStr): int {
-            DB::table('email_otps')
-                ->where('email', $email)
-                ->where('purpose', $purpose)
-                ->whereNull('consumed_at')
-                ->update(['consumed_at' => $nowStr]);
-
-            return (int) DB::table('email_otps')->insertGetId([
-                'email' => $email,
-                'purpose' => $purpose,
-                'code_hash' => self::hashOtp($email, $purpose, $code),
-                'expires_at' => Legacy::toDb($now->modify('+'.self::OTP_TTL_MINUTES.' minutes')),
-                'attempts_left' => 5,
-                'created_at' => $nowStr,
-            ]);
-        });
-
-        return [$code, $otpId];
+        return DB::transaction(static fn () => self::storeOtpInTransaction($email, $purpose));
     }
 
-    /** Shared confirm flow: atomically verifies & consumes OTP or throws 400. */
-    private static function consumeOtp(string $email, string $purpose, string $code): void
+    /** Verify and consume an OTP inside an open write transaction; returns null on success or error message. */
+    private static function consumeOtpInTransaction(string $email, string $purpose, string $code): ?string
     {
-        $result = DB::transaction(function () use ($email, $purpose, $code): array {
-            $now = Legacy::now();
-            DB::table('email_otps')
-                ->where('email', $email)
-                ->where('purpose', $purpose)
-                ->where('expires_at', '<', $now)
-                ->delete();
+        $now = Legacy::now();
+        DB::table('email_otps')
+            ->where('email', $email)
+            ->where('purpose', $purpose)
+            ->where('expires_at', '<', $now)
+            ->delete();
 
-            $otp = DB::table('email_otps')
-                ->where('email', $email)
-                ->where('purpose', $purpose)
-                ->where('expires_at', '>', $now)
-                ->whereNull('consumed_at')
-                ->orderByDesc('created_at')
-                ->orderByDesc('id')
-                ->first();
+        $otp = DB::table('email_otps')
+            ->where('email', $email)
+            ->where('purpose', $purpose)
+            ->where('expires_at', '>', $now)
+            ->whereNull('consumed_at')
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
+            ->first();
 
-            if (! $otp) {
-                return [false, 'OTP expired or not found'];
-            }
-            if ((int) $otp->attempts_left <= 0) {
-                return [false, 'Too many failed attempts'];
-            }
-            if (! hash_equals((string) $otp->code_hash, self::hashOtp($email, $purpose, $code))) {
-                $affected = DB::table('email_otps')
-                    ->where('id', $otp->id)
-                    ->whereNull('consumed_at')
-                    ->where('attempts_left', '>', 0)
-                    ->decrement('attempts_left');
-                if ($affected !== 1) {
-                    return [false, 'Too many failed attempts'];
-                }
-                $left = (int) (DB::table('email_otps')->where('id', $otp->id)->value('attempts_left') ?? 0);
-
-                return [false, "Invalid OTP. $left attempts remaining"];
-            }
-
+        if (! $otp) {
+            return 'OTP expired or not found';
+        }
+        if ((int) $otp->attempts_left <= 0) {
+            return 'Too many failed attempts';
+        }
+        if (! hash_equals((string) $otp->code_hash, self::hashOtp($email, $purpose, $code))) {
             $affected = DB::table('email_otps')
                 ->where('id', $otp->id)
                 ->whereNull('consumed_at')
                 ->where('attempts_left', '>', 0)
-                ->where('expires_at', '>', $now)
-                ->update(['consumed_at' => $now]);
+                ->decrement('attempts_left');
             if ($affected !== 1) {
-                return [false, 'OTP expired or not found'];
+                return 'Too many failed attempts';
             }
+            $left = (int) (DB::table('email_otps')->where('id', $otp->id)->value('attempts_left') ?? 0);
 
-            return [true, null];
-        });
-
-        if (! $result[0]) {
-            Http::fail(400, (string) $result[1]);
+            return "Invalid OTP. $left attempts remaining";
         }
+
+        $affected = DB::table('email_otps')
+            ->where('id', $otp->id)
+            ->whereNull('consumed_at')
+            ->where('attempts_left', '>', 0)
+            ->where('expires_at', '>', $now)
+            ->update(['consumed_at' => $now]);
+        if ($affected !== 1) {
+            return 'OTP expired or not found';
+        }
+
+        return null;
     }
 
     private static function ensureBcryptByteLimit(string $secret, string $label = 'Password'): void
@@ -166,12 +169,11 @@ class AuthController
     {
         $trimmed = trim($usernameOrEmail);
         $normUser = self::normalizeUsername($trimmed);
-        $normEmail = str_contains($trimmed, '@') ? (Validate::normalizeEmail($trimmed) ?? $trimmed) : $trimmed;
+        $lowerEmail = strtolower($trimmed);
 
         return DB::table('users')
             ->where('username', $normUser)
-            ->orWhere('email', $normEmail)
-            ->orWhere('email', $trimmed)
+            ->orWhereRaw('LOWER(email) = ?', [$lowerEmail])
             ->first();
     }
 
@@ -218,69 +220,102 @@ class AuthController
         } else {
             $avatarUrl = null;
         }
-        // An unverified account with the same email is a previous, unfinished attempt:
-        // let the person retry instead of locking the email forever.
-        $pending = DB::table('users')->where('email', $d['email'])->where('is_verified', false)->first();
-        $byName = DB::table('users')->where('username', $username)->first();
-        if ($byName && (! $pending || $byName->id !== $pending->id)) {
-            Http::fail(400, 'Username already exists');
-        }
-        if (! $pending && DB::table('users')->where('email', $d['email'])->exists()) {
-            Http::fail(400, 'Email already exists');
-        }
-        if (($wait = self::resendWait(self::validOtp($d['email'], 'register'))) !== null) {
-            Http::fail(429, "Please wait $wait seconds before requesting a new OTP");
-        }
-        [$code, $userId, $otpId] = DB::transaction(function () use ($d, $username, $avatarUrl, $pending) {
+        $email = self::normalizeEmail($d['email']);
+        // Hash outside the IMMEDIATE write transaction so slow bcrypt does not hold the SQLite write lock.
+        $passwordHash = Passwords::hash($d['password']);
+
+        [$code, $userId, $otpId, $createdNew] = DB::transaction(function () use ($d, $email, $username, $avatarUrl, $passwordHash) {
+            $existingByEmail = DB::table('users')->whereRaw('LOWER(email) = ?', [$email])->first();
+            if ($existingByEmail && (bool) $existingByEmail->is_verified) {
+                Http::fail(400, 'Email already exists');
+            }
+            $pending = ($existingByEmail && ! $existingByEmail->is_verified) ? $existingByEmail : null;
+            $byName = DB::table('users')->where('username', $username)->first();
+            if ($byName && (! $pending || $byName->id !== $pending->id)) {
+                Http::fail(400, 'Username already exists');
+            }
+            if (($wait = self::resendWait(self::validOtp($email, 'register'))) !== null) {
+                Http::fail(429, "Please wait $wait seconds before requesting a new OTP");
+            }
+
             $now = Legacy::now();
             $fields = [
                 'username' => $username, 'display_name' => $d['display_name'], 'avatar_url' => $avatarUrl,
-                'password_hash' => Passwords::hash($d['password']), 'updated_at' => $now,
+                'password_hash' => $passwordHash, 'updated_at' => $now,
             ];
             if ($pending) {
-                DB::table('users')->where('id', $pending->id)->update($fields);
+                $updated = DB::table('users')
+                    ->where('id', $pending->id)
+                    ->where('is_verified', false)
+                    ->update($fields + ['email' => $email]);
+                if ($updated !== 1) {
+                    Http::fail(400, 'Email already exists');
+                }
                 $id = $pending->id;
+                $createdNew = false;
             } else {
                 $id = Legacy::uuid4();
                 DB::table('users')->insert($fields + [
-                    'id' => $id, 'email' => $d['email'], 'role' => 'staff', 'is_verified' => false, 'created_at' => $now,
+                    'id' => $id, 'email' => $email, 'role' => 'staff', 'is_verified' => false,
+                    'token_version' => 1, 'created_at' => $now,
                 ]);
+                $createdNew = true;
             }
-            [$code, $otpId] = self::storeOtp($d['email'], 'register');
+            [$code, $otpId] = self::storeOtpInTransaction($email, 'register');
 
-            return [$code, $id, $otpId];
+            return [$code, $id, $otpId, $createdNew];
         });
-        if (! OtpMailer::sendOtp($d['email'], $code, 'register')) {
+        if (! OtpMailer::sendOtp($email, $code, 'register')) {
             // Undo this attempt so the same email/username can register again.
-            DB::table('email_otps')->where('id', $otpId)->delete();
-            if (! $pending) {
-                DB::table('users')->where('id', $userId)->where('is_verified', false)->delete();
-            }
+            DB::transaction(function () use ($otpId, $createdNew, $userId): void {
+                DB::table('email_otps')->where('id', $otpId)->delete();
+                if ($createdNew) {
+                    DB::table('users')->where('id', $userId)->where('is_verified', false)->delete();
+                }
+            });
             Http::fail(500, 'Failed to send OTP email');
         }
 
-        return Http::json(['message' => 'OTP sent to email', 'email' => $d['email']]);
+        return Http::json(['message' => 'OTP sent to email', 'email' => $email]);
     }
 
     public function registerConfirm(Request $r)
     {
         [$d] = Validate::body($r, ['email' => 'email', 'otp' => ['str', 'min' => 6, 'max' => 6]]);
-        $confirmKey = 'otp-confirm:register:'.$r->ip().'|'.strtolower($d['email']);
+        $email = self::normalizeEmail($d['email']);
+        $confirmKey = 'otp-confirm:register:'.$r->ip().'|'.$email;
         self::throttle($confirmKey, 10, 600);
-        $user = DB::table('users')->where('email', $d['email'])->first();
-        if (! $user) {
-            Http::fail(404, 'User not found');
+
+        [$err, $user] = DB::transaction(function () use ($email, $d): array {
+            $user = DB::table('users')->whereRaw('LOWER(email) = ?', [$email])->first();
+            if (! $user) {
+                Http::fail(404, 'User not found');
+            }
+            if ($user->is_verified) {
+                Http::fail(400, 'Account already verified');
+            }
+            $otpErr = self::consumeOtpInTransaction($email, 'register', $d['otp']);
+            if ($otpErr !== null) {
+                return [$otpErr, null];
+            }
+            $affected = DB::table('users')
+                ->where('id', $user->id)
+                ->where('is_verified', false)
+                ->update([
+                    'is_verified' => true,
+                    'updated_at' => Legacy::now(),
+                ]);
+            if ($affected !== 1) {
+                Http::fail(400, 'Account already verified');
+            }
+
+            return [null, DB::table('users')->find($user->id)];
+        });
+        if ($err !== null) {
+            Http::fail(400, $err);
         }
-        if ($user->is_verified) {
-            Http::fail(400, 'Account already verified');
-        }
-        self::consumeOtp($d['email'], 'register', $d['otp']);
-        DB::table('users')->where('id', $user->id)->where('is_verified', false)->update([
-            'is_verified' => true,
-            'updated_at' => Legacy::now(),
-        ]);
         RateLimiter::clear($confirmKey);
-        $welcomeEmail = $d['email'];
+        $welcomeEmail = $email;
         $welcomeUser = $user->username;
         app()->terminating(static function () use ($welcomeEmail, $welcomeUser): void {
             OtpMailer::sendWelcome($welcomeEmail, $welcomeUser);
@@ -386,17 +421,28 @@ class AuthController
         self::ensureBcryptByteLimit($d['new_password'], 'Password');
         $confirmKey = 'otp-confirm:reset:'.$r->ip().'|'.strtolower($identifier);
         self::throttle($confirmKey, 10, 600);
-        $user = self::findByLogin($identifier);
-        if (! $user || ! $user->is_verified) {
-            Http::fail(400, 'OTP expired or not found');
+        $newHash = Passwords::hash($d['new_password']);
+        [$err, $userId] = DB::transaction(function () use ($identifier, $d, $newHash): array {
+            $user = self::findByLogin($identifier);
+            if (! $user || ! $user->is_verified) {
+                Http::fail(400, 'OTP expired or not found');
+            }
+            $otpErr = self::consumeOtpInTransaction($user->email, 'reset_password', $d['otp']);
+            if ($otpErr !== null) {
+                return [$otpErr, null];
+            }
+            DB::table('users')->where('id', $user->id)->update([
+                'password_hash' => $newHash,
+                'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
+                'updated_at' => Legacy::now(),
+            ]);
+
+            return [null, (string) $user->id];
+        });
+        if ($err !== null) {
+            Http::fail(400, $err);
         }
-        self::consumeOtp($user->email, 'reset_password', $d['otp']);
-        DB::table('users')->where('id', $user->id)->update([
-            'password_hash' => Passwords::hash($d['new_password']),
-            'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
-            'updated_at' => Legacy::now(),
-        ]);
-        Realtime::kickUser((string) $user->id);
+        Realtime::kickUser((string) $userId);
         RateLimiter::clear($confirmKey);
 
         return Http::json(['message' => 'Password reset successfully']);
@@ -482,12 +528,26 @@ class AuthController
         self::ensureBcryptByteLimit($d['new_passkey'], 'Passkey');
         $confirmKey = 'otp-confirm:passkey:'.$cu['id'];
         self::throttle($confirmKey, 10, 600);
-        $user = DB::table('users')->find($cu['id']);
-        if (! $user) {
-            Http::fail(404, 'User not found');
+        $passkeyHash = Passwords::hash($d['new_passkey']);
+        $err = DB::transaction(function () use ($cu, $d, $passkeyHash): ?string {
+            $user = DB::table('users')->find($cu['id']);
+            if (! $user) {
+                Http::fail(404, 'User not found');
+            }
+            $otpErr = self::consumeOtpInTransaction($user->email, 'change_passkey', $d['otp']);
+            if ($otpErr !== null) {
+                return $otpErr;
+            }
+            DB::table('users')->where('id', $user->id)->update([
+                'passkey_hash' => $passkeyHash,
+                'updated_at' => Legacy::now(),
+            ]);
+
+            return null;
+        });
+        if ($err !== null) {
+            Http::fail(400, $err);
         }
-        self::consumeOtp($user->email, 'change_passkey', $d['otp']);
-        DB::table('users')->where('id', $user->id)->update(['passkey_hash' => Passwords::hash($d['new_passkey']), 'updated_at' => Legacy::now()]);
         RateLimiter::clear($confirmKey);
 
         return Http::json(['message' => 'Passkey updated successfully']);
