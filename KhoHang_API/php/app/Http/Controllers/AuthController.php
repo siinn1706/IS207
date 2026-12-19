@@ -176,7 +176,11 @@ class AuthController
 
     private static function token(object $user): string
     {
-        return Jwt::encode(['sub' => $user->id, 'username' => $user->username]);
+        return Jwt::encode([
+            'sub' => $user->id,
+            'username' => $user->username,
+            'tv' => isset($user->token_version) ? (int) $user->token_version : 1,
+        ]);
     }
 
     private static function throttle(string $key, int $max, int $decay): void
@@ -386,7 +390,11 @@ class AuthController
             Http::fail(400, 'OTP expired or not found');
         }
         self::consumeOtp($user->email, 'reset_password', $d['otp']);
-        DB::table('users')->where('id', $user->id)->update(['password_hash' => Passwords::hash($d['new_password']), 'updated_at' => Legacy::now()]);
+        DB::table('users')->where('id', $user->id)->update([
+            'password_hash' => Passwords::hash($d['new_password']),
+            'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
+            'updated_at' => Legacy::now(),
+        ]);
         RateLimiter::clear($confirmKey);
 
         return Http::json(['message' => 'Password reset successfully']);
@@ -414,15 +422,26 @@ class AuthController
         if ($d['old_password'] === $d['new_password']) {
             Http::fail(400, 'Mật khẩu mới phải khác mật khẩu cũ');
         }
-        DB::table('users')->where('id', $user->id)->update(['password_hash' => Passwords::hash($d['new_password']), 'updated_at' => Legacy::now()]);
+        DB::table('users')->where('id', $user->id)->update([
+            'password_hash' => Passwords::hash($d['new_password']),
+            'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
+            'updated_at' => Legacy::now(),
+        ]);
         RateLimiter::clear('change-password:'.$cu['id']);
 
         return Http::json(['message' => 'Password changed successfully']);
     }
 
-    /** Client calls this on sign-out. Tokens are stateless JWTs, so there is nothing to revoke. */
-    public function logout()
+    /** Revokes active tokens for the caller by incrementing users.token_version. */
+    public function logout(Request $r)
     {
+        if (Auth::bearer($r) !== null) {
+            $cu = Auth::user($r);
+            DB::table('users')->where('id', $cu['id'])->update([
+                'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
+            ]);
+        }
+
         return Http::json(['message' => 'Logged out']);
     }
 

@@ -42,6 +42,10 @@ class Auth
         if (! $user->is_verified) {
             Http::fail(403, 'Account not verified');
         }
+        $tokenVersion = isset($user->token_version) ? (int) $user->token_version : 1;
+        if (! isset($payload['tv']) || ! is_numeric($payload['tv']) || (int) $payload['tv'] !== $tokenVersion) {
+            Http::fail(401, 'Token has been revoked', ['WWW-Authenticate' => 'Bearer']);
+        }
         $u = ['id' => $user->id, 'username' => $user->username, 'email' => $user->email, 'role' => $user->role];
         $request->attributes->set('khohang.user', $u);
 

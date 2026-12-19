@@ -6,9 +6,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PHPDIR="$(cd "$HERE/../.." && pwd)"; ROOT="$(cd "$PHPDIR/../.." && pwd)"
 PY="${PY:-python3}"; WORK="${1:-$(mktemp -d)}"
-rm -rf "$WORK/data" "$WORK/shots"; mkdir -p "$WORK/data" "$WORK/shots"
+rm -rf "$WORK/data" "$WORK/shots" "$WORK/cache"; mkdir -p "$WORK/data" "$WORK/shots" "$WORK/cache"
 "$PY" "$PHPDIR/tests/contract/seed_fixture.py" "$WORK/data/data.db" >/dev/null
-export KHOHANG_DATA_DIR="$WORK/data" JWT_SECRET=e2e-secret CACHE_STORE=array APP_DEBUG=false
+export KHOHANG_DATA_DIR="$WORK/data" JWT_SECRET="e2e-test-jwt-secret-key-32bytes-minimum" CACHE_STORE=file CACHE_PATH="$WORK/cache" APP_DEBUG=false
 pids=(); cleanup() { for p in "${pids[@]}"; do
   # Git Bash: kill only stops the MSYS wrapper, so stop the whole Windows process tree (npx -> node vite).
   if [ -r "/proc/$p/winpid" ]; then taskkill //PID "$(cat "/proc/$p/winpid")" //T //F >/dev/null 2>&1 || true; fi

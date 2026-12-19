@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS users (
 	passkey_hash VARCHAR, 
 	role VARCHAR, 
 	is_verified BOOLEAN, 
+	token_version INTEGER NOT NULL DEFAULT 1, 
 	created_at DATETIME, 
 	updated_at DATETIME, 
 	PRIMARY KEY (id)
