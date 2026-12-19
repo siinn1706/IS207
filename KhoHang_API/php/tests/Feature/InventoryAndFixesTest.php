@@ -8,6 +8,7 @@ use App\Support\Jwt;
 use App\Support\Legacy;
 use App\Support\Passwords;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\IOFactory;
@@ -474,5 +475,156 @@ class InventoryAndFixesTest extends TestCase
 
         $this->expectException(\InvalidArgumentException::class);
         NumberToWordsVi::amount(NAN);
+    }
+
+    public function test_warehouse_and_supplier_reject_blank_or_null_identifiers_and_cascade_trimmed_values(): void
+    {
+        $pk = $this->h + ['X-Passkey' => '246810'];
+
+        $this->postJson('/warehouses', ['name' => '   ', 'code' => 'K9'], $this->h)->assertStatus(400);
+        $this->postJson('/warehouses', ['name' => 'Kho 9', 'code' => '   '], $this->h)->assertStatus(400);
+        $this->putJson('/warehouses/1', ['name' => null], $pk)->assertStatus(400);
+        $this->putJson('/warehouses/1', ['code' => null], $pk)->assertStatus(400);
+        $this->putJson('/warehouses/1', ['code' => '   '], $pk)->assertStatus(400);
+
+        $this->postJson('/suppliers', ['name' => '   '], $this->h)->assertStatus(400);
+        $supId = (int) $this->postJson('/suppliers', ['name' => '  NCC A  '], $this->h)
+            ->assertOk()
+            ->assertJsonPath('name', 'NCC A')
+            ->json('id');
+        $this->putJson("/suppliers/{$supId}", ['name' => null], $this->h)->assertStatus(400);
+        $this->putJson("/suppliers/{$supId}", ['name' => '  '], $this->h)->assertStatus(400);
+
+        $this->stockIn(3, 100);
+        $this->putJson('/warehouses/1', ['code' => '  K1-TRIM  ', 'name' => '  Kho Mot  '], $pk)
+            ->assertOk()
+            ->assertJsonPath('code', 'K1-TRIM')
+            ->assertJsonPath('name', 'Kho Mot');
+
+        $this->assertSame('K1-TRIM', DB::table('warehouses')->where('id', 1)->value('code'));
+        $this->assertSame('K1-TRIM', DB::table('stock_in_records')->value('warehouse_code'));
+        $this->assertSame('K1-TRIM', DB::table('stock_transactions')->value('warehouse_code'));
+    }
+
+    public function test_non_sale_stock_out_omits_price_override_notes_and_enforces_batch_item_limit(): void
+    {
+        $now = Legacy::now();
+        DB::table('items')->insert([
+            ['id' => 2, 'name' => 'Bút', 'sku' => 'BB', 'unit' => 'cây', 'price' => 5000.0, 'category' => 'VPP', 'min_stock' => 5, 'quantity' => 5, 'created_at' => $now, 'updated_at' => $now],
+            ['id' => 3, 'name' => 'Chuột', 'sku' => 'MS', 'unit' => 'cái', 'price' => 150000.0, 'category' => 'TB', 'min_stock' => 5, 'quantity' => 5, 'created_at' => $now, 'updated_at' => $now],
+        ]);
+        $this->stockIn(5, 100);
+
+        $nonSale = $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1',
+            'recipient' => 'Kho 2',
+            'purpose' => 'Chuyển kho',
+            'date' => '2026-03-02',
+            'items' => [
+                ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 1, 'unit' => 'ram'],
+                ['item_id' => '2', 'item_code' => 'BB', 'item_name' => 'Bút', 'quantity' => 1, 'unit' => 'cây'],
+                ['item_id' => '3', 'item_code' => 'MS', 'item_name' => 'Chuột', 'quantity' => 1, 'unit' => 'cái'],
+            ],
+        ], $this->h)->assertCreated();
+        $this->assertSame('', (string) $nonSale->json('note'));
+
+        $saleVariant = $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1',
+            'recipient' => 'Khách A',
+            'purpose' => '  BÁN   HÀNG  ',
+            'date' => '2026-03-03',
+            'items' => [
+                ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 1, 'unit' => 'ram', 'sell_price' => 100],
+            ],
+        ], $this->h)->assertCreated();
+        $this->assertSame('Bán hàng', $saleVariant->json('purpose'));
+        $this->assertStringContainsString('[SECURITY ALERT]', (string) $saleVariant->json('note'));
+
+        $tooManyIn = array_fill(0, 201, ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 1, 'unit' => 'ram', 'price' => 10]);
+        $this->postJson('/stock/in', ['warehouse_code' => 'K1', 'supplier' => 'NCC', 'date' => '2026-03-04', 'items' => $tooManyIn], $this->h)
+            ->assertStatus(422)
+            ->assertJsonPath('detail.0.type', 'too_long');
+
+        $tooManyOut = array_fill(0, 201, ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 1, 'unit' => 'ram']);
+        $this->postJson('/stock/out', ['warehouse_code' => 'K1', 'recipient' => 'KH', 'purpose' => 'Nội bộ', 'date' => '2026-03-04', 'items' => $tooManyOut], $this->h)
+            ->assertStatus(422)
+            ->assertJsonPath('detail.0.type', 'too_long');
+    }
+
+    public function test_warehouse_inventory_includes_manual_transactions_and_preserves_zero_min_stock(): void
+    {
+        // Keep seeded item 1 above its min_stock so low-stock checks strictly isolate the new min_stock=0 item
+        DB::table('items')->where('id', 1)->update(['quantity' => 50]);
+
+        $itemId = (int) $this->postJson('/items', [
+            'name' => 'Hàng không đặt mức tối thiểu',
+            'sku' => 'ZERO-MIN',
+            'unit' => 'cái',
+            'price' => 50000,
+            'category' => 'Khác',
+            'min_stock' => 0,
+        ], $this->h)->assertOk()->assertJsonPath('min_stock', 0)->json('id');
+
+        $this->getJson('/items?low_stock=true', $this->h)->assertOk()->assertExactJson([]);
+        $this->getJson('/items/alerts', $this->h)->assertOk()->assertExactJson([]);
+        $this->getJson('/reports/low-stock-items', $this->h)->assertOk()->assertExactJson([]);
+        $this->getJson('/dashboard/stats', $this->h)->assertOk()->assertJsonPath('low_stock_count', 0);
+
+        $this->postJson('/stock/transactions', [
+            'type' => 'in',
+            'item_id' => $itemId,
+            'quantity' => 4,
+            'warehouse_code' => 'K1',
+            'note' => 'Manual adjustment',
+        ], $this->h)->assertOk();
+
+        $inv = $this->getJson('/warehouses/1/inventory', $this->h)->assertOk();
+        $inv->assertJsonPath("available_by_item.{$itemId}", 4);
+        $row = collect($inv->json('items'))->firstWhere('item_id', (string) $itemId);
+        $this->assertNotNull($row);
+        $this->assertSame(4, $row['total_in']);
+        $this->assertSame(4, $row['current_stock']);
+        $this->assertSame(4, $row['available_stock']);
+        $this->assertSame(0, $row['min_stock']);
+        $this->assertSame('normal', $row['status']);
+    }
+
+    public function test_company_logo_over_10mb_returns_413_and_export_over_18_items_returns_400(): void
+    {
+        $tmp = tempnam(sys_get_temp_dir(), 'kh_big_logo_');
+        $this->assertIsString($tmp);
+        try {
+            $fh = fopen($tmp, 'wb');
+            $this->assertNotFalse($fh);
+            ftruncate($fh, 10 * 1024 * 1024 + 16);
+            fclose($fh);
+            $bigFile = new UploadedFile($tmp, 'big.png', 'image/png', null, true);
+            $this->post('/company/upload-logo', ['file' => $bigFile], $this->h)->assertStatus(413);
+        } finally {
+            @unlink($tmp);
+        }
+
+        $items19 = [];
+        for ($i = 1; $i <= 19; $i++) {
+            $items19[] = [
+                'sku' => "SKU-$i",
+                'name' => "Item $i",
+                'unit' => 'cái',
+                'qty_doc' => 1,
+                'qty_actual' => 1,
+                'unit_price' => 1000,
+            ];
+        }
+        $payload = [
+            'voucher_type' => 'PN',
+            'voucher_no' => 'K1_PN_0326_0099',
+            'voucher_date' => '2026-03-01',
+            'partner_name' => 'NCC A',
+            'warehouse_code' => 'K1',
+            'items' => $items19,
+        ];
+        $expected = ['detail' => 'Template chỉ hỗ trợ tối đa 18 dòng hàng hóa'];
+        $this->postJson('/export/excel', $payload, $this->h)->assertStatus(400)->assertExactJson($expected);
+        $this->postJson('/export/pdf', $payload, $this->h)->assertStatus(400)->assertExactJson($expected);
     }
 }

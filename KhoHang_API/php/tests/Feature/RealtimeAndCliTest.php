@@ -637,4 +637,126 @@ class RealtimeAndCliTest extends TestCase
             self::removeDir($work);
         }
     }
+
+    public function test_ws_evicts_revoked_sessions_validates_scalar_fields_and_scrubs_recalled_attachments_and_pins(): void
+    {
+        $server = new RtServer;
+        $convId = 'conv-rt-security';
+        $this->seedConversation($convId, ['u1', 'u2']);
+
+        // 1. Revoked token_version evicts active WS on onMessage with raw 4401 close frame
+        $s1 = $this->connectUser($server, 'u1', 'alice', 1);
+        DB::table('users')->where('id', 'u1')->update(['token_version' => 2]);
+        $server->onMessage($s1['conn'], json_encode(['type' => 'client:hello', 'data' => ['reqId' => 'r-revoked']]));
+        $this->assertTrue($s1['state']->closed);
+        $this->assertTrue(
+            collect($s1['state']->sent)->contains(static fn ($f) => $f['raw'] && $f['data'] === "\x88\x02".pack('n', 4401))
+        );
+
+        // 2. Unverified account is evicted during batched heartbeat()
+        $s2 = $this->connectUser($server, 'u2', 'bob', 1);
+        DB::table('users')->where('id', 'u2')->update(['is_verified' => 0]);
+        $hb = new \ReflectionMethod(RtServer::class, 'heartbeat');
+        $hb->setAccessible(true);
+        $hb->invoke($server);
+        $this->assertTrue($s2['state']->closed);
+        $this->assertTrue(
+            collect($s2['state']->sent)->contains(static fn ($f) => $f['raw'] && $f['data'] === "\x88\x02".pack('n', 4401))
+        );
+        DB::table('users')->where('id', 'u2')->update(['is_verified' => 1]);
+
+        // 3. Reconnect u1 with tv=2 and verify scalar validation preserves reqId
+        $s1Fresh = $this->connectUser($server, 'u1', 'alice', 2);
+        $server->onMessage($s1Fresh['conn'], json_encode([
+            'type' => 'msg:send', 'reqId' => 'req-bad-content',
+            'data' => ['conversationId' => $convId, 'clientMessageId' => 'cm-1', 'content' => ['bad']],
+        ]));
+        $server->onMessage($s1Fresh['conn'], json_encode([
+            'type' => 'msg:send', 'reqId' => 'req-bad-reply',
+            'data' => ['conversationId' => $convId, 'clientMessageId' => 'cm-2', 'content' => 'hi', 'replyToId' => ''],
+        ]));
+        $server->onMessage($s1Fresh['conn'], json_encode([
+            'type' => 'msg:edit', 'reqId' => 'req-bad-edit',
+            'data' => ['conversationId' => $convId, 'messageId' => 'm1', 'content' => ['bad']],
+        ]));
+        $server->onMessage($s1Fresh['conn'], json_encode([
+            'type' => 'msg:react', 'reqId' => 'req-bad-react',
+            'data' => ['conversationId' => $convId, 'messageId' => 'm1', 'emoji' => 123],
+        ]));
+        $frames = collect($this->decodedFrames($s1Fresh['state']))->keyBy('reqId');
+        $this->assertSame('INVALID_REQUEST', $frames['req-bad-content']['data']['code'] ?? null);
+        $this->assertSame('INVALID_REQUEST', $frames['req-bad-reply']['data']['code'] ?? null);
+        $this->assertSame('INVALID_REQUEST', $frames['req-bad-edit']['data']['code'] ?? null);
+        $this->assertSame('INVALID_REQUEST', $frames['req-bad-react']['data']['code'] ?? null);
+
+        // 4. Recall clears attachments_json, content_type, pins, uploaded_files, disk file, and blocks re-pin
+        $fileName = '11111111-2222-4333-8444-555555555555.txt';
+        $rtDir = config('khohang.uploads_dir').'/rt_files';
+        @mkdir($rtDir, 0775, true);
+        $diskPath = "$rtDir/$fileName";
+        file_put_contents($diskPath, 'secret attachment body');
+        $attUrl = "/uploads/rt_files/$fileName";
+
+        try {
+            DB::table('uploaded_files')->insert([
+                'folder' => 'rt_files',
+                'filename' => $fileName,
+                'owner_user_id' => 'u1',
+                'created_at' => Legacy::now(),
+            ]);
+
+            $s1Fresh['state']->sent = [];
+            $server->onMessage($s1Fresh['conn'], json_encode([
+                'type' => 'msg:send', 'reqId' => 'req-send-att',
+                'data' => [
+                    'conversationId' => $convId,
+                    'clientMessageId' => 'cm-att-1',
+                    'content' => 'File đính kèm',
+                    'contentType' => 'file',
+                    'attachments' => [['file_id' => 'f1', 'url' => $attUrl, 'name' => 'doc.txt', 'size' => 22, 'mime_type' => 'text/plain']],
+                ],
+            ]));
+            $ack = collect($this->decodedFrames($s1Fresh['state']))->firstWhere('type', 'msg:ack');
+            $this->assertNotNull($ack);
+            $msgId = (string) $ack['data']['serverMessageId'];
+
+            $server->onMessage($s1Fresh['conn'], json_encode([
+                'type' => 'msg:pin', 'reqId' => 'req-pin-1',
+                'data' => ['conversationId' => $convId, 'messageId' => $msgId],
+            ]));
+            $this->assertSame(1, DB::table('rt_pinned_messages')->where('message_id', $msgId)->count());
+
+            $s1Fresh['state']->sent = [];
+            $server->onMessage($s1Fresh['conn'], json_encode([
+                'type' => 'msg:delete', 'reqId' => 'req-del-1',
+                'data' => ['conversationId' => $convId, 'messageId' => $msgId, 'deleteForEveryone' => true],
+            ]));
+
+            $row = DB::table('rt_messages')->find($msgId);
+            $this->assertNull($row->attachments_json);
+            $this->assertSame('text', $row->content_type);
+            $this->assertSame(0, DB::table('rt_pinned_messages')->where('message_id', $msgId)->count());
+            $this->assertSame(0, DB::table('uploaded_files')->where('folder', 'rt_files')->where('filename', $fileName)->count());
+            $this->assertFileDoesNotExist($diskPath);
+
+            $delFrame = collect($this->decodedFrames($s1Fresh['state']))->firstWhere('type', 'msg:delete');
+            $this->assertNotNull($delFrame);
+            $this->assertNull($delFrame['data']['message']['attachments']);
+            $this->assertSame('text', $delFrame['data']['message']['contentType']);
+
+            // Re-pinning soft-deleted message fails via both WS and REST
+            $s1Fresh['state']->sent = [];
+            $server->onMessage($s1Fresh['conn'], json_encode([
+                'type' => 'msg:pin', 'reqId' => 'req-repin',
+                'data' => ['conversationId' => $convId, 'messageId' => $msgId],
+            ]));
+            $repinErr = collect($this->decodedFrames($s1Fresh['state']))->firstWhere('reqId', 'req-repin');
+            $this->assertSame('NOT_FOUND', $repinErr['data']['code'] ?? null);
+
+            $u1Token = ['Authorization' => 'Bearer '.Jwt::encode(['sub' => 'u1', 'username' => 'alice', 'tv' => 2])];
+            $this->postJson("/rt/conversations/{$convId}/pin/{$msgId}", [], $u1Token)->assertStatus(404);
+        } finally {
+            @unlink($diskPath);
+        }
+    }
 }

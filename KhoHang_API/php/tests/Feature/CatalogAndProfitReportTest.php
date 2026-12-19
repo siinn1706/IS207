@@ -249,4 +249,59 @@ class CatalogAndProfitReportTest extends TestCase
         $this->assertEquals(0.0, $res->json('summary.gross_profit'));
         $this->assertEquals(600000.0, $res->json('summary.fifo_inventory_value'));
     }
+
+    public function test_profit_analysis_caps_fifo_inventory_value_when_admin_reduces_item_quantity(): void
+    {
+        $itemId = (int) $this->postJson('/items', [
+            'name' => 'Màn hình 24 inch', 'sku' => 'MON-24', 'unit' => 'cái',
+            'price' => 3000000, 'purchase_price' => 100000, 'category' => 'Thiết bị',
+        ], $this->adminHeaders)->assertOk()->json('id');
+
+        $inK1 = (string) $this->postJson('/stock/in', [
+            'warehouse_code' => 'K1', 'supplier' => 'NCC A', 'date' => '2026-03-01',
+            'items' => [[
+                'item_id' => (string) $itemId, 'item_code' => 'MON-24', 'item_name' => 'Màn hình 24 inch',
+                'quantity' => 10, 'unit' => 'cái', 'price' => 100000,
+            ]],
+        ], $this->adminHeaders)->assertCreated()->json('id');
+
+        $inK2 = (string) $this->postJson('/stock/in', [
+            'warehouse_code' => 'K2', 'supplier' => 'NCC B', 'date' => '2026-03-05',
+            'items' => [[
+                'item_id' => (string) $itemId, 'item_code' => 'MON-24', 'item_name' => 'Màn hình 24 inch',
+                'quantity' => 5, 'unit' => 'cái', 'price' => 140000,
+            ]],
+        ], $this->adminHeaders)->assertCreated()->json('id');
+
+        // Ensure deterministic strictly newer created_at on K2 receipt
+        DB::table('stock_in_records')->where('id', $inK1)->update(['created_at' => '2026-03-01 08:00:00.000000']);
+        DB::table('stock_in_records')->where('id', $inK2)->update(['created_at' => '2026-03-05 08:00:00.000000']);
+
+        // Admin writes down physical quantity from 15 to 4 -> newest 4 units in K2 @ 140,000 = 560,000
+        $this->putJson("/items/{$itemId}", ['quantity' => 4], $this->adminHeaders)->assertOk();
+
+        $all = $this->getJson('/reports/profit-analysis', $this->adminHeaders)->assertOk();
+        $this->assertEquals(560000.0, $all->json('summary.fifo_inventory_value'));
+        $byWh = collect($all->json('by_warehouse'))->keyBy('warehouse_code');
+        $this->assertEquals(0.0, $byWh['K1']['fifo_inventory_value']);
+        $this->assertEquals(560000.0, $byWh['K2']['fifo_inventory_value']);
+
+        // Filtered warehouse_code queries match unfiltered per-warehouse valuation 1:1
+        $k2Only = $this->getJson('/reports/profit-analysis?warehouse_code=K2', $this->adminHeaders)->assertOk();
+        $this->assertEquals(560000.0, $k2Only->json('summary.fifo_inventory_value'));
+        $k1Only = $this->getJson('/reports/profit-analysis?warehouse_code=K1', $this->adminHeaders)->assertOk();
+        $this->assertEquals(0.0, $k1Only->json('summary.fifo_inventory_value'));
+
+        // Manual outbound write-off of remaining 4 units in K2 drives FIFO valuation to 0
+        $this->postJson('/stock/transactions', [
+            'type' => 'out',
+            'item_id' => $itemId,
+            'quantity' => 4,
+            'warehouse_code' => 'K2',
+            'note' => 'Write-off',
+        ], $this->adminHeaders)->assertOk();
+
+        $zeroAll = $this->getJson('/reports/profit-analysis', $this->adminHeaders)->assertOk();
+        $this->assertEquals(0.0, $zeroAll->json('summary.fifo_inventory_value'));
+    }
 }

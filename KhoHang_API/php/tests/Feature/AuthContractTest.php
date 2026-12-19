@@ -426,4 +426,138 @@ class AuthContractTest extends TestCase
             ->assertJsonCount(1, 'users')
             ->assertJsonPath('users.0.username', 'admin');
     }
+
+    public function test_password_request_otp_returns_generic_200_during_resend_cooldown(): void
+    {
+        config([
+            'khohang.smtp.user' => 'smtp@example.com',
+            'khohang.smtp.pass' => 'smtp-pass',
+            'khohang.smtp.from' => 'smtp@example.com',
+        ]);
+        $mailer = \Mockery::mock();
+        $mailer->shouldReceive('html')->once();
+        Mail::shouldReceive('purge')->once()->with('khohang_smtp');
+        Mail::shouldReceive('mailer')->once()->with('khohang_smtp')->andReturn($mailer);
+
+        $expected = ['message' => 'If the account exists, an OTP has been sent to the registered email'];
+        $this->postJson('/auth/password/request-otp', ['username_or_email' => 'admin'])->assertOk()->assertExactJson($expected);
+        $this->postJson('/auth/password/request-otp', ['username_or_email' => 'admin'])->assertOk()->assertExactJson($expected);
+        $this->postJson('/auth/password/request-otp', ['username_or_email' => 'nonexistent_user'])->assertOk()->assertExactJson($expected);
+        $this->postJson('/auth/password/request-otp', ['username_or_email' => 'nonexistent_user'])->assertOk()->assertExactJson($expected);
+    }
+
+    public function test_patch_users_me_returns_verification_and_passkey_flags_and_normalizes_role(): void
+    {
+        DB::table('users')->where('id', 'u2')->update(['role' => ' STAFF ']);
+
+        $this->patchJson('/users/me', ['display_name' => 'Admin Updated'], $this->token('u1'))
+            ->assertOk()
+            ->assertJsonPath('user.is_verified', true)
+            ->assertJsonPath('user.has_passkey', true)
+            ->assertJsonPath('user.role', 'admin');
+
+        $this->patchJson('/users/me', ['display_name' => 'Staff Updated'], $this->token('u2'))
+            ->assertOk()
+            ->assertJsonPath('user.is_verified', true)
+            ->assertJsonPath('user.has_passkey', false)
+            ->assertJsonPath('user.role', 'staff');
+    }
+
+    public function test_legacy_whitespace_admin_demotion_respects_sole_admin_guard_and_revokes_token_version(): void
+    {
+        $now = Legacy::now();
+        DB::table('users')->insert([
+            'id' => 'u-legacy-admin',
+            'username' => 'legacyadmin',
+            'email' => 'legacyadmin@example.com',
+            'display_name' => 'Legacy Admin',
+            'password_hash' => Passwords::hash('secret123'),
+            'passkey_hash' => null,
+            'role' => ' ADMIN ',
+            'is_verified' => 1,
+            'token_version' => 1,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+
+        $legacyToken = $this->token('u-legacy-admin', 1);
+        $this->getJson('/auth/me', $legacyToken)->assertOk()->assertJsonPath('role', 'admin');
+
+        $this->patchJson('/users/u-legacy-admin/role', ['role' => 'staff'], $this->token('u1') + ['X-Passkey' => '246810'])
+            ->assertOk()
+            ->assertJsonPath('user.role', 'staff');
+
+        $this->assertSame(2, (int) DB::table('users')->where('id', 'u-legacy-admin')->value('token_version'));
+        $this->getJson('/auth/me', $legacyToken)->assertStatus(401);
+
+        // Sole remaining admin stored with uppercase/whitespace cannot be demoted
+        DB::table('users')->where('id', 'u1')->update(['role' => ' ADMIN ']);
+        $this->patchJson('/users/u1/role', ['role' => 'manager'], $this->token('u1') + ['X-Passkey' => '246810'])
+            ->assertStatus(400)
+            ->assertExactJson(['detail' => 'Không thể hạ quyền admin duy nhất cuối cùng']);
+    }
+
+    public function test_user_search_and_rt_lookup_enforce_verified_status_redact_roles_and_fold_vietnamese_unicode(): void
+    {
+        $now = Legacy::now();
+        DB::table('users')->insert([
+            [
+                'id' => 'u-vn-ok',
+                'username' => 'danganh',
+                'email' => 'danganh@example.com',
+                'display_name' => 'Đặng Nguyễn Ánh',
+                'password_hash' => Passwords::hash('secret123'),
+                'passkey_hash' => null,
+                'role' => 'manager',
+                'is_verified' => 1,
+                'token_version' => 1,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+            [
+                'id' => 'u-vn-pending',
+                'username' => 'dangcho',
+                'email' => 'dangcho@example.com',
+                'display_name' => 'Đặng Chờ',
+                'password_hash' => Passwords::hash('secret123'),
+                'passkey_hash' => null,
+                'role' => 'staff',
+                'is_verified' => 0,
+                'token_version' => 1,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+        ]);
+
+        // Staff search folds Vietnamese diacritics, excludes unverified users, and redacts role/is_verified
+        $staffRes1 = $this->getJson('/users?search='.urlencode('đặng'), $this->token('u2'))->assertOk();
+        $staffRes1->assertJsonCount(1, 'users')->assertJsonPath('users.0.id', 'u-vn-ok');
+        $this->assertArrayNotHasKey('role', $staffRes1->json('users.0'));
+        $this->assertArrayNotHasKey('is_verified', $staffRes1->json('users.0'));
+
+        $this->getJson('/users?search='.urlencode('NGUYỄN'), $this->token('u2'))
+            ->assertOk()
+            ->assertJsonCount(1, 'users')
+            ->assertJsonPath('users.0.id', 'u-vn-ok');
+
+        // Admin combined all=true&search= retains role & is_verified
+        $this->getJson('/users?all=true&search='.urlencode('đặng'), $this->token('u1'))
+            ->assertOk()
+            ->assertJsonCount(1, 'users')
+            ->assertJsonPath('users.0.role', 'manager')
+            ->assertJsonPath('users.0.is_verified', true);
+
+        // Unverified account is hidden from RT lookup and direct conversation creation
+        $this->getJson('/rt/users/lookup?email=dangcho@example.com', $this->token('u2'))->assertStatus(404);
+        $this->postJson('/rt/conversations/direct', ['email' => 'dangcho@example.com'], $this->token('u2'))->assertStatus(404);
+    }
+
+    public function test_user_preferences_first_login_creation_is_idempotent(): void
+    {
+        $h = $this->token('u2');
+        $this->getJson('/user/preferences', $h)->assertOk()->assertJsonPath('accent_id', 'blue');
+        $this->getJson('/user/preferences', $h)->assertOk()->assertJsonPath('accent_id', 'blue');
+        $this->putJson('/user/preferences', ['accent_id' => 'emerald'], $h)->assertOk()->assertJsonPath('accent_id', 'emerald');
+        $this->assertSame(1, DB::table('user_preferences')->where('user_id', 'u2')->count());
+    }
 }
