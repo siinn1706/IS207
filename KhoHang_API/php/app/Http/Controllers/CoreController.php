@@ -403,9 +403,8 @@ class CoreController
         if (! in_array($d['voucher_type'], ['PN', 'PX'], true)) {
             Http::fail(400, "voucher_type phải là 'PN' hoặc 'PX'");
         }
-        // FastAPI wrapped the 400 inside `except Exception` and re-raised it as 500.
         if (count($d['items']) > 18) {
-            Http::fail(500, 'Export Excel error: 400: Template chỉ hỗ trợ tối đa 18 dòng hàng hóa');
+            Http::fail(400, 'Template chỉ hỗ trợ tối đa 18 dòng hàng hóa');
         }
         try {
             [$content, $filename] = ExportService::excel($d);
@@ -425,7 +424,7 @@ class CoreController
             Http::fail(400, "voucher_type phải là 'PN' hoặc 'PX'");
         }
         if (count($d['items']) > 18) {
-            Http::fail(500, 'Export PDF error: 400: Template chỉ hỗ trợ tối đa 18 dòng hàng hóa');
+            Http::fail(400, 'Template chỉ hỗ trợ tối đa 18 dòng hàng hóa');
         }
         try {
             [$content, $filename] = ExportService::pdf($d);

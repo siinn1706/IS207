@@ -12,7 +12,7 @@ from typing import Optional, List, Dict, Tuple, Any
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_, text
+from sqlalchemy import case, func, or_, text
 
 from . import schemas
 from .database import (
@@ -21,6 +21,7 @@ from .database import (
     StockInRecordModel,
     StockOutRecordModel,
     WarehouseModel,
+    immediate_transaction,
 )
 from .enums import TransactionType, RecordStatus, PaymentMethod
 from .rt_chat_ws import manager
@@ -330,30 +331,81 @@ def _sum_layer_qty(layers: Dict[str, Dict[str, Any]]) -> int:
     return sum(int(layer.get("qty", 0) or 0) for layer in layers.values())
 
 
-def _other_warehouses_remaining(
-    db: Session,
-    item_id: int,
-    exclude_warehouse: str,
-    lines_by_warehouse: Dict[str, Dict[str, List[tuple]]],
-) -> int:
-    rows = (
+def manual_net_by_warehouse(db: Session, item_id: Optional[int] = None) -> Dict[str, Dict[int, int]]:
+    """Net manual warehouse-scoped adjustments (voucher_id IS NULL): sum(in) - sum(out)."""
+    q = db.query(
+        StockTransactionModel.warehouse_code,
+        StockTransactionModel.item_id,
+        func.sum(
+            case(
+                (StockTransactionModel.type == TransactionType.IN.value, StockTransactionModel.quantity),
+                (StockTransactionModel.type == TransactionType.OUT.value, -StockTransactionModel.quantity),
+                else_=0,
+            )
+        ),
+    ).filter(
+        StockTransactionModel.voucher_id.is_(None),
+        StockTransactionModel.warehouse_code.isnot(None),
+        StockTransactionModel.warehouse_code != "",
+    )
+    if item_id is not None:
+        q = q.filter(StockTransactionModel.item_id == item_id)
+    out: Dict[str, Dict[int, int]] = {}
+    for wh_code, iid, net_val in q.group_by(StockTransactionModel.warehouse_code, StockTransactionModel.item_id).all():
+        out.setdefault(str(wh_code), {})[int(iid)] = int(net_val or 0)
+    return out
+
+
+def all_allocated_warehouse_codes(db: Session) -> List[str]:
+    """All warehouse codes holding non-cancelled stock-in vouchers or manual warehouse adjustments."""
+    voucher_rows = (
         db.query(StockInRecordModel.warehouse_code)
         .filter(
             or_(
                 StockInRecordModel.status.is_(None),
                 StockInRecordModel.status != RecordStatus.CANCELLED.value,
             ),
-            StockInRecordModel.warehouse_code != exclude_warehouse,
         )
         .distinct()
         .all()
     )
+    manual_rows = (
+        db.query(StockTransactionModel.warehouse_code)
+        .filter(
+            StockTransactionModel.voucher_id.is_(None),
+            StockTransactionModel.warehouse_code.isnot(None),
+            StockTransactionModel.warehouse_code != "",
+        )
+        .distinct()
+        .all()
+    )
+    seen = []
+    seen_set = set()
+    for (code,) in list(voucher_rows) + list(manual_rows):
+        code_str = str(code or "")
+        if code_str and code_str not in seen_set:
+            seen_set.add(code_str)
+            seen.append(code_str)
+    return seen
+
+
+def _other_warehouses_remaining(
+    db: Session,
+    item_id: int,
+    exclude_warehouse: str,
+    lines_by_warehouse: Dict[str, Dict[str, List[tuple]]],
+    manual_net: Dict[str, Dict[int, int]],
+    all_wh_codes: Optional[List[str]] = None,
+) -> int:
+    codes = all_wh_codes if all_wh_codes is not None else all_allocated_warehouse_codes(db)
     total_other = 0
-    for (wh_code,) in rows:
-        code_str = str(wh_code)
+    for code_str in codes:
+        if not code_str or code_str == exclude_warehouse:
+            continue
         if code_str not in lines_by_warehouse:
             lines_by_warehouse[code_str] = fifo_lines(db, code_str)
-        total_other += _sum_layer_qty(fifo_layers(db, item_id, code_str, lines_by_warehouse[code_str]))
+        r_voucher = _sum_layer_qty(fifo_layers(db, item_id, code_str, lines_by_warehouse[code_str]))
+        total_other += max(0, r_voucher + manual_net.get(code_str, {}).get(item_id, 0))
     return total_other
 
 
@@ -364,12 +416,15 @@ def available_stock_in_warehouse(
     q_global: Optional[int] = None,
     current_layers: Optional[Dict[str, Dict[str, Any]]] = None,
     lines_by_warehouse: Optional[Dict[str, Dict[str, List[tuple]]]] = None,
+    manual_net: Optional[Dict[str, Dict[int, int]]] = None,
+    all_wh_codes: Optional[List[str]] = None,
 ) -> int:
     """
-    Leak-free per-warehouse availability compatible with unallocated opening stock:
-      R_w = sum remainingQty(fifo_layers(item_id, w))
-      U   = max(0, Q_global - sum_{w'} R_{w'})
-      A_w = min(R_w + U, max(0, Q_global))
+    Leak-free per-warehouse availability compatible with unallocated opening stock
+    and warehouse-scoped manual adjustments (voucher_id IS NULL):
+      R'_w = max(0, sum remainingQty(fifo_layers(item_id, w)) + manualIn_w - manualOut_w)
+      U    = max(0, Q_global - sum_{w'} R'_{w'})
+      A_w  = min(R'_w + U, max(0, Q_global))
     """
     if q_global is None:
         item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
@@ -380,9 +435,11 @@ def available_stock_in_warehouse(
         if warehouse_code not in lines_by_warehouse:
             lines_by_warehouse[warehouse_code] = fifo_lines(db, warehouse_code)
         current_layers = fifo_layers(db, item_id, warehouse_code, lines_by_warehouse[warehouse_code])
+    if manual_net is None:
+        manual_net = manual_net_by_warehouse(db, item_id)
 
-    r_w = _sum_layer_qty(current_layers)
-    r_other = _other_warehouses_remaining(db, item_id, warehouse_code, lines_by_warehouse)
+    r_w = max(0, _sum_layer_qty(current_layers) + manual_net.get(warehouse_code, {}).get(item_id, 0))
+    r_other = _other_warehouses_remaining(db, item_id, warehouse_code, lines_by_warehouse, manual_net, all_wh_codes)
     unallocated = max(0, q_global - (r_w + r_other))
     return min(r_w + unallocated, max(0, q_global))
 
@@ -419,7 +476,8 @@ async def create_stock_in_record(
     now = datetime.now(timezone.utc)
     actor_id = current_user.get("id") if current_user else None
     items_payload = []
-    try:
+
+    with immediate_transaction(db):
         ensure_warehouse_exists(db, data.warehouse_code)
         if not record_id:
             record_id = next_voucher_id(db, "stock_in_records", "PN", data.warehouse_code, data.date)
@@ -466,13 +524,11 @@ async def create_stock_in_record(
             created_at=now,
         )
         db.add(record)
-        db.commit()
-        db.refresh(record)
-        await manager.broadcast_system_event("inventory:updated", {"type": "stock_in", "record_id": record_id})
-        return record
-    except Exception:
-        db.rollback()
-        raise
+        db.flush()
+        created_record_id = str(record.id)
+
+    await manager.broadcast_system_event("inventory:updated", {"type": "stock_in", "record_id": created_record_id})
+    return record
 
 
 async def create_stock_out_record(
@@ -492,7 +548,7 @@ async def create_stock_out_record(
     items_payload = []
     price_audit_notes = []
 
-    try:
+    with immediate_transaction(db):
         ensure_warehouse_exists(db, data.warehouse_code)
         if not record_id:
             record_id = next_voucher_id(db, "stock_out_records", "PX", data.warehouse_code, data.date)
@@ -596,13 +652,11 @@ async def create_stock_out_record(
             created_at=now,
         )
         db.add(record)
-        db.commit()
-        db.refresh(record)
-        await manager.broadcast_system_event("inventory:updated", {"type": "stock_out", "record_id": record_id})
-        return record
-    except Exception:
-        db.rollback()
-        raise
+        db.flush()
+        created_record_id = str(record.id)
+
+    await manager.broadcast_system_event("inventory:updated", {"type": "stock_out", "record_id": created_record_id})
+    return record
 
 
 # =============================================================
@@ -619,9 +673,19 @@ async def cancel_stock_in_record(
         return record
 
     now = datetime.now(timezone.utc)
-    try:
-        raw_items = record.items or []
-        wh_code = str(record.warehouse_code)
+    rec_id = str(record.id)
+    did_cancel = False
+    tx_count = 0
+
+    with immediate_transaction(db):
+        fresh = db.query(StockInRecordModel).filter(StockInRecordModel.id == rec_id).first()
+        if not fresh:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phiếu nhập kho")
+        if str(fresh.status or "") == RecordStatus.CANCELLED.value:
+            return fresh
+
+        raw_items = fresh.items or []
+        wh_code = str(fresh.warehouse_code)
         lines_by_warehouse = {wh_code: fifo_lines(db, wh_code)}
         layers_cache: Dict[int, Dict[str, Dict[str, Any]]] = {}
         aggregated: Dict[int, Dict[str, Any]] = {}
@@ -643,13 +707,13 @@ async def cancel_stock_in_record(
             if item_id not in layers_cache:
                 layers_cache[item_id] = fifo_layers(db, item_id, wh_code, lines_by_warehouse[wh_code])
 
-            layer_key = f"{record.id}#{raw_idx}"
+            layer_key = f"{fresh.id}#{raw_idx}"
             remaining = int((layers_cache[item_id].get(layer_key) or {}).get("qty", 0))
             if remaining < qty:
                 raise HTTPException(
                     status_code=409,
                     detail=(
-                        f"Không thể hủy phiếu nhập {record.id}: lô hàng '{item_name}' "
+                        f"Không thể hủy phiếu nhập {fresh.id}: lô hàng '{item_name}' "
                         f"đã được tiêu thụ FIFO (còn {remaining}/{qty})"
                     ),
                 )
@@ -679,7 +743,7 @@ async def cancel_stock_in_record(
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        f"Không đủ tồn kho để hủy phiếu nhập {record.id} cho hàng '{entry['name']}': "
+                        f"Không đủ tồn kho để hủy phiếu nhập {fresh.id} cho hàng '{entry['name']}': "
                         f"hiện có {available}, cần trừ {entry['total_qty']}. "
                         f"Tồn kho có thể đã bị thay đổi bởi phiếu khác."
                     ),
@@ -687,62 +751,55 @@ async def cancel_stock_in_record(
 
         cancelled_by = actor_user_id or "system"
         audit_entry = f"[CANCELLED by {cancelled_by} at {now.isoformat()}]"
-        new_note = f"{str(record.note or '').strip()}\n{audit_entry}".strip()
+        new_note = f"{str(fresh.note or '').strip()}\n{audit_entry}".strip()
 
-        # Acquire atomic cancel lock before mutating stock or ledger rows.
         res = db.execute(
             text(
                 "UPDATE stock_in_records SET status = :st, note = :note "
                 "WHERE id = :id AND (status IS NULL OR status != :st)"
             ),
-            {"st": RecordStatus.CANCELLED.value, "note": new_note, "id": record.id},
+            {"st": RecordStatus.CANCELLED.value, "note": new_note, "id": rec_id},
         )
-        if res.rowcount != 1:
-            db.rollback()
-            refreshed = db.query(StockInRecordModel).filter(StockInRecordModel.id == record.id).first()
-            return refreshed or record
+        if res.rowcount == 1:
+            did_cancel = True
+            for item_id in sorted(aggregated.keys()):
+                entry = aggregated[item_id]
+                db_item = entry["db_item"]
+                db_item.quantity = int(db_item.quantity or 0) - entry["total_qty"]  # type: ignore
+                db_item.updated_at = now  # type: ignore
 
-        tx_count = 0
-        for item_id in sorted(aggregated.keys()):
-            entry = aggregated[item_id]
-            db_item = entry["db_item"]
-            db_item.quantity = int(db_item.quantity or 0) - entry["total_qty"]  # type: ignore
-            db_item.updated_at = now  # type: ignore
-
-            for qty, price_per_unit in entry["lines"]:
-                total_cost = price_per_unit * qty
-                transaction_note = (
-                    f"Cancel stock-in {record.id} | "
-                    f"Original cost: {price_per_unit:.2f}/unit × {qty} = {total_cost:.2f}"
-                )
-                db.add(
-                    StockTransactionModel(
-                        type=TransactionType.OUT.value,
-                        item_id=item_id,
-                        quantity=qty,
-                        note=transaction_note,
-                        timestamp=now,
-                        warehouse_code=record.warehouse_code,
-                        voucher_id=record.id,
-                        actor_user_id=actor_user_id,
+                for qty, price_per_unit in entry["lines"]:
+                    total_cost = price_per_unit * qty
+                    transaction_note = (
+                        f"Cancel stock-in {rec_id} | "
+                        f"Original cost: {price_per_unit:.2f}/unit × {qty} = {total_cost:.2f}"
                     )
-                )
-                tx_count += 1
+                    db.add(
+                        StockTransactionModel(
+                            type=TransactionType.OUT.value,
+                            item_id=item_id,
+                            quantity=qty,
+                            note=transaction_note,
+                            timestamp=now,
+                            warehouse_code=wh_code,
+                            voucher_id=rec_id,
+                            actor_user_id=actor_user_id,
+                        )
+                    )
+                    tx_count += 1
+        db.flush()
 
-        db.commit()
-        db.refresh(record)
+    if did_cancel:
         await manager.broadcast_system_event(
             "inventory:updated",
             {
                 "type": "cancel_stock_in",
-                "record_id": record.id,
+                "record_id": rec_id,
                 "total_items_removed": tx_count,
             },
         )
-        return record
-    except Exception:
-        db.rollback()
-        raise
+    refreshed = db.query(StockInRecordModel).filter(StockInRecordModel.id == rec_id).first()
+    return refreshed or record
 
 
 async def cancel_stock_out_record(
@@ -755,10 +812,21 @@ async def cancel_stock_out_record(
         return record
 
     now = datetime.now(timezone.utc)
-    try:
+    rec_id = str(record.id)
+    did_cancel = False
+    tx_count = 0
+
+    with immediate_transaction(db):
+        fresh = db.query(StockOutRecordModel).filter(StockOutRecordModel.id == rec_id).first()
+        if not fresh:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phiếu xuất kho")
+        if str(fresh.status or "") == RecordStatus.CANCELLED.value:
+            return fresh
+
+        wh_code = str(fresh.warehouse_code)
         aggregated: Dict[int, Dict[str, Any]] = {}
         sorted_items = sorted(
-            record.items or [],
+            fresh.items or [],
             key=lambda x: str(_get_attr(x, "item_id") or _get_attr(x, "item_code") or ""),
         )
         for item in sorted_items:
@@ -802,61 +870,55 @@ async def cancel_stock_out_record(
 
         cancelled_by = actor_user_id or "system"
         audit_entry = f"[CANCELLED by {cancelled_by} at {now.isoformat()}]"
-        new_note = f"{str(record.note or '').strip()}\n{audit_entry}".strip()
+        new_note = f"{str(fresh.note or '').strip()}\n{audit_entry}".strip()
 
         res = db.execute(
             text(
                 "UPDATE stock_out_records SET status = :st, note = :note "
                 "WHERE id = :id AND (status IS NULL OR status != :st)"
             ),
-            {"st": RecordStatus.CANCELLED.value, "note": new_note, "id": record.id},
+            {"st": RecordStatus.CANCELLED.value, "note": new_note, "id": rec_id},
         )
-        if res.rowcount != 1:
-            db.rollback()
-            refreshed = db.query(StockOutRecordModel).filter(StockOutRecordModel.id == record.id).first()
-            return refreshed or record
+        if res.rowcount == 1:
+            did_cancel = True
+            for item_id in sorted(aggregated.keys()):
+                entry = aggregated[item_id]
+                db_item = entry["db_item"]
+                db_item.quantity = int(db_item.quantity or 0) + entry["total_qty"]  # type: ignore
+                db_item.updated_at = now  # type: ignore
 
-        tx_count = 0
-        for item_id in sorted(aggregated.keys()):
-            entry = aggregated[item_id]
-            db_item = entry["db_item"]
-            db_item.quantity = int(db_item.quantity or 0) + entry["total_qty"]  # type: ignore
-            db_item.updated_at = now  # type: ignore
-
-            for qty, cost_per_unit in entry["lines"]:
-                total_cost = cost_per_unit * qty
-                transaction_note = (
-                    f"Restock from cancelled stock-out {record.id} | "
-                    f"Original COGS: {cost_per_unit:.2f}/unit × {qty} = {total_cost:.2f}"
-                )
-                db.add(
-                    StockTransactionModel(
-                        type=TransactionType.IN.value,
-                        item_id=item_id,
-                        quantity=qty,
-                        note=transaction_note,
-                        timestamp=now,
-                        warehouse_code=record.warehouse_code,
-                        voucher_id=record.id,
-                        actor_user_id=actor_user_id,
+                for qty, cost_per_unit in entry["lines"]:
+                    total_cost = cost_per_unit * qty
+                    transaction_note = (
+                        f"Restock from cancelled stock-out {rec_id} | "
+                        f"Original COGS: {cost_per_unit:.2f}/unit × {qty} = {total_cost:.2f}"
                     )
-                )
-                tx_count += 1
+                    db.add(
+                        StockTransactionModel(
+                            type=TransactionType.IN.value,
+                            item_id=item_id,
+                            quantity=qty,
+                            note=transaction_note,
+                            timestamp=now,
+                            warehouse_code=wh_code,
+                            voucher_id=rec_id,
+                            actor_user_id=actor_user_id,
+                        )
+                    )
+                    tx_count += 1
+        db.flush()
 
-        db.commit()
-        db.refresh(record)
+    if did_cancel:
         await manager.broadcast_system_event(
             "inventory:updated",
             {
                 "type": "cancel_stock_out",
-                "record_id": record.id,
+                "record_id": rec_id,
                 "total_items_restored": tx_count,
             },
         )
-        return record
-    except Exception:
-        db.rollback()
-        raise
+    refreshed = db.query(StockOutRecordModel).filter(StockOutRecordModel.id == rec_id).first()
+    return refreshed or record
 
 
 # =============================================================

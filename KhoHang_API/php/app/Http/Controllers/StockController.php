@@ -196,16 +196,22 @@ class StockController
             Http::fail(400, 'File tải lên không hợp lệ');
         }
         $size = (int) $file->getSize();
-        if ($size <= 0 || $size > 10 * 1024 * 1024) {
-            Http::fail(400, 'Kích thước file vượt quá 10MB');
+        if ($size <= 0) {
+            Http::fail(400, 'File rỗng');
+        }
+        if ($size > 10 * 1024 * 1024) {
+            Http::fail(413, 'Kích thước file vượt quá 10MB');
         }
         $realPath = $file->getRealPath();
         if (! is_string($realPath) || ! is_file($realPath)) {
             Http::fail(400, 'File tải lên không hợp lệ');
         }
         $contents = (string) file_get_contents($realPath);
+        if (strlen($contents) === 0) {
+            Http::fail(400, 'File rỗng');
+        }
         if (strlen($contents) > 10 * 1024 * 1024) {
-            Http::fail(400, 'Kích thước file vượt quá 10MB');
+            Http::fail(413, 'Kích thước file vượt quá 10MB');
         }
         $info = @getimagesizefromstring($contents);
         if (! $info) {
@@ -425,10 +431,10 @@ class StockController
             Http::fail(404, 'Không tìm thấy kho');
         }
         $stats = [];
-        $blank = fn ($it, int $min) => [
-            'item_id' => (string) $it['item_id'], 'item_code' => (string) $it['item_code'], 'item_name' => (string) $it['item_name'],
-            'unit' => (string) $it['unit'], 'total_in' => 0, 'total_out' => 0, 'current_stock' => 0,
-            'damaged' => 0, 'missing' => 0, 'min_stock' => $min, 'status' => 'normal',
+        $blank = static fn (string $itemId, string $code, string $name, string $unit, int $min): array => [
+            'item_id' => $itemId, 'item_code' => $code, 'item_name' => $name,
+            'unit' => $unit, 'total_in' => 0, 'total_out' => 0, 'current_stock' => 0,
+            'available_stock' => 0, 'damaged' => 0, 'missing' => 0, 'min_stock' => $min, 'status' => 'normal',
         ];
         $inLines = [];
         foreach (DB::table('stock_in_records')
@@ -444,28 +450,82 @@ class StockController
             ->get(['items']) as $rec) {
             array_push($outLines, ...(Legacy::json($rec->items) ?: []));
         }
-        // One query for every item's min_stock across both stock-in and stock-out lines.
-        $ids = array_values(array_unique(array_map(fn ($it) => (int) $it['item_id'], array_merge($inLines, $outLines))));
-        $minStock = $ids ? DB::table('items')->whereIn('id', $ids)->pluck('min_stock', 'id')->all() : [];
+        $manualTxs = DB::table('stock_transactions')
+            ->where('warehouse_code', $w->code)
+            ->whereNull('voucher_id')
+            ->orderBy('id')
+            ->get(['item_id', 'type', 'quantity']);
+
+        $itemsById = DB::table('items')
+            ->get(['id', 'sku', 'name', 'unit', 'quantity', 'min_stock'])
+            ->keyBy('id')
+            ->all();
+
+        $resolveMin = static function (int $itemId) use ($itemsById): int {
+            $row = $itemsById[$itemId] ?? null;
+
+            return ($row && $row->min_stock !== null) ? (int) $row->min_stock : 10;
+        };
+
         foreach ($inLines as $it) {
             $key = (string) $it['item_id'];
             if (! isset($stats[$key])) {
-                $itemId = (int) $key;
-                $stats[$key] = $blank($it, (int) (($minStock[$itemId] ?? null) ?: 10));
+                $stats[$key] = $blank($key, (string) $it['item_code'], (string) $it['item_name'], (string) $it['unit'], $resolveMin((int) $key));
             }
             $stats[$key]['total_in'] += (int) $it['quantity'];
         }
         foreach ($outLines as $it) {
             $key = (string) $it['item_id'];
             if (! isset($stats[$key])) {
-                $itemId = (int) $key;
-                $stats[$key] = $blank($it, (int) (($minStock[$itemId] ?? null) ?: 10));
+                $stats[$key] = $blank($key, (string) $it['item_code'], (string) $it['item_name'], (string) $it['unit'], $resolveMin((int) $key));
             }
             $stats[$key]['total_out'] += (int) $it['quantity'];
         }
+        foreach ($manualTxs as $tx) {
+            $itemIdInt = (int) $tx->item_id;
+            $key = (string) $itemIdInt;
+            if (! isset($stats[$key])) {
+                $row = $itemsById[$itemIdInt] ?? null;
+                $stats[$key] = $blank(
+                    $key,
+                    $row ? (string) $row->sku : $key,
+                    $row ? (string) $row->name : $key,
+                    $row ? (string) $row->unit : '',
+                    $resolveMin($itemIdInt)
+                );
+            }
+            if ($tx->type === 'in') {
+                $stats[$key]['total_in'] += (int) $tx->quantity;
+            } elseif ($tx->type === 'out') {
+                $stats[$key]['total_out'] += (int) $tx->quantity;
+            }
+        }
+
+        $allWhCodes = InventoryService::allAllocatedWarehouseCodes();
+        $linesByWarehouse = [];
+        $manualNet = InventoryService::manualNetByWarehouse();
+        $availableByItem = [];
+
+        foreach ($itemsById as $itemIdInt => $itemRow) {
+            $qGlobal = (int) ($itemRow->quantity ?: 0);
+            $key = (string) $itemIdInt;
+            if ($qGlobal > 0 || isset($stats[$key])) {
+                $availableByItem[$key] = InventoryService::availableStockInWarehouse(
+                    (int) $itemIdInt,
+                    (string) $w->code,
+                    $qGlobal,
+                    null,
+                    $linesByWarehouse,
+                    $manualNet,
+                    $allWhCodes
+                );
+            }
+        }
+
         $c = ['in' => 0, 'low' => 0, 'out' => 0, 'missing' => 0, 'qty' => 0, 'total_missing' => 0];
-        foreach ($stats as &$s) {
-            $s['current_stock'] = $s['total_in'] - $s['total_out'];
+        foreach ($stats as $key => &$s) {
+            $s['current_stock'] = max(0, $s['total_in'] - $s['total_out']);
+            $s['available_stock'] = $availableByItem[$key] ?? 0;
             if ($s['current_stock'] < $s['min_stock']) {
                 $s['missing'] = $s['min_stock'] - $s['current_stock'];
                 $c['total_missing'] += $s['missing'];
@@ -499,6 +559,7 @@ class StockController
             'total_damaged' => 0,
             'total_missing' => $c['total_missing'],
             'items' => array_values($stats),
+            'available_by_item' => (object) $availableByItem,
         ]);
     }
 

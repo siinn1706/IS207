@@ -90,6 +90,7 @@ class WarehouseItemStatus(BaseModel):
     total_in: int = 0  # Tổng số đã nhập
     total_out: int = 0  # Tổng số đã xuất
     current_stock: int = 0  # Tồn kho hiện tại
+    available_stock: int = 0  # Tồn kho khả dụng theo kho
     damaged: int = 0  # Hàng hư hỏng
     missing: int = 0  # Hàng thiếu
     min_stock: int = 0  # Mức tồn kho tối thiểu
@@ -110,6 +111,7 @@ class WarehouseInventoryStats(BaseModel):
     total_damaged: int  # Tổng số lượng hàng hư hỏng
     total_missing: int  # Tổng số lượng hàng thiếu
     items: List[WarehouseItemStatus]  # Chi tiết từng hàng hóa
+    available_by_item: dict[str, int] = Field(default_factory=dict)
 
 
 # ---------- SUPPLIER ----------

@@ -41,8 +41,11 @@ from .inventory_service import (
     cancel_stock_out_record,
     ensure_warehouse_exists,
     available_stock_in_warehouse,
+    manual_net_by_warehouse,
+    all_allocated_warehouse_codes,
     profit_analysis,
 )
+from .rt_chat_ws import manager
 from .search_service import paginate_query, global_search, unicode_ilike
 from .security import verify_password, rate_limiter
 from .auth_middleware import get_current_user, get_current_user_optional, security as bearer_security
@@ -894,8 +897,8 @@ def get_transactions(db: Session = Depends(get_db), current_user: dict = Depends
 
 
 @app.post("/stock/transactions", response_model=schemas.StockTransaction)
-def create_transaction(
-    tx: schemas.StockTransactionCreate, 
+async def create_transaction(
+    tx: schemas.StockTransactionCreate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
@@ -903,45 +906,55 @@ def create_transaction(
         raise HTTPException(status_code=400, detail="Không được gán voucher_id thủ công cho giao dịch điều chỉnh")
 
     warehouse_code = tx.warehouse_code.strip() if (tx.warehouse_code and tx.warehouse_code.strip()) else None
-    if warehouse_code:
-        ensure_warehouse_exists(db, warehouse_code)
 
-    db_item = db.query(ItemModel).filter(ItemModel.id == tx.item_id).first()
-    if not db_item:
-        raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
+    with immediate_transaction(db):
+        if warehouse_code:
+            ensure_warehouse_exists(db, warehouse_code)
 
-    current_qty = db_item.quantity or 0
-    if tx.type == TransactionType.IN.value:
-        new_qty = current_qty + tx.quantity
-    elif tx.type == TransactionType.OUT.value:
-        available = (
-            available_stock_in_warehouse(db, db_item.id, warehouse_code, q_global=current_qty)
-            if warehouse_code
-            else current_qty
+        db_item = db.query(ItemModel).filter(ItemModel.id == tx.item_id).first()
+        if not db_item:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
+
+        current_qty = db_item.quantity or 0
+        if tx.type == TransactionType.IN.value:
+            new_qty = current_qty + tx.quantity
+        elif tx.type == TransactionType.OUT.value:
+            available = (
+                available_stock_in_warehouse(db, db_item.id, warehouse_code, q_global=current_qty)
+                if warehouse_code
+                else current_qty
+            )
+            if available < tx.quantity:
+                raise HTTPException(status_code=400, detail="Không đủ tồn kho để xuất")
+            new_qty = current_qty - tx.quantity
+        else:
+            raise HTTPException(status_code=400, detail="Loại giao dịch phải là 'in' hoặc 'out'")
+
+        now = datetime.now(timezone.utc)
+        db_item.quantity = new_qty
+        db_item.updated_at = now
+
+        db_tx = StockTransactionModel(
+            type=tx.type,
+            item_id=tx.item_id,
+            quantity=tx.quantity,
+            note=tx.note,
+            timestamp=now,
+            warehouse_code=warehouse_code,
+            voucher_id=None,
+            actor_user_id=current_user.get("id") if current_user else None,
         )
-        if available < tx.quantity:
-            raise HTTPException(status_code=400, detail="Không đủ tồn kho để xuất")
-        new_qty = current_qty - tx.quantity
-    else:
-        raise HTTPException(status_code=400, detail="Loại giao dịch phải là 'in' hoặc 'out'")
+        db.add(db_tx)
+        db.flush()
+        tx_id = int(db_tx.id)
+        item_id = int(db_tx.item_id)
+        result = stock_transaction_model_to_schema(db_tx)
 
-    db_item.quantity = new_qty
-    db_item.updated_at = datetime.now(timezone.utc)
-
-    db_tx = StockTransactionModel(
-        type=tx.type,
-        item_id=tx.item_id,
-        quantity=tx.quantity,
-        note=tx.note,
-        timestamp=datetime.now(timezone.utc),
-        warehouse_code=warehouse_code,
-        voucher_id=None,
-        actor_user_id=current_user.get("id") if current_user else None,
+    await manager.broadcast_system_event(
+        "inventory:updated",
+        {"type": "stock_transaction", "transaction_id": tx_id, "item_id": item_id},
     )
-    db.add(db_tx)
-    db.commit()
-    db.refresh(db_tx)
-    return stock_transaction_model_to_schema(db_tx)
+    return result
 
 
 # -------------------------------------------------
@@ -1627,9 +1640,9 @@ def get_warehouse_inventory(
     warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
     if not warehouse:
         raise HTTPException(status_code=404, detail="Không tìm thấy kho")
-    
+
     warehouse_code = warehouse.code
-    
+
     stock_in_records = db.query(StockInRecordModel).filter(
         StockInRecordModel.warehouse_code == warehouse_code,
         or_(
@@ -1644,48 +1657,111 @@ def get_warehouse_inventory(
             StockOutRecordModel.status != RecordStatus.CANCELLED.value,
         ),
     ).all()
-    
+    manual_txs = (
+        db.query(StockTransactionModel)
+        .filter(
+            StockTransactionModel.warehouse_code == warehouse_code,
+            StockTransactionModel.voucher_id.is_(None),
+        )
+        .order_by(StockTransactionModel.id.asc())
+        .all()
+    )
+
+    all_items = db.query(ItemModel).all()
+    items_by_id: Dict[int, ItemModel] = {int(it.id): it for it in all_items}
+
+    def _resolve_min(item_id_int: int) -> int:
+        row = items_by_id.get(item_id_int)
+        return int(row.min_stock) if (row is not None and row.min_stock is not None) else 10
+
     item_stats: Dict[str, schemas.WarehouseItemStatus] = {}
-    
+
     for db_record in stock_in_records:
         record = stock_in_record_model_to_schema(db_record)
         for item in record.items:
-            if item.item_id not in item_stats:
-                item_info = db.query(ItemModel).filter(ItemModel.id == int(item.item_id)).first()
-                item_stats[item.item_id] = schemas.WarehouseItemStatus(
-                    item_id=item.item_id,
+            key = str(item.item_id)
+            if key not in item_stats:
+                item_stats[key] = schemas.WarehouseItemStatus(
+                    item_id=key,
                     item_code=item.item_code,
                     item_name=item.item_name,
                     unit=item.unit,
                     total_in=0,
                     total_out=0,
                     current_stock=0,
+                    available_stock=0,
                     damaged=0,
                     missing=0,
-                    min_stock=item_info.min_stock if item_info else 10,
-                    status="normal"
+                    min_stock=_resolve_min(int(key)) if key.isdigit() else 10,
+                    status="normal",
                 )
-            item_stats[item.item_id].total_in += item.quantity
-    
+            item_stats[key].total_in += item.quantity
+
     for db_record in stock_out_records:
         record = stock_out_record_model_to_schema(db_record)
         for item in record.items:
-            if item.item_id not in item_stats:
-                item_stats[item.item_id] = schemas.WarehouseItemStatus(
-                    item_id=item.item_id,
+            key = str(item.item_id)
+            if key not in item_stats:
+                item_stats[key] = schemas.WarehouseItemStatus(
+                    item_id=key,
                     item_code=item.item_code,
                     item_name=item.item_name,
                     unit=item.unit,
                     total_in=0,
                     total_out=0,
                     current_stock=0,
+                    available_stock=0,
                     damaged=0,
                     missing=0,
-                    min_stock=10,
-                    status="normal"
+                    min_stock=_resolve_min(int(key)) if key.isdigit() else 10,
+                    status="normal",
                 )
-            item_stats[item.item_id].total_out += item.quantity
-    
+            item_stats[key].total_out += item.quantity
+
+    for tx in manual_txs:
+        item_id_int = int(tx.item_id)
+        key = str(item_id_int)
+        if key not in item_stats:
+            row = items_by_id.get(item_id_int)
+            item_stats[key] = schemas.WarehouseItemStatus(
+                item_id=key,
+                item_code=str(row.sku) if row else key,
+                item_name=str(row.name) if row else key,
+                unit=str(row.unit) if row else "",
+                total_in=0,
+                total_out=0,
+                current_stock=0,
+                available_stock=0,
+                damaged=0,
+                missing=0,
+                min_stock=_resolve_min(item_id_int),
+                status="normal",
+            )
+        if tx.type == TransactionType.IN.value:
+            item_stats[key].total_in += int(tx.quantity or 0)
+        elif tx.type == TransactionType.OUT.value:
+            item_stats[key].total_out += int(tx.quantity or 0)
+
+    all_wh_codes = all_allocated_warehouse_codes(db)
+    lines_by_warehouse: Dict[str, Dict[str, List[tuple]]] = {}
+    manual_net = manual_net_by_warehouse(db)
+    available_by_item: Dict[str, int] = {}
+
+    for item_id_int, item_row in items_by_id.items():
+        q_global = int(item_row.quantity or 0)
+        key = str(item_id_int)
+        if q_global > 0 or key in item_stats:
+            available_by_item[key] = available_stock_in_warehouse(
+                db,
+                item_id_int,
+                warehouse_code,
+                q_global=q_global,
+                current_layers=None,
+                lines_by_warehouse=lines_by_warehouse,
+                manual_net=manual_net,
+                all_wh_codes=all_wh_codes,
+            )
+
     items_list = []
     total_quantity = 0
     items_in_stock = 0
@@ -1695,15 +1771,16 @@ def get_warehouse_inventory(
     items_missing = 0
     total_damaged = 0
     total_missing = 0
-    
-    for item_stat in item_stats.values():
-        item_stat.current_stock = item_stat.total_in - item_stat.total_out
-        
+
+    for key, item_stat in item_stats.items():
+        item_stat.current_stock = max(0, item_stat.total_in - item_stat.total_out)
+        item_stat.available_stock = available_by_item.get(key, 0)
+
         if item_stat.current_stock < item_stat.min_stock:
             item_stat.missing = item_stat.min_stock - item_stat.current_stock
             total_missing += item_stat.missing
             items_missing += 1
-        
+
         if item_stat.current_stock <= 0:
             item_stat.status = "out_of_stock"
             items_out_of_stock += 1
@@ -1713,10 +1790,10 @@ def get_warehouse_inventory(
         else:
             item_stat.status = "normal"
             items_in_stock += 1
-        
+
         total_quantity += item_stat.current_stock
         items_list.append(item_stat)
-    
+
     return schemas.WarehouseInventoryStats(
         warehouse_id=warehouse_id,
         warehouse_code=warehouse.code,
@@ -1730,7 +1807,8 @@ def get_warehouse_inventory(
         items_missing=items_missing,
         total_damaged=total_damaged,
         total_missing=total_missing,
-        items=items_list
+        items=items_list,
+        available_by_item=available_by_item,
     )
 
 

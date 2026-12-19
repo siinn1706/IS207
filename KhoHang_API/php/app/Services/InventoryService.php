@@ -133,38 +133,86 @@ class InventoryService
         return $sum;
     }
 
-    private static function otherWarehousesRemaining(int $itemId, string $excludeWarehouse, array &$linesByWarehouse): int
+    /**
+     * Net manual warehouse-scoped stock adjustments (voucher_id IS NULL),
+     * keyed as $net[$warehouseCode][$itemId] = sum(in) - sum(out).
+     */
+    public static function manualNetByWarehouse(?int $itemId = null): array
     {
-        $codes = DB::table('stock_in_records')
+        $query = DB::table('stock_transactions')
+            ->selectRaw("warehouse_code, item_id, SUM(CASE WHEN type = 'in' THEN quantity WHEN type = 'out' THEN -quantity ELSE 0 END) as net_qty")
+            ->whereNull('voucher_id')
+            ->whereNotNull('warehouse_code')
+            ->where('warehouse_code', '!=', '');
+        if ($itemId !== null) {
+            $query->where('item_id', $itemId);
+        }
+        $out = [];
+        foreach ($query->groupBy('warehouse_code', 'item_id')->get() as $row) {
+            $out[(string) $row->warehouse_code][(int) $row->item_id] = (int) $row->net_qty;
+        }
+
+        return $out;
+    }
+
+    /** All warehouse codes holding non-cancelled stock-in vouchers or manual warehouse adjustments. */
+    public static function allAllocatedWarehouseCodes(): array
+    {
+        $fromVouchers = DB::table('stock_in_records')
             ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
-            ->where('warehouse_code', '!=', $excludeWarehouse)
             ->distinct()
             ->pluck('warehouse_code')
             ->all();
+        $fromManual = DB::table('stock_transactions')
+            ->whereNull('voucher_id')
+            ->whereNotNull('warehouse_code')
+            ->where('warehouse_code', '!=', '')
+            ->distinct()
+            ->pluck('warehouse_code')
+            ->all();
+
+        return array_values(array_unique(array_map('strval', array_merge($fromVouchers, $fromManual))));
+    }
+
+    private static function otherWarehousesRemaining(
+        int $itemId,
+        string $excludeWarehouse,
+        array &$linesByWarehouse,
+        array $manualNet,
+        ?array $allWarehouseCodes = null
+    ): int {
+        $codes = $allWarehouseCodes ?? self::allAllocatedWarehouseCodes();
         $sum = 0;
         foreach ($codes as $code) {
             $codeStr = (string) $code;
+            if ($codeStr === '' || $codeStr === $excludeWarehouse) {
+                continue;
+            }
             if (! array_key_exists($codeStr, $linesByWarehouse)) {
                 $linesByWarehouse[$codeStr] = self::fifoLines($codeStr);
             }
-            $sum += self::sumLayerQty(self::fifoLayers($itemId, $codeStr, $linesByWarehouse[$codeStr]));
+            $rVoucher = self::sumLayerQty(self::fifoLayers($itemId, $codeStr, $linesByWarehouse[$codeStr]));
+            $sum += max(0, $rVoucher + ($manualNet[$codeStr][$itemId] ?? 0));
         }
 
         return $sum;
     }
 
     /**
-     * Leak-free per-warehouse available quantity compatible with unallocated opening stock:
-     * R_w = sum remainingQty(fifoLayers(itemId, w))
-     * U   = max(0, Q_global - sum_{w'} R_{w'})
-     * A_w = min(R_w + U, Q_global)
+     * Leak-free per-warehouse available quantity compatible with unallocated opening stock
+     * and warehouse-scoped manual adjustments (voucher_id IS NULL):
+     * R'_w = max(0, sum remainingQty(fifoLayers(itemId, w)) + manualIn_w - manualOut_w)
+     * U    = max(0, Q_global - sum_{w'} R'_{w'})
+     * A_w  = min(R'_w + U, max(0, Q_global))
      */
     public static function availableStockInWarehouse(
         int $itemId,
         string $warehouseCode,
         ?int $qGlobal = null,
         ?array $currentLayers = null,
-        array &$linesByWarehouse = []
+        array &$linesByWarehouse = [],
+        ?array $manualNet = null,
+        ?array $allWarehouseCodes = null
     ): int {
         $qGlobal ??= (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
         if ($currentLayers === null) {
@@ -173,8 +221,9 @@ class InventoryService
             }
             $currentLayers = self::fifoLayers($itemId, $warehouseCode, $linesByWarehouse[$warehouseCode]);
         }
-        $rW = self::sumLayerQty($currentLayers);
-        $rOther = self::otherWarehousesRemaining($itemId, $warehouseCode, $linesByWarehouse);
+        $manualNet ??= self::manualNetByWarehouse($itemId);
+        $rW = max(0, self::sumLayerQty($currentLayers) + ($manualNet[$warehouseCode][$itemId] ?? 0));
+        $rOther = self::otherWarehousesRemaining($itemId, $warehouseCode, $linesByWarehouse, $manualNet, $allWarehouseCodes);
         $u = max(0, $qGlobal - ($rW + $rOther));
 
         return min($rW + $u, max(0, $qGlobal));
