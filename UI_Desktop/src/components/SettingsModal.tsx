@@ -113,14 +113,20 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
   const APP_VERSION = '1.0.0';
   const BUILD_DATE = '13/11/2025';
 
-  // Reset active tab and warehouse form visibility only when modal opens or initialTab changes
+  // Reset active tab, warehouse form, and stale role drafts when modal opens
+  const wasOpenRef = useRef(false);
   useEffect(() => {
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
     if (isOpen) {
       const safeInitialTab =
         (initialTab === 'company' || initialTab === 'roles') && !isAdmin ? 'general' : initialTab;
       setActiveTab(safeInitialTab);
       setShowWarehouseForm(false);
       setEditingWarehouseId(null);
+      if (justOpened) {
+        setRoleDrafts({});
+      }
     }
   }, [isOpen, initialTab, isAdmin]);
 

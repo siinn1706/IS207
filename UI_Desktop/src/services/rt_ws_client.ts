@@ -264,7 +264,7 @@ class RealtimeWSClient {
                 headers: { Authorization: `Bearer ${probeToken}` },
               })
                 .then((res) => {
-                  if (this.isManualClose || this.token !== probeToken) return;
+                  if (this.isManualClose || this.token !== probeToken || this.ws || this.isConnecting) return;
                   if (res.status === 401 || res.status === 403) {
                     this.isManualClose = true;
                     this.token = null;
@@ -282,7 +282,7 @@ class RealtimeWSClient {
                     this.clearReconnectTimer();
                     this.reconnectTimerId = setTimeout(() => {
                       this.reconnectTimerId = null;
-                      if (!this.isManualClose && this.token === probeToken) {
+                      if (!this.isManualClose && this.token === probeToken && !this.ws && !this.isConnecting) {
                         this.connect(probeToken);
                       }
                     }, 150);
@@ -293,7 +293,7 @@ class RealtimeWSClient {
                   this.scheduleReconnect();
                 })
                 .catch(() => {
-                  if (this.isManualClose || this.token !== probeToken) return;
+                  if (this.isManualClose || this.token !== probeToken || this.ws || this.isConnecting) return;
                   this.endpointIndex = 0;
                   this.probedInCycle = 0;
                   this.scheduleReconnect();

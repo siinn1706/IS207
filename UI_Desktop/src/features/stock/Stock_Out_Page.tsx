@@ -197,7 +197,12 @@ export default function Stock_Out_Page() {
     }
   }, []);
 
+  const inventoryReqSeqRef = useRef(0);
+  const showModalRef = useRef(showModal);
+  showModalRef.current = showModal;
+
   const loadActiveWarehouseInventory = useCallback(async () => {
+    const reqSeq = ++inventoryReqSeqRef.current;
     if (!activeWarehouse?.id) {
       setActiveWarehouseAvailMap(null);
       return;
@@ -209,6 +214,7 @@ export default function Stock_Out_Page() {
     }
     try {
       const stats = await apiGetWarehouseInventory(whIdNum);
+      if (reqSeq !== inventoryReqSeqRef.current) return;
       if (stats.available_by_item) {
         setActiveWarehouseAvailMap({ warehouseId: whIdStr, byItem: stats.available_by_item });
       } else {
@@ -219,9 +225,13 @@ export default function Stock_Out_Page() {
         setActiveWarehouseAvailMap({ warehouseId: whIdStr, byItem: fallbackMap });
       }
     } catch (error) {
+      if (reqSeq !== inventoryReqSeqRef.current) return;
       console.error('Lỗi tải tồn kho theo kho active:', error);
     }
   }, [activeWarehouse?.id]);
+
+  const loadActiveWarehouseInventoryRef = useRef(loadActiveWarehouseInventory);
+  loadActiveWarehouseInventoryRef.current = loadActiveWarehouseInventory;
 
   // Fetch active warehouse per-item availability only when modal is open or warehouse changes
   useEffect(() => {
@@ -229,21 +239,21 @@ export default function Stock_Out_Page() {
     void loadActiveWarehouseInventory();
   }, [showModal, loadActiveWarehouseInventory]);
 
-  // Load data & subscribe to realtime inventory updates
+  // Load data & subscribe to realtime inventory updates without re-fetching on modal toggle
   useEffect(() => {
     loadRecords();
     const handleInventoryUpdated = () => {
       clearProductCache();
       loadRecords();
-      if (showModal) {
-        void loadActiveWarehouseInventory();
+      if (showModalRef.current) {
+        void loadActiveWarehouseInventoryRef.current();
       }
     };
     rtWSClient.on('inventory:updated', handleInventoryUpdated);
     return () => {
       rtWSClient.off('inventory:updated', handleInventoryUpdated);
     };
-  }, [loadRecords, showModal, loadActiveWarehouseInventory]);
+  }, [loadRecords]);
 
   const resolveAvailableStock = useCallback(
     (itemId: string, globalQty: number): number => {
