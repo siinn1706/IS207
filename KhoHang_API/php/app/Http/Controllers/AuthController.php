@@ -8,6 +8,7 @@ use App\Support\Http;
 use App\Support\Jwt;
 use App\Support\Legacy;
 use App\Support\Passwords;
+use App\Support\Realtime;
 use App\Support\Validate;
 use App\Support\ValidationFailed;
 use Illuminate\Http\Request;
@@ -395,6 +396,7 @@ class AuthController
             'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
             'updated_at' => Legacy::now(),
         ]);
+        Realtime::kickUser((string) $user->id);
         RateLimiter::clear($confirmKey);
 
         return Http::json(['message' => 'Password reset successfully']);
@@ -427,6 +429,7 @@ class AuthController
             'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
             'updated_at' => Legacy::now(),
         ]);
+        Realtime::kickUser((string) $user->id);
         RateLimiter::clear('change-password:'.$cu['id']);
 
         return Http::json(['message' => 'Password changed successfully']);
@@ -440,6 +443,7 @@ class AuthController
             DB::table('users')->where('id', $cu['id'])->update([
                 'token_version' => DB::raw('COALESCE(token_version, 1) + 1'),
             ]);
+            Realtime::kickUser((string) $cu['id']);
         }
 
         return Http::json(['message' => 'Logged out']);

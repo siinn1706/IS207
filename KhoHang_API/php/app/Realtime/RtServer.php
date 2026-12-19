@@ -43,6 +43,12 @@ class RtServer
 
     private array $sendTimestamps = [];
 
+    /** @var array<int, int> */
+    private array $connExp = [];
+
+    /** @var array<int, int> */
+    private array $lastPong = [];
+
     public static function boot(string $host, int $port, int $internalPort): Worker
     {
         $self = new self;
@@ -117,11 +123,19 @@ class RtServer
         $this->broadcastSystemEvent($type, $data);
     }
 
+    private function closeUnauthorized(TcpConnection $c): void
+    {
+        $this->disconnect($c);
+        if ($c->getStatus() === TcpConnection::STATUS_ESTABLISHED) {
+            $c->send("\x88\x02".pack('n', 4401), true);
+        }
+        $c->close();
+    }
+
     public function kickUser(string $userId): void
     {
-        foreach ($this->userConnections[$userId] ?? [] as $c) {
-            $this->disconnect($c);
-            $c->close();
+        foreach (array_values($this->userConnections[$userId] ?? []) as $c) {
+            $this->closeUnauthorized($c);
         }
     }
 
@@ -138,8 +152,12 @@ class RtServer
             }
             $token = $request->get('token');
             $payload = is_string($token) && $token !== '' ? Jwt::decode($token) : null;
-            $userId = $payload['sub'] ?? null;
-            if (! $userId) {
+            $userId = is_array($payload) && is_string($payload['sub'] ?? null) ? $payload['sub'] : null;
+            $exp = is_array($payload) && isset($payload['exp']) && is_numeric($payload['exp']) ? (int) $payload['exp'] : 0;
+            $tv = is_array($payload) && isset($payload['tv']) && is_numeric($payload['tv']) ? (int) $payload['tv'] : -1;
+            $user = ($userId !== null && $userId !== '') ? DB::table('users')->where('id', $userId)->first() : null;
+            $userTv = $user && isset($user->token_version) ? (int) $user->token_version : 1;
+            if (! $user || ! $user->is_verified || $tv !== $userTv || $exp <= time()) {
                 // Starlette rejected the handshake (HTTP 403) when the token was invalid.
                 $conn->send("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", true);
                 $conn->destroy();
@@ -150,6 +168,8 @@ class RtServer
             $this->userConnections[$userId][$conn->id] = $conn;
             $this->connUser[$conn->id] = $userId;
             $this->connRooms[$conn->id] = [];
+            $this->connExp[$conn->id] = $exp;
+            $this->lastPong[$conn->id] = time();
             $this->presence[$userId] = ['is_online' => true, 'last_seen_at' => Legacy::isoOffsetDt(Legacy::nowDt())];
         } catch (\Throwable $e) {
             Worker::safeEcho('[WS] handshake error: '.$e->getMessage()."\n");
@@ -160,6 +180,7 @@ class RtServer
     public function disconnect(TcpConnection $conn): void
     {
         try {
+            unset($this->connExp[$conn->id], $this->lastPong[$conn->id]);
             $uid = $this->connUser[$conn->id] ?? null;
             if ($uid === null) {
                 return;
@@ -184,8 +205,24 @@ class RtServer
     private function heartbeat(): void
     {
         try {
+            $now = time();
             foreach ($this->userConnections as $conns) {
-                foreach ($conns as $c) {
+                foreach (array_values($conns) as $c) {
+                    if ($now >= ($this->connExp[$c->id] ?? 0)) {
+                        $this->closeUnauthorized($c);
+
+                        continue;
+                    }
+                    $last = $this->lastPong[$c->id] ?? $now;
+                    if ($now - $last > 65) {
+                        $this->disconnect($c);
+                        if ($c->getStatus() === TcpConnection::STATUS_ESTABLISHED) {
+                            $c->send("\x88\x02".pack('n', 1001), true);
+                        }
+                        $c->close();
+
+                        continue;
+                    }
                     $this->toSocket($c, ['type' => 'ping']);
                 }
             }
@@ -275,12 +312,19 @@ class RtServer
         if ($uid === null) {
             return;
         }
+        $now = time();
+        if ($now >= ($this->connExp[$c->id] ?? 0)) {
+            $this->closeUnauthorized($c);
+
+            return;
+        }
         $frame = json_decode($raw, true);
         if (json_last_error() !== JSON_ERROR_NONE) {
             $this->toSocket($c, ['type' => 'error', 'data' => ['code' => 'INVALID_JSON', 'message' => 'Invalid JSON']]);
 
             return;
         }
+        $this->lastPong[$c->id] = $now;
         try {
             if (! is_array($frame) || array_is_list($frame) && $frame !== []) {
                 throw new \RuntimeException("'".get_debug_type($frame)."' object has no attribute 'get'");
