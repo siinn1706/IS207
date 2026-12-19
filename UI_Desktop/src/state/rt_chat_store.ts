@@ -105,6 +105,31 @@ function clearAllTypingTimers(): void {
   typingTimers.clear();
 }
 
+function sortMessagesChronologically(messages: MessageUI[]): MessageUI[] {
+  return messages
+    .map((msg, idx) => ({ msg, idx, ts: Date.parse(msg.createdAt) }))
+    .sort((a, b) =>
+      !Number.isNaN(a.ts) && !Number.isNaN(b.ts) && a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx
+    )
+    .map((entry) => entry.msg);
+}
+
+function scrubRecalledLastMessage(conv: ConversationUI, conversationId: string, messageId: string, deletedAt?: string): ConversationUI {
+  if (conv.id !== conversationId || conv.lastMessage?.id !== messageId) {
+    return conv;
+  }
+  return {
+    ...conv,
+    lastMessage: {
+      ...conv.lastMessage,
+      content: 'Tin nhắn đã bị thu hồi',
+      contentType: 'text',
+      attachments: undefined,
+      deletedAt,
+    },
+  };
+}
+
 export interface MessageReceipt {
   userId: string;
   deliveredAt?: string;
@@ -181,7 +206,7 @@ interface RTChatState {
   setWSStatus: (status: WSStatus) => void;
   setActiveConversation: (conversationId: string | null) => void;
   subscribeRooms: (conversationIds?: string[]) => void;
-  openConversation: (conversationId: string) => Promise<void>;
+  openConversation: (conversationId: string, forceRefresh?: boolean) => Promise<void>;
   loadConversations: () => Promise<void>;
   loadPendingConversations: () => Promise<void>;
   acceptConversation: (conversationId: string) => Promise<void>;
@@ -258,9 +283,11 @@ export const useRTChatStore = create<RTChatState>()(
         rtWSClient.on('reconnected', () => {
           if (!useAuthStore.getState().token) return;
           get().subscribeRooms();
+          void get().loadConversations();
+          void get().loadPendingConversations();
           const activeId = get().activeConversationId;
           if (activeId) {
-            get().syncConversation(activeId);
+            void get().openConversation(activeId, true);
           }
         });
 
@@ -310,7 +337,7 @@ export const useRTChatStore = create<RTChatState>()(
           }
         },
 
-        openConversation: async (conversationId: string) => {
+        openConversation: async (conversationId: string, forceRefresh: boolean = false) => {
           const gen = getSessionGeneration();
           set({ activeConversationId: conversationId });
 
@@ -321,11 +348,12 @@ export const useRTChatStore = create<RTChatState>()(
             data: { conversationId },
           });
 
-          // Hydrate history from REST API only when cache is empty
+          // Hydrate history from REST API when cache is empty or explicitly refreshing
           const currentMessages = get().messagesByConv[conversationId];
           const hasCache = currentMessages && currentMessages.length > 0;
+          let newestServerMsg: MessageUI | null = null;
 
-          if (!hasCache) {
+          if (!hasCache || forceRefresh) {
             try {
               const response = await apiFetch(
                 `${BASE_URL}/rt/conversations/${conversationId}/messages?limit=50`
@@ -336,23 +364,38 @@ export const useRTChatStore = create<RTChatState>()(
                 const data = await response.json();
                 if (gen !== getSessionGeneration()) return;
                 const messages: MessageUI[] = data.messages || [];
-                const sortedMessages = [...messages].reverse();
-                const hiddenIds = get().hiddenMessagesByConv[conversationId] || [];
-                const visibleMessages = sortedMessages.filter((msg) => !hiddenIds.includes(msg.id));
+                const sortedMessages = sortMessagesChronologically(messages);
+                newestServerMsg = sortedMessages.length > 0 ? sortedMessages[sortedMessages.length - 1] : null;
+                const hiddenSet = new Set(get().hiddenMessagesByConv[conversationId] || []);
+                const visibleServer = sortedMessages.filter((msg) => !hiddenSet.has(msg.id));
 
-                set((state) => ({
-                  messagesByConv: {
-                    ...state.messagesByConv,
-                    [conversationId]: visibleMessages,
-                  },
-                  lastSyncByConv:
-                    visibleMessages.length > 0
+                set((state) => {
+                  const existing = state.messagesByConv[conversationId] || [];
+                  const serverIds = new Set(sortedMessages.map((m) => m.id));
+                  const serverClientIds = new Set(
+                    sortedMessages.map((m) => m.clientMessageId).filter(Boolean)
+                  );
+                  const extras = existing.filter((m) => {
+                    if (hiddenSet.has(m.id)) return false;
+                    if (serverIds.has(m.id)) return false;
+                    if (m.clientMessageId && serverClientIds.has(m.clientMessageId)) return false;
+                    return forceRefresh ? m.status === 'pending' : true;
+                  });
+                  const merged = sortMessagesChronologically([...visibleServer, ...extras]);
+
+                  return {
+                    messagesByConv: {
+                      ...state.messagesByConv,
+                      [conversationId]: merged,
+                    },
+                    lastSyncByConv: newestServerMsg
                       ? {
                           ...state.lastSyncByConv,
-                          [conversationId]: visibleMessages[visibleMessages.length - 1].id,
+                          [conversationId]: newestServerMsg.id,
                         }
                       : state.lastSyncByConv,
-                }));
+                  };
+                });
               }
             } catch (e) {
               console.error('[RT-Chat] Failed to hydrate history:', e);
@@ -373,15 +416,15 @@ export const useRTChatStore = create<RTChatState>()(
           }));
 
           const loadedMessages = get().messagesByConv[conversationId];
-          if (
-            get().activeConversationId === conversationId &&
-            loadedMessages &&
-            loadedMessages.length > 0
-          ) {
-            const lastMsg = loadedMessages[loadedMessages.length - 1];
+          const readAnchor =
+            newestServerMsg ??
+            (loadedMessages && loadedMessages.length > 0
+              ? loadedMessages[loadedMessages.length - 1]
+              : null);
+          if (get().activeConversationId === conversationId && readAnchor) {
             const currentUserId = useAuthStore.getState().user?.id;
-            if (lastMsg.senderId !== currentUserId) {
-              get().markRead(conversationId, lastMsg.id);
+            if (readAnchor.senderId !== currentUserId) {
+              get().markRead(conversationId, readAnchor.id);
             }
           }
         },
@@ -646,16 +689,40 @@ export const useRTChatStore = create<RTChatState>()(
           const reqId = nextReqId();
           const prevContent = prevMsg.content;
           const prevDeletedAt = prevMsg.deletedAt;
+          const prevContentType = prevMsg.contentType;
+          const prevAttachments = prevMsg.attachments;
+          const prevPinned = get().pinnedMessagesByConv[conversationId] || [];
+          const prevConvLastMsg = get().conversations.find((c) => c.id === conversationId)?.lastMessage;
+          const prevPendingLastMsg = get().pendingConversations.find((c) => c.id === conversationId)?.lastMessage;
+          const optimisticDeletedAt = new Date().toISOString();
 
           set((state) => ({
             messagesByConv: {
               ...state.messagesByConv,
               [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
                 msg.id === messageId
-                  ? { ...msg, deletedAt: new Date().toISOString(), content: 'Tin nhắn đã bị thu hồi' }
+                  ? {
+                      ...msg,
+                      deletedAt: optimisticDeletedAt,
+                      content: 'Tin nhắn đã bị thu hồi',
+                      contentType: 'text',
+                      attachments: undefined,
+                    }
                   : msg
               ),
             },
+            pinnedMessagesByConv: {
+              ...state.pinnedMessagesByConv,
+              [conversationId]: (state.pinnedMessagesByConv[conversationId] || []).filter(
+                (pinnedId) => pinnedId !== messageId
+              ),
+            },
+            conversations: state.conversations.map((conv) =>
+              scrubRecalledLastMessage(conv, conversationId, messageId, optimisticDeletedAt)
+            ),
+            pendingConversations: state.pendingConversations.map((conv) =>
+              scrubRecalledLastMessage(conv, conversationId, messageId, optimisticDeletedAt)
+            ),
           }));
 
           registerPendingOp(reqId, 'delete', conversationId, () => {
@@ -664,10 +731,30 @@ export const useRTChatStore = create<RTChatState>()(
                 ...state.messagesByConv,
                 [conversationId]: (state.messagesByConv[conversationId] || []).map((msg) =>
                   msg.id === messageId
-                    ? { ...msg, content: prevContent, deletedAt: prevDeletedAt }
+                    ? {
+                        ...msg,
+                        content: prevContent,
+                        deletedAt: prevDeletedAt,
+                        contentType: prevContentType,
+                        attachments: prevAttachments,
+                      }
                     : msg
                 ),
               },
+              pinnedMessagesByConv: {
+                ...state.pinnedMessagesByConv,
+                [conversationId]: prevPinned,
+              },
+              conversations: state.conversations.map((conv) =>
+                conv.id === conversationId && conv.lastMessage?.id === messageId && prevConvLastMsg
+                  ? { ...conv, lastMessage: prevConvLastMsg }
+                  : conv
+              ),
+              pendingConversations: state.pendingConversations.map((conv) =>
+                conv.id === conversationId && conv.lastMessage?.id === messageId && prevPendingLastMsg
+                  ? { ...conv, lastMessage: prevPendingLastMsg }
+                  : conv
+              ),
             }));
           });
 
@@ -1100,30 +1187,35 @@ export const useRTChatStore = create<RTChatState>()(
             const messages = state.messagesByConv[conversationId] || [];
             const updatedMessages = messages.map((msg) =>
               msg.id === id
-                ? { ...msg, deletedAt, content: 'Tin nhắn đã bị thu hồi' }
+                ? {
+                    ...msg,
+                    deletedAt,
+                    content: 'Tin nhắn đã bị thu hồi',
+                    contentType: 'text' as ContentType,
+                    attachments: undefined,
+                  }
                 : msg
             );
 
-            const updatedConversations = state.conversations.map((conv) => {
-              if (conv.id === conversationId && conv.lastMessage?.id === id) {
-                return {
-                  ...conv,
-                  lastMessage: {
-                    ...conv.lastMessage,
-                    content: 'Tin nhắn đã bị thu hồi',
-                    deletedAt,
-                  },
-                };
-              }
-              return conv;
-            });
+            const updatedConversations = state.conversations.map((conv) =>
+              scrubRecalledLastMessage(conv, conversationId, id, deletedAt)
+            );
+            const updatedPending = state.pendingConversations.map((conv) =>
+              scrubRecalledLastMessage(conv, conversationId, id, deletedAt)
+            );
+            const existingPinned = state.pinnedMessagesByConv[conversationId] || [];
 
             return {
               messagesByConv: {
                 ...state.messagesByConv,
                 [conversationId]: updatedMessages,
               },
+              pinnedMessagesByConv: {
+                ...state.pinnedMessagesByConv,
+                [conversationId]: existingPinned.filter((pinnedId) => pinnedId !== id),
+              },
               conversations: updatedConversations,
+              pendingConversations: updatedPending,
             };
           });
         },
