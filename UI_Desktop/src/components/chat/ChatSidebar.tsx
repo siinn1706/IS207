@@ -41,10 +41,10 @@ export default function ChatSidebar({ onSelect, activeId, onToggle, botConversat
       .then(res => res.json())
       .then(data => {
         if (data.avatar_url) {
-          const avatarUrl = data.avatar_url.startsWith('http') 
-            ? data.avatar_url 
-            : `${BASE_URL}${data.avatar_url}`;
-          setBotAvatar(avatarUrl);
+          const avatarUrl = resolveMediaUrl(data.avatar_url);
+          if (avatarUrl) {
+            setBotAvatar(avatarUrl);
+          }
         }
       })
       .catch(err => console.error('Error loading bot avatar:', err));

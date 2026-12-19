@@ -1,7 +1,7 @@
 import { useState, useRef, ChangeEvent, FormEvent, useEffect } from 'react';
 import { useAuthStore } from '../state/auth_store';
 import { authService } from '../app/auth_service';
-import { BASE_URL } from '../app/api_client';
+import { resolveMediaUrl } from '../utils/mediaUrl';
 import Icon from './ui/Icon';
 import { showToast } from '../utils/toast';
 
@@ -15,8 +15,11 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
   const [displayName, setDisplayName] = useState(user?.display_name || '');
   const [avatarPreview, setAvatarPreview] = useState<string>('');
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [avatarError, setAvatarError] = useState(false);
   const [loading, setLoading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const avatarSrc = resolveMediaUrl(avatarPreview) || resolveMediaUrl(user?.avatar_url);
 
   // Reset form when modal opens or user changes
   useEffect(() => {
@@ -24,8 +27,13 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
       setDisplayName(user.display_name || '');
       setAvatarPreview('');
       setAvatarFile(null);
+      setAvatarError(false);
     }
   }, [isOpen, user]);
+
+  useEffect(() => {
+    setAvatarError(false);
+  }, [avatarSrc]);
 
   if (!isOpen || !user) return null;
 
@@ -38,9 +46,9 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
     if (!file) return;
 
     // Validate file type
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'];
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'];
     if (!allowedTypes.includes(file.type)) {
-      showToast.error('Chỉ chấp nhận file ảnh (JPG, PNG, GIF, WEBP, BMP)');
+      showToast.error('Chỉ chấp nhận file ảnh (JPG, PNG, GIF, WEBP)');
       return;
     }
 
@@ -78,19 +86,16 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
     setLoading(true);
 
     try {
-      let avatarUrl = user.avatar_url;
-
-      // Upload avatar if changed
+      // Upload avatar if changed (server persists avatar_url directly)
       if (avatarFile) {
         const uploadResult = await authService.uploadAvatar(avatarFile);
-        avatarUrl = uploadResult.avatar_url;
+        refreshUser({ ...user, avatar_url: uploadResult.avatar_url });
         showToast.success('Tải lên avatar thành công!');
       }
 
-      // Update profile
+      // Update profile display name only; never echo local /uploads/avatars/ path back
       const result = await authService.updateProfile({
         display_name: displayName.trim(),
-        avatar_url: avatarUrl,
       });
 
       // Update local state
@@ -104,36 +109,6 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
       setLoading(false);
     }
   };
-
-  const getAvatarDisplay = () => {
-    // Priority 1: Preview (when user selects new image)
-    if (avatarPreview) {
-      // If it's a data URL (file reader result)
-      if (avatarPreview.startsWith('data:')) {
-        return avatarPreview;
-      }
-      // If it's already a full URL
-      if (avatarPreview.startsWith('http')) {
-        return avatarPreview;
-      }
-      // If it's a relative path
-      return `${BASE_URL}${avatarPreview}`;
-    }
-    
-    // Priority 2: Current user avatar from database
-    if (user?.avatar_url) {
-      // If it's a full URL
-      if (user.avatar_url.startsWith('http')) {
-        return user.avatar_url;
-      }
-      // If it's a relative path (like /uploads/avatars/xxx.webp)
-      return `${BASE_URL}${user.avatar_url}`;
-    }
-    
-    return null;
-  };
-
-  const avatarSrc = getAvatarDisplay();
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
@@ -159,18 +134,12 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
           <div className="flex flex-col items-center gap-4">
             <div className="relative group">
               <div className="w-32 h-32 rounded-full overflow-hidden bg-gradient-to-br from-[var(--primary)] to-blue-600 flex items-center justify-center text-white text-4xl font-bold ring-4 ring-[var(--surface-2)]">
-                {avatarSrc ? (
+                {avatarSrc && !avatarError ? (
                   <img
                     src={avatarSrc}
                     alt="Avatar"
                     className="w-full h-full object-cover"
-                    onError={(e) => {
-                      e.currentTarget.style.display = 'none';
-                      const parent = e.currentTarget.parentElement;
-                      if (parent) {
-                        parent.innerHTML = `<span class="text-4xl">${displayName.charAt(0).toUpperCase() || 'U'}</span>`;
-                      }
-                    }}
+                    onError={() => setAvatarError(true)}
                   />
                 ) : (
                   <span>{displayName.charAt(0).toUpperCase() || 'U'}</span>
@@ -215,13 +184,13 @@ export default function EditProfileModal({ isOpen, onClose }: EditProfileModalPr
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/jpeg,image/jpg,image/png,image/gif,image/webp,image/bmp"
+              accept="image/jpeg,image/jpg,image/png,image/gif,image/webp"
               onChange={handleAvatarChange}
               className="hidden"
             />
 
             <p className="text-xs text-[var(--text-3)] text-center">
-              JPG, PNG, GIF, WEBP, BMP tối đa 10MB
+              JPG, PNG, GIF, WEBP tối đa 10MB
               <br />
               <span className="text-[var(--text-2)]">(Tự động chuyển sang WebP)</span>
             </p>

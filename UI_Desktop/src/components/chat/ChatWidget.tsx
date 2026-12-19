@@ -44,11 +44,10 @@ export default function ChatWidget() {
       .then(data => {
         console.log('🔵 ChatWidget: Bot config loaded:', data);
         if (data.avatar_url) {
-          const avatarUrl = data.avatar_url.startsWith('http') 
-            ? data.avatar_url 
-            : `${BASE_URL}${data.avatar_url}`;
-          console.log('🔵 ChatWidget: Bot avatar URL:', avatarUrl);
-          setBotAvatar(avatarUrl);
+          const avatarUrl = resolveMediaUrl(data.avatar_url);
+          if (avatarUrl) {
+            setBotAvatar(avatarUrl);
+          }
         }
       })
       .catch(err => console.error('❌ Error loading bot avatar:', err));

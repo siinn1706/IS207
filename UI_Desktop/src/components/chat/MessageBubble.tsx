@@ -9,7 +9,7 @@ import Popover, { PopoverItem, PopoverDivider } from "../ui/Popover";
 import ForwardMessageModal from "./ForwardMessageModal";
 import type { ContentType, Attachment } from "../../types/attachment";
 import { formatFileSize, isImageMimeType } from "../../types/attachment";
-import { resolveMediaUrl } from "../../utils/mediaUrl";
+import { resolveMediaUrl, resolveDownloadUrl, sanitizeExternalUrl } from "../../utils/mediaUrl";
 import { showToast } from "../../utils/toast";
 import { BASE_URL } from "../../app/api_client";
 
@@ -436,6 +436,22 @@ export default function MessageBubble({
                       ),
                       strong: ({ children }) => <strong className="font-bold">{children}</strong>,
                       em: ({ children }) => <em className="italic">{children}</em>,
+                      a: ({ href, children }) => {
+                        const safeHref = sanitizeExternalUrl(href);
+                        if (!safeHref) {
+                          return <span className="underline opacity-80">{children}</span>;
+                        }
+                        return (
+                          <a
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline hover:opacity-80 break-all"
+                          >
+                            {children}
+                          </a>
+                        );
+                      },
                     }}
                   >
                     {text}
@@ -665,7 +681,8 @@ const ImageAttachments: React.FC<ImageAttachmentsProps> = ({ attachments, onImag
       'grid-cols-2'
     }`}>
       {attachments.map((attachment, idx) => {
-        const imageUrl = resolveMediaUrl(attachment.url) || attachment.url;
+        const imageUrl = resolveMediaUrl(attachment.url);
+        if (!imageUrl) return null;
         return (
           <img
             key={attachment.file_id || idx}
@@ -690,7 +707,8 @@ const FileAttachments: React.FC<FileAttachmentsProps> = ({ attachments, mine, is
   return (
     <div className="flex flex-col gap-2">
       {attachments.map((attachment, idx) => {
-        const fileUrl = resolveMediaUrl(attachment.url) || attachment.url;
+        const fileUrl = resolveDownloadUrl(attachment.url);
+        if (!fileUrl) return null;
         return (
           <a
             key={attachment.file_id || idx}
