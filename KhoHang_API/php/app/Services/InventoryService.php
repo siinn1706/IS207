@@ -677,4 +677,218 @@ class InventoryService
 
         return $result;
     }
+
+    // ---------- FIFO profit & valuation report ----------
+
+    /**
+     * Compute FIFO revenue, COGS, gross profit, margin, and live FIFO inventory valuation
+     * across all warehouses (never filtering warehouses.is_active).
+     */
+    public static function profitAnalysis(?string $warehouseCode = null, ?string $dateFrom = null, ?string $dateTo = null): array
+    {
+        $whFilter = ($warehouseCode !== null && trim($warehouseCode) !== '') ? trim($warehouseCode) : null;
+
+        $salesQuery = DB::table('stock_out_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->where('purpose', 'Bán hàng');
+        if ($whFilter !== null) {
+            $salesQuery->where('warehouse_code', $whFilter);
+        }
+        if ($dateFrom !== null && $dateFrom !== '') {
+            $salesQuery->where('date', '>=', $dateFrom);
+        }
+        if ($dateTo !== null && $dateTo !== '') {
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
+                $dtTo = Legacy::fromIso($dateTo);
+                if ($dtTo) {
+                    $salesQuery->where('date', '<', $dtTo->modify('+1 day')->format('Y-m-d'));
+                } else {
+                    $salesQuery->where('date', '<=', $dateTo);
+                }
+            } else {
+                $salesQuery->where('date', '<=', $dateTo);
+            }
+        }
+
+        $warehousesQuery = DB::table('warehouses')->orderBy('id');
+        if ($whFilter !== null) {
+            $warehousesQuery->where('code', $whFilter);
+        }
+        $warehouses = $warehousesQuery->get(['code', 'name']);
+        $warehouseNames = [];
+        $byWarehouse = [];
+        foreach ($warehouses as $w) {
+            $code = (string) $w->code;
+            $warehouseNames[$code] = (string) $w->name;
+            $byWarehouse[$code] = [
+                'warehouse_code' => $code,
+                'warehouse_name' => (string) $w->name,
+                'revenue' => 0.0,
+                'cogs' => 0.0,
+                'profit' => 0.0,
+                'margin_percent' => 0.0,
+                'fifo_inventory_value' => 0.0,
+            ];
+        }
+
+        $totalRevenue = 0.0;
+        $totalCogs = 0.0;
+        $byItem = [];
+        $monthly = [];
+
+        foreach ($salesQuery->get(['warehouse_code', 'date', 'created_at', 'items']) as $rec) {
+            $wh = (string) $rec->warehouse_code;
+            if (! isset($byWarehouse[$wh])) {
+                $byWarehouse[$wh] = [
+                    'warehouse_code' => $wh,
+                    'warehouse_name' => $warehouseNames[$wh] ?? $wh,
+                    'revenue' => 0.0,
+                    'cogs' => 0.0,
+                    'profit' => 0.0,
+                    'margin_percent' => 0.0,
+                    'fifo_inventory_value' => 0.0,
+                ];
+            }
+            $dt = Legacy::fromIso((string) $rec->date) ?? Legacy::parse($rec->created_at);
+            $ym = $dt ? $dt->format('Y-m') : null;
+            if ($ym !== null && ! isset($monthly[$ym])) {
+                $monthly[$ym] = ['revenue' => 0.0, 'cogs' => 0.0, 'profit' => 0.0];
+            }
+
+            foreach (Legacy::json($rec->items) ?: [] as $it) {
+                $qty = (int) ($it['quantity'] ?? 0);
+                if ($qty <= 0) {
+                    continue;
+                }
+                $sellPrice = isset($it['sell_price'])
+                    ? (float) $it['sell_price']
+                    : (float) ($it['price'] ?? 0.0);
+                $unitCost = (float) ($it['cost'] ?? 0.0);
+                $rev = $qty * $sellPrice;
+                $cogs = $qty * $unitCost;
+                $profit = $rev - $cogs;
+
+                $totalRevenue += $rev;
+                $totalCogs += $cogs;
+
+                $byWarehouse[$wh]['revenue'] += $rev;
+                $byWarehouse[$wh]['cogs'] += $cogs;
+                $byWarehouse[$wh]['profit'] += $profit;
+
+                if ($ym !== null) {
+                    $monthly[$ym]['revenue'] += $rev;
+                    $monthly[$ym]['cogs'] += $cogs;
+                    $monthly[$ym]['profit'] += $profit;
+                }
+
+                $itemKey = (string) ($it['item_id'] ?? $it['item_code'] ?? '');
+                if (! isset($byItem[$itemKey])) {
+                    $byItem[$itemKey] = [
+                        'item_id' => (string) ($it['item_id'] ?? ''),
+                        'sku' => (string) ($it['item_code'] ?? ''),
+                        'name' => (string) ($it['item_name'] ?? ''),
+                        'unit' => (string) ($it['unit'] ?? ''),
+                        'quantity_sold' => 0,
+                        'revenue' => 0.0,
+                        'cogs' => 0.0,
+                        'profit' => 0.0,
+                        'margin_percent' => 0.0,
+                    ];
+                }
+                $byItem[$itemKey]['quantity_sold'] += $qty;
+                $byItem[$itemKey]['revenue'] += $rev;
+                $byItem[$itemKey]['cogs'] += $cogs;
+                $byItem[$itemKey]['profit'] += $profit;
+            }
+        }
+
+        // Compute remaining FIFO inventory valuation across every warehouse in scope.
+        $totalFifoValue = 0.0;
+        foreach (array_keys($byWarehouse) as $wh) {
+            $whLines = self::fifoLines($wh);
+            $whValue = 0.0;
+            foreach (array_keys($whLines) as $itemIdKey) {
+                if ($itemIdKey === '' || ! ctype_digit((string) $itemIdKey)) {
+                    continue;
+                }
+                $layers = self::fifoLayers((int) $itemIdKey, $wh, $whLines);
+                foreach ($layers as $layer) {
+                    $whValue += ((int) $layer['qty']) * ((float) $layer['price']);
+                }
+            }
+            $byWarehouse[$wh]['fifo_inventory_value'] = round($whValue, 2);
+            $totalFifoValue += $whValue;
+        }
+
+        $margin = static fn (float $profit, float $rev): float => $rev > 0.0 ? round(($profit / $rev) * 100.0, 2) : 0.0;
+
+        $itemRows = [];
+        foreach ($byItem as $row) {
+            $rev = round($row['revenue'], 2);
+            $cogs = round($row['cogs'], 2);
+            $profit = round($rev - $cogs, 2);
+            $itemRows[] = [
+                'item_id' => $row['item_id'],
+                'sku' => $row['sku'],
+                'name' => $row['name'],
+                'unit' => $row['unit'],
+                'quantity_sold' => (int) $row['quantity_sold'],
+                'revenue' => $rev,
+                'cogs' => $cogs,
+                'profit' => $profit,
+                'margin_percent' => $margin($profit, $rev),
+            ];
+        }
+        usort($itemRows, static fn ($a, $b) => [$b['profit'], $b['revenue'], $a['sku']] <=> [$a['profit'], $a['revenue'], $b['sku']]);
+
+        $warehouseRows = [];
+        foreach ($byWarehouse as $row) {
+            $rev = round($row['revenue'], 2);
+            $cogs = round($row['cogs'], 2);
+            $profit = round($rev - $cogs, 2);
+            $warehouseRows[] = [
+                'warehouse_code' => $row['warehouse_code'],
+                'warehouse_name' => $row['warehouse_name'],
+                'revenue' => $rev,
+                'cogs' => $cogs,
+                'profit' => $profit,
+                'margin_percent' => $margin($profit, $rev),
+                'fifo_inventory_value' => round((float) $row['fifo_inventory_value'], 2),
+            ];
+        }
+        usort($warehouseRows, static fn ($a, $b) => [$b['profit'], $a['warehouse_code']] <=> [$a['profit'], $b['warehouse_code']]);
+
+        ksort($monthly, SORT_STRING);
+        $names = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12'];
+        $monthlyRows = [];
+        foreach ($monthly as $ym => $vals) {
+            [$y, $mo] = explode('-', $ym);
+            $rev = round($vals['revenue'], 2);
+            $cogs = round($vals['cogs'], 2);
+            $monthlyRows[] = [
+                'month' => $names[(int) $mo - 1].' '.$y,
+                'revenue' => $rev,
+                'cogs' => $cogs,
+                'profit' => round($rev - $cogs, 2),
+            ];
+        }
+        $monthlyRows = array_slice($monthlyRows, -12);
+
+        $sumRev = round($totalRevenue, 2);
+        $sumCogs = round($totalCogs, 2);
+        $sumProfit = round($sumRev - $sumCogs, 2);
+
+        return [
+            'summary' => [
+                'total_revenue' => $sumRev,
+                'total_cogs' => $sumCogs,
+                'gross_profit' => $sumProfit,
+                'margin_percent' => $margin($sumProfit, $sumRev),
+                'fifo_inventory_value' => round($totalFifoValue, 2),
+            ],
+            'by_item' => $itemRows,
+            'by_warehouse' => $warehouseRows,
+            'monthly' => $monthlyRows,
+        ];
+    }
 }

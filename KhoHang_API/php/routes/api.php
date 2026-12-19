@@ -124,6 +124,7 @@ Route::get('/warehouses/{warehouseId}/inventory', [S::class, 'warehouseInventory
 Route::get('/reports/inventory-by-category', [S::class, 'inventoryByCategory']);
 Route::get('/reports/monthly-trend', [S::class, 'monthlyTrendReport']);
 Route::get('/reports/low-stock-items', [S::class, 'lowStockItems']);
+Route::get('/reports/profit-analysis', [S::class, 'profitAnalysis']);
 
 // ---- chatbot history & preferences (main.py) ----
 Route::get('/chat/messages/{conversationId}', [U::class, 'chatMessages']);

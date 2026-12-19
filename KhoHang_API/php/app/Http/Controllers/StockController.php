@@ -537,4 +537,15 @@ class StockController
 
         return Http::json($out);
     }
+
+    public function profitAnalysis(Request $r)
+    {
+        $q = Validate::query($r, [
+            'warehouse_code' => ['?str', 'default' => null],
+            'date_from' => ['?str', 'default' => null],
+            'date_to' => ['?str', 'default' => null],
+        ]);
+
+        return Http::json(InventoryService::profitAnalysis($q['warehouse_code'], $q['date_from'], $q['date_to']));
+    }
 }
