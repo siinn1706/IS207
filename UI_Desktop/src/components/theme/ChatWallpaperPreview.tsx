@@ -3,6 +3,7 @@
 import { memo, useMemo } from 'react';
 import { useThemeStore } from '../../theme/themeStore';
 import { 
+  useResolvedWallpaper,
   buildChatBackgroundStyle, 
   buildPatternOverlayStyle,
   type ChatThemeConfig 
@@ -15,15 +16,16 @@ interface ChatWallpaperPreviewProps {
 
 function ChatWallpaperPreview({ config, className = '' }: ChatWallpaperPreviewProps) {
   const isDarkMode = useThemeStore((s) => s.isDarkMode);
+  const { gradientUrl, patternUrl } = useResolvedWallpaper(config, isDarkMode);
   
   const backgroundStyle = useMemo(
-    () => buildChatBackgroundStyle(config, isDarkMode),
-    [config.gradientId, isDarkMode]
+    () => buildChatBackgroundStyle(config, isDarkMode, gradientUrl),
+    [config.gradientId, isDarkMode, gradientUrl]
   );
   
   const patternStyle = useMemo(
-    () => buildPatternOverlayStyle(config, isDarkMode),
-    [config.patternId, config.patternOpacity, config.patternSizePx, config.patternTint, isDarkMode]
+    () => buildPatternOverlayStyle(config, isDarkMode, patternUrl),
+    [config.patternId, config.patternOpacity, config.patternSizePx, config.patternTint, isDarkMode, patternUrl]
   );
   
   return (

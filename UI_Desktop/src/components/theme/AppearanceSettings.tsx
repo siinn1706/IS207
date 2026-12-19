@@ -5,11 +5,6 @@
 
 import { useState, memo, useCallback } from 'react';
 import { useThemeStore, ACCENT_COLORS } from '../../theme/themeStore';
-import { 
-  getGradients, 
-  getPatterns, 
-  type ChatThemeConfig 
-} from '../../theme/chatThemes';
 import { gradientAssets, patternAssets } from '../../theme/assetRegistry';
 import GradientPreviewCard from './GradientPreviewCard';
 import PatternPreviewCard from './PatternPreviewCard';
@@ -98,7 +93,6 @@ function AppearanceSettings() {
                   ${accentId === accent.id 
                     ? 'ring-2 ring-offset-2 ring-offset-[var(--surface-1)] scale-110 shadow-[0_0_12px_var(--tw-ring-color)]' 
                     : 'hover:scale-105 hover:ring-1 hover:ring-white/30'
-                  }
                   }
                 `}
                 style={{ 
@@ -250,7 +244,7 @@ function AppearanceSettings() {
                 key={gradient.id}
                 id={gradient.id}
                 label={gradient.label}
-                src={gradient.src}
+                loadSrc={gradient.loadSrc}
                 isSelected={chatConfig.gradientId === gradient.id}
                 onSelect={() => handleGradientSelect(gradient.id)}
               />
@@ -285,8 +279,8 @@ function AppearanceSettings() {
                   key={pattern.id}
                   id={pattern.id}
                   label={pattern.label}
-                  srcLight={pattern.srcLight}
-                  srcDark={pattern.srcDark}
+                  loadSrcLight={pattern.loadSrcLight}
+                  loadSrcDark={pattern.loadSrcDark}
                   isSelected={chatConfig.patternId === pattern.id}
                   onSelect={() => handlePatternSelect(pattern.id)}
                 />

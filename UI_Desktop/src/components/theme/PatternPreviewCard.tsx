@@ -1,30 +1,54 @@
 /** PatternPreviewCard - Preview card for SVG pattern selection */
 
-import { memo, useMemo } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { useThemeStore } from '../../theme/themeStore';
+import { getCachedPatternUrl } from '../../theme/assetRegistry';
 import Icon from '../ui/Icon';
 
 interface PatternPreviewCardProps {
   id: string;
   label: string;
-  srcLight: string;
-  srcDark: string;
+  loadSrcLight: () => Promise<string>;
+  loadSrcDark: () => Promise<string>;
   isSelected: boolean;
   onSelect: () => void;
 }
 
-function PatternPreviewCard({ 
-  id, 
-  label, 
-  srcLight, 
-  srcDark, 
-  isSelected, 
-  onSelect 
+function PatternPreviewCard({
+  id,
+  label,
+  loadSrcLight,
+  loadSrcDark,
+  isSelected,
+  onSelect,
 }: PatternPreviewCardProps) {
   const isDarkMode = useThemeStore((s) => s.isDarkMode);
-  
+  const [src, setSrc] = useState<string | null>(() => getCachedPatternUrl(id, isDarkMode));
+
+  useEffect(() => {
+    let cancelled = false;
+    const cached = getCachedPatternUrl(id, isDarkMode);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    const loader = isDarkMode ? loadSrcDark : loadSrcLight;
+    loader()
+      .then((url) => {
+        if (!cancelled) setSrc(url);
+      })
+      .catch(() => {
+        if (!cancelled) setSrc(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, isDarkMode, loadSrcLight, loadSrcDark]);
+
   const patternStyle = useMemo(() => {
-    const src = isDarkMode ? srcDark : srcLight;
+    if (!src) {
+      return { display: 'none' as const };
+    }
     return {
       position: 'absolute' as const,
       inset: 0,
@@ -37,10 +61,11 @@ function PatternPreviewCard({
       WebkitMaskRepeat: 'repeat',
       maskRepeat: 'repeat',
     };
-  }, [isDarkMode, srcLight, srcDark]);
-  
+  }, [isDarkMode, src]);
+
   return (
     <button
+      type="button"
       onClick={onSelect}
       className={`
         relative aspect-[4/3] rounded-xl overflow-hidden cursor-pointer
@@ -56,14 +81,14 @@ function PatternPreviewCard({
     >
       {/* Background base color */}
       <div className={`absolute inset-0 ${
-        isDarkMode 
-          ? 'bg-gradient-to-br from-zinc-800 to-zinc-900' 
+        isDarkMode
+          ? 'bg-gradient-to-br from-zinc-800 to-zinc-900'
           : 'bg-gradient-to-br from-slate-100 to-slate-200'
       }`} />
-      
+
       {/* Pattern overlay using mask */}
       <div style={patternStyle} />
-      
+
       {/* Label overlay */}
       <div className={`
         absolute bottom-0 left-0 right-0 px-2 py-1.5
@@ -76,7 +101,7 @@ function PatternPreviewCard({
           {label}
         </span>
       </div>
-      
+
       {/* Selected checkmark */}
       {isSelected && (
         <div className="absolute top-2 right-2 w-5 h-5 rounded-full bg-[var(--primary)] flex items-center justify-center shadow-sm">

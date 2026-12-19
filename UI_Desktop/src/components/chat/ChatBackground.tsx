@@ -6,6 +6,7 @@
 import { memo, useMemo } from 'react';
 import { useThemeStore } from '../../theme/themeStore';
 import { 
+  useResolvedWallpaper,
   buildChatBackgroundStyle, 
   buildPatternOverlayStyle 
 } from '../../theme/chatThemes';
@@ -19,15 +20,16 @@ function ChatBackground({ children, className = '' }: ChatBackgroundProps) {
   const isDarkMode = useThemeStore((s) => s.isDarkMode);
   // Lấy chat config theo current mode
   const chatConfig = useThemeStore((s) => s.getChatConfig());
+  const { gradientUrl, patternUrl } = useResolvedWallpaper(chatConfig, isDarkMode);
   
   const backgroundStyle = useMemo(
-    () => buildChatBackgroundStyle(chatConfig, isDarkMode),
-    [chatConfig.gradientId, isDarkMode]
+    () => buildChatBackgroundStyle(chatConfig, isDarkMode, gradientUrl),
+    [chatConfig.gradientId, isDarkMode, gradientUrl]
   );
   
   const patternStyle = useMemo(
-    () => buildPatternOverlayStyle(chatConfig, isDarkMode),
-    [chatConfig.patternId, chatConfig.patternOpacity, chatConfig.patternSizePx, chatConfig.patternTint, isDarkMode]
+    () => buildPatternOverlayStyle(chatConfig, isDarkMode, patternUrl),
+    [chatConfig.patternId, chatConfig.patternOpacity, chatConfig.patternSizePx, chatConfig.patternTint, isDarkMode, patternUrl]
   );
   
   return (

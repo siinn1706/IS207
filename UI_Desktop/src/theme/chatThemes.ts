@@ -2,61 +2,58 @@
  *  Telegram-like wallpaper system - ONLY for chat background
  */
 
-import { 
-  gradientAssets, 
-  patternAssets, 
-  getGradientById, 
-  getPatternById,
+import { useEffect, useState } from 'react';
+import {
+  gradientAssets,
+  patternAssets,
+  getCachedGradientUrl,
+  getCachedPatternUrl,
+  loadGradientUrl,
+  loadPatternUrl,
   type GradientAsset,
-  type PatternAsset 
+  type PatternAsset,
 } from './assetRegistry';
 
-// Chat theme configuration
 export interface ChatThemeConfig {
   gradientId: string;
-  patternId: string | null; // null = no pattern overlay
-  patternOpacity: number;   // 0.03 - 0.25
-  patternSizePx: number;    // tile size, typically 200-400
-  patternTint: string;      // color for pattern (usually white/black with opacity)
+  patternId: string | null;
+  patternOpacity: number;
+  patternSizePx: number;
+  patternTint: string;
 }
 
-// Preset combinations for quick selection
 export interface ChatPreset {
   id: string;
   label: string;
   config: ChatThemeConfig;
 }
 
-// Default chat theme settings
 export const DEFAULT_CHAT_CONFIG: ChatThemeConfig = {
-  gradientId: 'default', // Will resolve to default-light or default-dark based on mode
+  gradientId: 'default',
   patternId: null,
   patternOpacity: 0.08,
   patternSizePx: 300,
   patternTint: 'rgba(255, 255, 255, 0.6)',
 };
 
-// Generate presets from available assets (first 8 combinations)
 export function generatePresets(): ChatPreset[] {
   const presets: ChatPreset[] = [];
-  
-  // Add single default preset - sẽ tự đổi theo light/dark mode
+
   presets.push({
     id: 'preset-default',
     label: 'Mặc định',
     config: {
-      gradientId: 'default', // Special ID - will be resolved based on isDarkMode
+      gradientId: 'default',
       patternId: null,
       patternOpacity: 0,
       patternSizePx: 300,
       patternTint: 'rgba(255, 255, 255, 0.5)',
     },
   });
-  
-  // Create gradient + pattern combos
+
   const gradients = gradientAssets.slice(0, 6);
   const patterns = patternAssets.slice(0, 6);
-  
+
   gradients.forEach((gradient, idx) => {
     const pattern = patterns[idx % patterns.length];
     if (pattern) {
@@ -73,34 +70,90 @@ export function generatePresets(): ChatPreset[] {
       });
     }
   });
-  
+
   return presets;
 }
 
-// Helper to build CSS for chat background
-export function buildChatBackgroundStyle(
+function resolveGradientId(gradientId: string, isDarkMode: boolean): string {
+  return gradientId === 'default'
+    ? (isDarkMode ? 'default-dark' : 'default-light')
+    : gradientId;
+}
+
+/**
+ * Resolve lazy-loaded gradient and pattern URLs for the given chat config.
+ */
+export function useResolvedWallpaper(
   config: ChatThemeConfig,
   isDarkMode: boolean
+): { gradientUrl: string | null; patternUrl: string | null } {
+  const resolvedGradId = resolveGradientId(config.gradientId, isDarkMode);
+  const patternId = config.patternId;
+
+  const [gradientUrl, setGradientUrl] = useState<string | null>(() =>
+    getCachedGradientUrl(resolvedGradId)
+  );
+  const [patternUrl, setPatternUrl] = useState<string | null>(() =>
+    patternId ? getCachedPatternUrl(patternId, isDarkMode) : null
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const cached = getCachedGradientUrl(resolvedGradId);
+    if (cached) {
+      setGradientUrl(cached);
+      return;
+    }
+    setGradientUrl(null);
+    loadGradientUrl(resolvedGradId).then((url) => {
+      if (!cancelled) {
+        setGradientUrl(url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedGradId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!patternId) {
+      setPatternUrl(null);
+      return;
+    }
+    const cached = getCachedPatternUrl(patternId, isDarkMode);
+    if (cached) {
+      setPatternUrl(cached);
+      return;
+    }
+    setPatternUrl(null);
+    loadPatternUrl(patternId, isDarkMode).then((url) => {
+      if (!cancelled) {
+        setPatternUrl(url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [patternId, isDarkMode]);
+
+  return { gradientUrl, patternUrl };
+}
+
+export function buildChatBackgroundStyle(
+  config: ChatThemeConfig,
+  isDarkMode: boolean,
+  resolvedGradientUrl?: string | null
 ): React.CSSProperties {
-  // Resolve 'default' gradientId based on mode
-  const resolvedGradientId = config.gradientId === 'default' 
-    ? (isDarkMode ? 'default-dark' : 'default-light')
-    : config.gradientId;
-  
-  const gradient = getGradientById(resolvedGradientId);
-  const pattern = config.patternId ? getPatternById(config.patternId) : null;
-  
-  // Layer 1: Gradient background
-  let backgroundImage = '';
-  if (gradient) {
-    backgroundImage = `url(${gradient.src})`;
-  } else {
-    // Fallback solid gradient
-    backgroundImage = isDarkMode
+  const resolvedId = resolveGradientId(config.gradientId, isDarkMode);
+  const src = resolvedGradientUrl ?? getCachedGradientUrl(resolvedId);
+
+  const backgroundImage = src
+    ? `url(${src})`
+    : isDarkMode
       ? 'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)'
       : 'linear-gradient(135deg, #f0f4f8 0%, #d9e2ec 100%)';
-  }
-  
+
   return {
     backgroundImage,
     backgroundSize: 'cover',
@@ -109,28 +162,25 @@ export function buildChatBackgroundStyle(
   };
 }
 
-// Helper to build pattern overlay style (using mask)
 export function buildPatternOverlayStyle(
   config: ChatThemeConfig,
-  isDarkMode: boolean
+  isDarkMode: boolean,
+  resolvedPatternUrl?: string | null
 ): React.CSSProperties {
   if (!config.patternId) {
     return { display: 'none' };
   }
-  
-  const pattern = getPatternById(config.patternId);
-  if (!pattern) {
+
+  const patternSrc = resolvedPatternUrl ?? getCachedPatternUrl(config.patternId, isDarkMode);
+  if (!patternSrc) {
     return { display: 'none' };
   }
-  
-  // Use correct SVG based on mode
-  const patternSrc = isDarkMode ? pattern.srcDark : pattern.srcLight;
-  // Adjust tint based on mode: dark patterns typically need white tint, light patterns need dark tint
-  const defaultTint = isDarkMode 
-    ? 'rgba(255, 255, 255, 0.7)' 
+
+  const defaultTint = isDarkMode
+    ? 'rgba(255, 255, 255, 0.7)'
     : 'rgba(0, 0, 0, 0.4)';
   const tint = config.patternTint || defaultTint;
-  
+
   return {
     position: 'absolute',
     inset: 0,
@@ -146,15 +196,12 @@ export function buildPatternOverlayStyle(
   };
 }
 
-// Get all available gradients
 export function getGradients(): GradientAsset[] {
   return gradientAssets;
 }
 
-// Get all available patterns
 export function getPatterns(): PatternAsset[] {
   return patternAssets;
 }
 
-// Export the chat presets
 export const CHAT_PRESETS = generatePresets();

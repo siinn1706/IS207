@@ -7,12 +7,17 @@ export {
   patternCategories,
   getGradientById,
   getPatternById,
+  getCachedGradientUrl,
+  getCachedPatternUrl,
+  loadGradientUrl,
+  loadPatternUrl,
   type GradientAsset,
   type PatternAsset 
 } from './assetRegistry';
 export { 
   DEFAULT_CHAT_CONFIG,
   CHAT_PRESETS,
+  useResolvedWallpaper,
   buildChatBackgroundStyle,
   buildPatternOverlayStyle,
   getGradients,
