@@ -61,7 +61,7 @@ Rollback về FastAPI: dừng cả hai tiến trình PHP (HTTP `:8000` và cửa
 
 ```bash
 cd KhoHang_API/php
-php artisan test                         # 6 bộ Feature test (75 test): AuthContract, CatalogAndProfitReport, DatabaseCompatibility, InventoryAndFixes, RbacAuthorization, RealtimeAndCli
+php artisan test                         # 6 bộ Feature test (77 test): AuthContract, CatalogAndProfitReport, DatabaseCompatibility, InventoryAndFixes, RbacAuthorization, RealtimeAndCli
 PY=/đường/dẫn/venv/bin/python tests/contract/run.sh   # kiểm bất biến Python + so sánh PHP vs FastAPI + kiểm chứng rollback PHP→FastAPI trên bản sao DB
 ```
 
@@ -77,8 +77,8 @@ Chạy với bản desktop thay cho Vite: build bằng `npx tauri build --debug 
 
 - **Chưa kiểm chứng với dịch vụ thật**: gửi mail OTP qua SMTP thật, gọi Gemini thật (cần credential), và dữ liệu vận hành thật (mới dùng fixture tổng hợp).
 - **Biên nhận kiểm chứng thực thi động trên bản hiện tại (2026-12-19, Windows, PHP 8.3.38 NTS x64 + Composer 2.11.4 + Python 3.12.10 + Node.js v26.7.0 + Playwright Chromium)**:
-  - `php artisan test`: **PASS (75 test: 74 passed, 1 skipped [`test_restore_rejects_symlinks_in_backup` cần quyền tạo symlink trên Windows], 751 assertions, exit 0)** trên 6 bộ Feature test (`AuthContract`, `CatalogAndProfitReport`, `DatabaseCompatibility`, `InventoryAndFixes`, `RbacAuthorization`, `RealtimeAndCli`).
-  - `tests/contract/run.sh`: **PASS (`test_python_invariants.py` PASS; 300 bước HTTP + WebSocket: 294 giống hệt, 6 khác biệt đã duyệt theo 12 mục `EXPECTED_DIFF_CHECKS`, 0 ngoài dự kiến, 0 `mandatory_failures`; `compare_databases.py` khớp 19/19 bảng; cross-compat JWT FastAPI→PHP HTTP 200 & bcrypt PHP→passlib `True`; rollback PHP→FastAPI PASS cho `items`/`expiry_date`, FIFO, `profit-analysis` và `token_version`, exit 0)**.
+  - `php artisan test`: **PASS (77 test: 76 passed, 1 skipped [`test_restore_rejects_symlinks_in_backup` cần quyền tạo symlink trên Windows], 788 assertions, exit 0)** trên 6 bộ Feature test (`AuthContract`, `CatalogAndProfitReport`, `DatabaseCompatibility`, `InventoryAndFixes`, `RbacAuthorization`, `RealtimeAndCli`).
+  - `tests/contract/run.sh`: **PASS (`test_python_invariants.py` PASS; 303 bước HTTP + WebSocket: 297 giống hệt, 6 khác biệt đã duyệt theo 12 mục `EXPECTED_DIFF_CHECKS`, 0 ngoài dự kiến, 0 `mandatory_failures`; `compare_databases.py` khớp 19/19 bảng; cross-compat JWT FastAPI→PHP HTTP 200 & bcrypt PHP→passlib `True`; rollback PHP→FastAPI PASS cho `items`/`expiry_date`, FIFO, `profit-analysis` và `token_version`, exit 0)**.
   - `tests/e2e/run.sh` (web Vite + PHP `:8000` + Workerman `:8001`): **PASS (8 luồng / 22/22 kiểm tra PASS, 0 lỗi console/HTTP, exit 0)**.
   - Kiểm tra tĩnh & build: `php -l` (PHP 8.3.38), `py_compile` trên mã nguồn Python trong `KhoHang_API/`, `node --check KhoHang_API/php/tests/e2e/smoke.js`, `UI_Desktop` `npx tsc --noEmit`, `npx vite build`, và `npm audit --omit=dev` (0 lỗ hổng): **PASS**.
 - **Lịch sử chạy runtime trước đợt nâng cấp (2026-11-24, Windows 11, PHP 8.3.37 NTS + Composer 2.11)**: PHPUnit 20/20; E2E web 7/7 (3 lần liên tiếp) và desktop Tauri 7/7; `tests/contract/run.sh` 232 bước (216 giống hệt, 16 khác biệt đã duyệt, 18/18 bảng khớp).

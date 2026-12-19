@@ -560,4 +560,74 @@ class AuthContractTest extends TestCase
         $this->putJson('/user/preferences', ['accent_id' => 'emerald'], $h)->assertOk()->assertJsonPath('accent_id', 'emerald');
         $this->assertSame(1, DB::table('user_preferences')->where('user_id', 'u2')->count());
     }
+
+    public function test_mixed_case_email_registration_normalizes_lowercase_and_blocks_verified_account_overwrite(): void
+    {
+        config([
+            'khohang.smtp.user' => 'smtp@example.com',
+            'khohang.smtp.pass' => 'smtp-pass',
+            'khohang.smtp.from' => 'smtp@example.com',
+        ]);
+        $capturedOtp = null;
+        $mailer = \Mockery::mock();
+        $mailer->shouldReceive('html')
+            ->andReturnUsing(function (string $html) use (&$capturedOtp): void {
+                if ($capturedOtp === null && preg_match('/letter-spacing:\s*8px[^>]*>(\d{6})</', $html, $m)) {
+                    $capturedOtp = $m[1];
+                }
+            });
+        Mail::shouldReceive('purge')->with('khohang_smtp');
+        Mail::shouldReceive('mailer')->with('khohang_smtp')->andReturn($mailer);
+
+        $regRes = $this->postJson('/auth/register/request-otp', [
+            'username' => 'mixedalice',
+            'email' => 'Mixed.Alice@Example.COM',
+            'display_name' => 'Mixed Alice',
+            'password' => 'StrongPass123!',
+        ])->assertOk();
+        $regRes->assertJsonPath('email', 'mixed.alice@example.com');
+        $this->assertNotNull($capturedOtp);
+
+        // Confirm with different casing and verify stored email is fully lowercased
+        $this->postJson('/auth/register/confirm', [
+            'email' => 'MIXED.ALICE@example.com',
+            'otp' => $capturedOtp,
+        ])->assertOk()->assertJsonPath('user.email', 'mixed.alice@example.com');
+
+        $storedRow = DB::table('users')->where('username', 'mixedalice')->first();
+        $this->assertNotNull($storedRow);
+        $this->assertSame('mixed.alice@example.com', $storedRow->email);
+        $this->assertSame(1, (int) $storedRow->is_verified);
+
+        // Lowercase and mixed-case login plus RT lookup all succeed
+        $this->postJson('/auth/login', [
+            'username_or_email' => 'mixed.alice@example.com',
+            'password' => 'StrongPass123!',
+        ])->assertOk();
+        $this->postJson('/auth/login', [
+            'username_or_email' => 'Mixed.Alice@Example.COM',
+            'password' => 'StrongPass123!',
+        ])->assertOk();
+        $this->getJson('/rt/users/lookup?email=MIXED.ALICE@example.com', $this->token('u2'))
+            ->assertOk()
+            ->assertJsonPath('email', 'mixed.alice@example.com');
+
+        // Re-requesting registration for the now-verified email must fail without overwriting password/username
+        $this->postJson('/auth/register/request-otp', [
+            'username' => 'attacker_name',
+            'email' => 'Mixed.Alice@Example.COM',
+            'display_name' => 'Attacker',
+            'password' => 'AttackerPass123!',
+        ])->assertStatus(400)->assertJsonPath('detail', 'Email already exists');
+
+        $this->assertSame(1, DB::table('users')->whereRaw('LOWER(email) = ?', ['mixed.alice@example.com'])->count());
+        $this->postJson('/auth/login', [
+            'username_or_email' => 'mixed.alice@example.com',
+            'password' => 'StrongPass123!',
+        ])->assertOk();
+        $this->postJson('/auth/login', [
+            'username_or_email' => 'mixed.alice@example.com',
+            'password' => 'AttackerPass123!',
+        ])->assertStatus(401);
+    }
 }

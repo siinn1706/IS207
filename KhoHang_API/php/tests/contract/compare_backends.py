@@ -227,6 +227,10 @@ MANDATORY_PHP_CHECKS = {
         h == "closed:4401",
         f"active WS must close with 4401 after logout, got {h!r}",
     ),
+    "stockout.k2b_no_cross_warehouse_theft_400": lambda h: (
+        _http_status(h) == 400,
+        f"second unlayered stock-out on K2B must return 400 without stealing K1 stock, got {_http_status(h)}",
+    ),
     "warehouse.delete.in_use_409": lambda h: (
         _http_status(h) == 409,
         f"deleting warehouse K1 with vouchers must return 409, got {_http_status(h)}",
@@ -676,6 +680,36 @@ def script(s: Session):
         "/stock/transactions",
         who="admin",
         json={"type": "in", "item_id": 5, "quantity": 2, "warehouse_code": "K1", "note": "manual zero min"},
+    )
+    yield "tx.create.k2b_manual_in", c(
+        "POST",
+        "/stock/transactions",
+        who="admin",
+        json={"type": "in", "item_id": 5, "quantity": 2, "warehouse_code": "K2B", "note": "manual k2b"},
+    )
+    yield "stockout.k2b_unlayered_ok", c(
+        "POST",
+        "/stock/out",
+        who="staff",
+        json={
+            "warehouse_code": "K2B",
+            "recipient": "Nội bộ K2",
+            "purpose": "Chuyển kho",
+            "date": "2026-03-26",
+            "items": [{"item_id": "5", "item_code": "TAPE0", "item_name": "Băng keo", "quantity": 2, "unit": "cuộn"}],
+        },
+    )
+    yield "stockout.k2b_no_cross_warehouse_theft_400", c(
+        "POST",
+        "/stock/out",
+        who="staff",
+        json={
+            "warehouse_code": "K2B",
+            "recipient": "Nội bộ K2",
+            "purpose": "Chuyển kho",
+            "date": "2026-03-27",
+            "items": [{"item_id": "5", "item_code": "TAPE0", "item_name": "Băng keo", "quantity": 1, "unit": "cuộn"}],
+        },
     )
     yield "tx.create.out_insufficient", c("POST", "/stock/transactions", who="admin", json={"type": "out", "item_id": 4, "quantity": 30})
     yield "tx.create.badtype", c("POST", "/stock/transactions", who="admin", json={"type": "x", "item_id": 4, "quantity": 1})

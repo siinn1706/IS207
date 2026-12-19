@@ -627,4 +627,104 @@ class InventoryAndFixesTest extends TestCase
         $this->postJson('/export/excel', $payload, $this->h)->assertStatus(400)->assertExactJson($expected);
         $this->postJson('/export/pdf', $payload, $this->h)->assertStatus(400)->assertExactJson($expected);
     }
+
+    public function test_manual_warehouse_stock_in_consumed_by_voucher_stock_out_cannot_steal_other_warehouse_stock(): void
+    {
+        $wh2 = $this->postJson('/warehouses', ['name' => 'Kho 2', 'code' => 'K2'], $this->h)->assertOk();
+        $wh2Id = (int) $wh2->json('id');
+
+        $itemRes = $this->postJson('/items', [
+            'name' => 'Giấy in A3',
+            'sku' => 'A3-ISO',
+            'unit' => 'ram',
+            'price' => 100000,
+            'category' => 'VPP',
+        ], $this->h)->assertOk();
+        $itemId = (int) $itemRes->json('id');
+
+        // K2 receives 10 via stock-in voucher; K1 receives 5 via warehouse-scoped manual stock_transaction
+        $this->postJson('/stock/in', [
+            'warehouse_code' => 'K2',
+            'supplier' => 'NCC A',
+            'date' => '2026-04-01',
+            'items' => [[
+                'item_id' => (string) $itemId,
+                'item_code' => 'A3-ISO',
+                'item_name' => 'Giấy in A3',
+                'quantity' => 10,
+                'unit' => 'ram',
+                'price' => 80000,
+            ]],
+        ], $this->h)->assertStatus(201);
+
+        $this->postJson('/stock/transactions', [
+            'type' => 'in',
+            'item_id' => $itemId,
+            'quantity' => 5,
+            'warehouse_code' => 'K1',
+            'note' => 'manual opening K1',
+        ], $this->h)->assertOk();
+
+        // Duplicate lines in one K1 stock-out exceeding K1's 5 manual units must fail atomically
+        $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1',
+            'recipient' => 'Phòng A',
+            'purpose' => 'Chuyển kho',
+            'date' => '2026-04-02',
+            'items' => [
+                ['item_id' => (string) $itemId, 'item_code' => 'A3-ISO', 'item_name' => 'Giấy in A3', 'quantity' => 5, 'unit' => 'ram'],
+                ['item_id' => (string) $itemId, 'item_code' => 'A3-ISO', 'item_name' => 'Giấy in A3', 'quantity' => 5, 'unit' => 'ram'],
+            ],
+        ], $this->h)->assertStatus(400);
+
+        // Issuing K1's 5 manual units succeeds once
+        $out1 = $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1',
+            'recipient' => 'Phòng A',
+            'purpose' => 'Chuyển kho',
+            'date' => '2026-04-02',
+            'items' => [[
+                'item_id' => (string) $itemId,
+                'item_code' => 'A3-ISO',
+                'item_name' => 'Giấy in A3',
+                'quantity' => 5,
+                'unit' => 'ram',
+            ]],
+        ], $this->h)->assertStatus(201);
+        $out1Id = (string) $out1->json('id');
+
+        // A second stock-out from K1 must be rejected and cannot drain K2's 10 units
+        $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1',
+            'recipient' => 'Phòng B',
+            'purpose' => 'Chuyển kho',
+            'date' => '2026-04-03',
+            'items' => [[
+                'item_id' => (string) $itemId,
+                'item_code' => 'A3-ISO',
+                'item_name' => 'Giấy in A3',
+                'quantity' => 5,
+                'unit' => 'ram',
+            ]],
+        ], $this->h)->assertStatus(400);
+
+        $invK1 = $this->getJson('/warehouses/1/inventory', $this->h)->assertOk();
+        $invK1->assertJsonPath("available_by_item.{$itemId}", 0);
+        $k1Row = collect($invK1->json('items'))->firstWhere('item_id', (string) $itemId);
+        $this->assertNotNull($k1Row);
+        $this->assertSame(0, $k1Row['current_stock']);
+        $this->assertSame(0, $k1Row['available_stock']);
+
+        $invK2 = $this->getJson("/warehouses/{$wh2Id}/inventory", $this->h)->assertOk();
+        $invK2->assertJsonPath("available_by_item.{$itemId}", 10);
+        $k2Row = collect($invK2->json('items'))->firstWhere('item_id', (string) $itemId);
+        $this->assertNotNull($k2Row);
+        $this->assertSame(10, $k2Row['current_stock']);
+        $this->assertSame(10, $k2Row['available_stock']);
+
+        // Cancelling the K1 stock-out restores K1's 5-unit availability cleanly
+        $this->deleteJson("/stock/out/{$out1Id}", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        $invK1After = $this->getJson('/warehouses/1/inventory', $this->h)->assertOk();
+        $invK1After->assertJsonPath("available_by_item.{$itemId}", 5);
+    }
 }
