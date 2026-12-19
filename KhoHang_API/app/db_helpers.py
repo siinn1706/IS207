@@ -59,7 +59,7 @@ def item_model_to_schema(model: ItemModel) -> schemas.Item:
         price=model.price,
         category=model.category,
         supplier_id=model.supplier_id,
-        min_stock=model.min_stock or 10,
+        min_stock=int(model.min_stock) if model.min_stock is not None else 10,
         quantity=getattr(model, 'quantity', 0) or 0,  # Current stock
         description=getattr(model, "description", None) or "",
         expiry_date=expiry_str,

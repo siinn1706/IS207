@@ -44,7 +44,7 @@ class Serializers
             'price' => (float) $m->price,
             'category' => $m->category,
             'supplier_id' => $m->supplier_id === null ? null : (int) $m->supplier_id,
-            'min_stock' => (int) ($m->min_stock ?: 10),
+            'min_stock' => $m->min_stock !== null ? (int) $m->min_stock : 10,
             'id' => (int) $m->id,
             'quantity' => (int) ($m->quantity ?? 0),
             'description' => (string) ($m->description ?? ''),

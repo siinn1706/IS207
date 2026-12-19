@@ -12,7 +12,7 @@ from typing import Optional, List, Dict, Tuple, Any
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 
 from . import schemas
 from .database import (
@@ -291,7 +291,7 @@ def fifo_layers(
                 remaining -= take
 
     return {
-        k: {"qty": v["qty"], "price": v["price"]}
+        k: {"qty": v["qty"], "price": v["price"], "created_at": v["created_at"]}
         for k, v in layers.items()
         if v["qty"] > 0
     }
@@ -898,25 +898,23 @@ def profit_analysis(
         else:
             sales_q = sales_q.filter(StockOutRecordModel.date <= dt_to_str)
 
-    wh_q = db.query(WarehouseModel).order_by(WarehouseModel.id.asc())
-    if wh_filter:
-        wh_q = wh_q.filter(WarehouseModel.code == wh_filter)
-    warehouses = wh_q.all()
+    all_warehouses = db.query(WarehouseModel).order_by(WarehouseModel.id.asc()).all()
 
     warehouse_names: Dict[str, str] = {}
     by_warehouse: Dict[str, Dict[str, Any]] = {}
-    for wh in warehouses:
+    for wh in all_warehouses:
         code = str(wh.code)
         warehouse_names[code] = str(wh.name)
-        by_warehouse[code] = {
-            "warehouse_code": code,
-            "warehouse_name": str(wh.name),
-            "revenue": 0.0,
-            "cogs": 0.0,
-            "profit": 0.0,
-            "margin_percent": 0.0,
-            "fifo_inventory_value": 0.0,
-        }
+        if not wh_filter or code == wh_filter:
+            by_warehouse[code] = {
+                "warehouse_code": code,
+                "warehouse_name": str(wh.name),
+                "revenue": 0.0,
+                "cogs": 0.0,
+                "profit": 0.0,
+                "margin_percent": 0.0,
+                "fifo_inventory_value": 0.0,
+            }
 
     total_revenue = 0.0
     total_cogs = 0.0
@@ -983,17 +981,91 @@ def profit_analysis(
             by_item[item_key]["cogs"] += cogs
             by_item[item_key]["profit"] += profit
 
-    # Live FIFO inventory valuation across every warehouse in scope
-    total_fifo_value = 0.0
-    for wh in list(by_warehouse.keys()):
+    # Compute remaining FIFO inventory valuation globally across all warehouses capped to physical stock,
+    # then project to the requested warehouse filter so filtered and unfiltered totals agree 1:1.
+    manual_out_by_wh: Dict[str, Dict[int, int]] = {}
+    manual_out_rows = (
+        db.query(
+            StockTransactionModel.warehouse_code,
+            StockTransactionModel.item_id,
+            func.sum(StockTransactionModel.quantity),
+        )
+        .filter(
+            StockTransactionModel.voucher_id.is_(None),
+            StockTransactionModel.warehouse_code.isnot(None),
+            StockTransactionModel.warehouse_code != "",
+            StockTransactionModel.type == TransactionType.OUT.value,
+        )
+        .group_by(StockTransactionModel.warehouse_code, StockTransactionModel.item_id)
+        .all()
+    )
+    for wh_code_val, item_id_val, total_out_val in manual_out_rows:
+        manual_out_by_wh.setdefault(str(wh_code_val), {})[int(item_id_val)] = int(total_out_val or 0)
+
+    pooled_layers: Dict[int, List[Dict[str, Any]]] = {}
+    for wh_row in all_warehouses:
+        wh = str(wh_row.code)
+        wh_id = int(wh_row.id)
         wh_lines = fifo_lines(db, wh)
-        wh_value = 0.0
         for item_id_key in wh_lines.keys():
             if not item_id_key or not item_id_key.isdigit():
                 continue
-            layers = fifo_layers(db, int(item_id_key), wh, wh_lines)
-            for layer in layers.values():
-                wh_value += int(layer["qty"]) * float(layer["price"])
+            item_id_int = int(item_id_key)
+            layers = fifo_layers(db, item_id_int, wh, wh_lines)
+            manual_out = manual_out_by_wh.get(wh, {}).get(item_id_int, 0)
+            if manual_out > 0:
+                rem = manual_out
+                for layer in layers.values():
+                    if rem <= 0:
+                        break
+                    take = min(int(layer["qty"]), rem)
+                    layer["qty"] -= take
+                    rem -= take
+            for layer_key, layer in layers.items():
+                qty = int(layer.get("qty", 0) or 0)
+                if qty <= 0:
+                    continue
+                parts = str(layer_key).split("#", 1)
+                rec_id = parts[0]
+                line_idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                pooled_layers.setdefault(item_id_int, []).append(
+                    {
+                        "warehouse_code": wh,
+                        "warehouse_id": wh_id,
+                        "created_at": str(layer.get("created_at", "") or ""),
+                        "rec_id": rec_id,
+                        "line_idx": line_idx,
+                        "qty": qty,
+                        "price": float(layer.get("price", 0.0) or 0.0),
+                    }
+                )
+
+    item_ids = list(pooled_layers.keys())
+    item_qty_map: Dict[int, int] = {}
+    if item_ids:
+        for row_id, row_qty in db.query(ItemModel.id, ItemModel.quantity).filter(ItemModel.id.in_(item_ids)).all():
+            item_qty_map[int(row_id)] = int(row_qty or 0)
+
+    valued_by_warehouse: Dict[str, float] = {}
+    for item_id_int, item_layers in pooled_layers.items():
+        budget = max(0, item_qty_map.get(item_id_int, 0))
+        if budget <= 0:
+            continue
+        item_layers.sort(
+            key=lambda l: (l["created_at"], l["warehouse_id"], l["rec_id"], l["line_idx"]),
+            reverse=True,
+        )
+        for layer in item_layers:
+            if budget <= 0:
+                break
+            counted = min(layer["qty"], budget)
+            wh_code_key = layer["warehouse_code"]
+            valued_by_warehouse[wh_code_key] = valued_by_warehouse.get(wh_code_key, 0.0) + (counted * layer["price"])
+            budget -= counted
+
+    total_fifo_value = 0.0
+    for wh in list(by_warehouse.keys()):
+        wh_value = float(valued_by_warehouse.get(wh, 0.0))
         by_warehouse[wh]["fifo_inventory_value"] = round(wh_value, 2)
         total_fifo_value += wh_value
 

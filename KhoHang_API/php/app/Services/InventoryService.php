@@ -284,7 +284,11 @@ class InventoryService
         $out = [];
         foreach ($layers as $key => $layer) {
             if ($layer['qty'] > 0) {
-                $out[$key] = ['qty' => $layer['qty'], 'price' => $layer['price']];
+                $out[$key] = [
+                    'qty' => $layer['qty'],
+                    'price' => $layer['price'],
+                    'created_at' => $layer['created_at'],
+                ];
             }
         }
 
@@ -720,25 +724,23 @@ class InventoryService
             }
         }
 
-        $warehousesQuery = DB::table('warehouses')->orderBy('id');
-        if ($whFilter !== null) {
-            $warehousesQuery->where('code', $whFilter);
-        }
-        $warehouses = $warehousesQuery->get(['code', 'name']);
+        $allWarehouses = DB::table('warehouses')->orderBy('id')->get(['id', 'code', 'name']);
         $warehouseNames = [];
         $byWarehouse = [];
-        foreach ($warehouses as $w) {
+        foreach ($allWarehouses as $w) {
             $code = (string) $w->code;
             $warehouseNames[$code] = (string) $w->name;
-            $byWarehouse[$code] = [
-                'warehouse_code' => $code,
-                'warehouse_name' => (string) $w->name,
-                'revenue' => 0.0,
-                'cogs' => 0.0,
-                'profit' => 0.0,
-                'margin_percent' => 0.0,
-                'fifo_inventory_value' => 0.0,
-            ];
+            if ($whFilter === null || $code === $whFilter) {
+                $byWarehouse[$code] = [
+                    'warehouse_code' => $code,
+                    'warehouse_name' => (string) $w->name,
+                    'revenue' => 0.0,
+                    'cogs' => 0.0,
+                    'profit' => 0.0,
+                    'margin_percent' => 0.0,
+                    'fifo_inventory_value' => 0.0,
+                ];
+            }
         }
 
         $totalRevenue = 0.0;
@@ -812,20 +814,90 @@ class InventoryService
             }
         }
 
-        // Compute remaining FIFO inventory valuation across every warehouse in scope.
-        $totalFifoValue = 0.0;
-        foreach (array_keys($byWarehouse) as $wh) {
+        // Compute remaining FIFO inventory valuation globally across all warehouses capped to physical stock,
+        // then project to the requested warehouse filter so filtered and unfiltered totals agree 1:1.
+        $manualOutByWh = [];
+        foreach (DB::table('stock_transactions')
+            ->selectRaw('warehouse_code, item_id, SUM(quantity) as total_out')
+            ->whereNull('voucher_id')
+            ->whereNotNull('warehouse_code')
+            ->where('warehouse_code', '!=', '')
+            ->where('type', 'out')
+            ->groupBy('warehouse_code', 'item_id')
+            ->get() as $txRow) {
+            $manualOutByWh[(string) $txRow->warehouse_code][(int) $txRow->item_id] = (int) $txRow->total_out;
+        }
+
+        $pooledLayers = [];
+        foreach ($allWarehouses as $w) {
+            $wh = (string) $w->code;
+            $whId = (int) $w->id;
             $whLines = self::fifoLines($wh);
-            $whValue = 0.0;
             foreach (array_keys($whLines) as $itemIdKey) {
                 if ($itemIdKey === '' || ! ctype_digit((string) $itemIdKey)) {
                     continue;
                 }
-                $layers = self::fifoLayers((int) $itemIdKey, $wh, $whLines);
-                foreach ($layers as $layer) {
-                    $whValue += ((int) $layer['qty']) * ((float) $layer['price']);
+                $itemId = (int) $itemIdKey;
+                $layers = self::fifoLayers($itemId, $wh, $whLines);
+                $manualOut = $manualOutByWh[$wh][$itemId] ?? 0;
+                if ($manualOut > 0) {
+                    $rem = $manualOut;
+                    foreach ($layers as $k => &$layer) {
+                        if ($rem <= 0) {
+                            break;
+                        }
+                        $take = min((int) $layer['qty'], $rem);
+                        $layer['qty'] -= $take;
+                        $rem -= $take;
+                    }
+                    unset($layer);
+                }
+                foreach ($layers as $layerKey => $layer) {
+                    $qty = (int) ($layer['qty'] ?? 0);
+                    if ($qty <= 0) {
+                        continue;
+                    }
+                    [$recId, $lineIdxStr] = array_pad(explode('#', (string) $layerKey, 2), 2, '0');
+                    $pooledLayers[$itemId][] = [
+                        'warehouse_code' => $wh,
+                        'warehouse_id' => $whId,
+                        'created_at' => (string) ($layer['created_at'] ?? ''),
+                        'rec_id' => (string) $recId,
+                        'line_idx' => (int) $lineIdxStr,
+                        'qty' => $qty,
+                        'price' => (float) ($layer['price'] ?? 0.0),
+                    ];
                 }
             }
+        }
+
+        $itemIds = array_keys($pooledLayers);
+        $itemQtyMap = $itemIds ? DB::table('items')->whereIn('id', $itemIds)->pluck('quantity', 'id')->all() : [];
+        $valuedByWarehouse = [];
+        foreach ($pooledLayers as $itemId => $itemLayers) {
+            $budget = max(0, (int) ($itemQtyMap[$itemId] ?? 0));
+            if ($budget <= 0) {
+                continue;
+            }
+            usort($itemLayers, static fn ($a, $b) => [
+                $b['created_at'], $b['warehouse_id'], $b['rec_id'], $b['line_idx'],
+            ] <=> [
+                $a['created_at'], $a['warehouse_id'], $a['rec_id'], $a['line_idx'],
+            ]);
+            foreach ($itemLayers as $layer) {
+                if ($budget <= 0) {
+                    break;
+                }
+                $counted = min($layer['qty'], $budget);
+                $whCode = $layer['warehouse_code'];
+                $valuedByWarehouse[$whCode] = ($valuedByWarehouse[$whCode] ?? 0.0) + ($counted * $layer['price']);
+                $budget -= $counted;
+            }
+        }
+
+        $totalFifoValue = 0.0;
+        foreach (array_keys($byWarehouse) as $wh) {
+            $whValue = (float) ($valuedByWarehouse[$wh] ?? 0.0);
             $byWarehouse[$wh]['fifo_inventory_value'] = round($whValue, 2);
             $totalFifoValue += $whValue;
         }

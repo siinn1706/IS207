@@ -557,7 +557,7 @@ class StockController
         $out = [];
         foreach (DB::table('items')->get() as $i) {
             $qty = (int) ($i->quantity ?: 0);
-            $min = (int) ($i->min_stock ?: 10);
+            $min = $i->min_stock !== null ? (int) $i->min_stock : 10;
             if ($qty < $min) {
                 $out[] = ['name' => $i->name, 'stock' => $qty, 'min' => $min, 'status' => $qty <= 0 ? 'danger' : 'warning'];
             }

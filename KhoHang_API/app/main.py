@@ -580,7 +580,10 @@ def get_items(
     if supplier_id is not None:
         query = query.filter(ItemModel.supplier_id == supplier_id)
     if low_stock:
-        query = query.filter(or_(ItemModel.quantity <= ItemModel.min_stock, ItemModel.quantity == None))
+        query = query.filter(
+            func.coalesce(ItemModel.min_stock, 10) > 0,
+            func.coalesce(ItemModel.quantity, 0) < func.coalesce(ItemModel.min_stock, 10),
+        )
 
     sort_map = {
         "name": ItemModel.name,
@@ -765,10 +768,17 @@ def get_items_alerts(db: Session = Depends(get_db), current_user: dict = Depends
     
     for item in items:
         current_stock = item.quantity or 0
-        min_stock = item.min_stock or 10
+        min_stock = int(item.min_stock) if item.min_stock is not None else 10
         max_stock = max(min_stock * 10, 100)
-        
-        if current_stock <= 0 or current_stock < min_stock * 0.2:
+
+        if min_stock == 0:
+            if current_stock < 0:
+                status = "critical"
+            elif current_stock > max_stock:
+                status = "overstock"
+            else:
+                continue
+        elif current_stock <= 0 or current_stock < min_stock * 0.2:
             status = "critical"
         elif current_stock < min_stock * 0.5:
             status = "warning"
@@ -942,7 +952,9 @@ def create_transaction(
 def get_dashboard_stats(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     items = db.query(ItemModel).all()
     total_items = len(items)
-    low_stock_count = sum(1 for i in items if (i.quantity or 0) < (i.min_stock or 10))
+    low_stock_count = sum(
+        1 for i in items if (i.quantity or 0) < (int(i.min_stock) if i.min_stock is not None else 10)
+    )
     total_value = sum((i.quantity or 0) * i.price for i in items)
     
     recent_transactions = db.query(StockTransactionModel).order_by(
@@ -1807,7 +1819,7 @@ def get_low_stock_items(db: Session = Depends(get_db), current_user: dict = Depe
     result = []
     for item in items:
         quantity = item.quantity or 0
-        min_stock = item.min_stock or 10
+        min_stock = int(item.min_stock) if item.min_stock is not None else 10
         if quantity < min_stock:
             item_status = "danger" if quantity <= 0 else "warning"
             result.append({

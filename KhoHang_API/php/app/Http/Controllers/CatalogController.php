@@ -225,7 +225,7 @@ class CatalogController
             $query->where('supplier_id', $q['supplier_id']);
         }
         if ($q['low_stock']) {
-            $query->where(fn ($w) => $w->whereColumn('quantity', '<=', 'min_stock')->orWhereNull('quantity'));
+            $query->whereRaw('COALESCE(min_stock, 10) > 0 AND COALESCE(quantity, 0) < COALESCE(min_stock, 10)');
         }
         $sorts = [
             'name' => ['name', 'asc'], 'name_desc' => ['name', 'desc'],
@@ -458,9 +458,17 @@ class CatalogController
         $alerts = [];
         foreach (DB::table('items')->get() as $item) {
             $current = (int) ($item->quantity ?: 0);
-            $min = (int) ($item->min_stock ?: 10);
+            $min = $item->min_stock !== null ? (int) $item->min_stock : 10;
             $max = max($min * 10, 100);
-            if ($current <= 0 || $current < $min * 0.2) {
+            if ($min === 0) {
+                if ($current < 0) {
+                    $status = 'critical';
+                } elseif ($current > $max) {
+                    $status = 'overstock';
+                } else {
+                    continue;
+                }
+            } elseif ($current <= 0 || $current < $min * 0.2) {
                 $status = 'critical';
             } elseif ($current < $min * 0.5) {
                 $status = 'warning';
@@ -649,7 +657,8 @@ class CatalogController
         $low = 0;
         $value = 0.0;
         foreach ($items as $i) {
-            if ((int) ($i->quantity ?: 0) < (int) ($i->min_stock ?: 10)) {
+            $min = $i->min_stock !== null ? (int) $i->min_stock : 10;
+            if ((int) ($i->quantity ?: 0) < $min) {
                 $low++;
             }
             $value += (int) ($i->quantity ?: 0) * (float) $i->price;
