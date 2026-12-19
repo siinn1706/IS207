@@ -24,7 +24,11 @@ $get = function (string $key, $default = null) use ($legacyEnv) {
         return $v;
     }
 
-    return $legacyEnv[$key] ?? $default;
+    if (isset($legacyEnv[$key]) && $legacyEnv[$key] !== '') {
+        return $legacyEnv[$key];
+    }
+
+    return $default;
 };
 
 $dataDir = $get('KHOHANG_DATA_DIR', dirname(__DIR__, 2).'/data');
@@ -35,7 +39,7 @@ return [
     'templates_dir' => $get('KHOHANG_TEMPLATES_DIR', dirname(__DIR__, 2).'/templates'),
 
     'jwt_secret' => (string) $get('JWT_SECRET', ''),
-    'jwt_exp_days' => (int) $get('JWT_EXP_DAYS', 7),
+    'jwt_exp_days' => max(1, (int) $get('JWT_EXP_DAYS', 7)),
 
     'smtp' => [
         'host' => $get('SMTP_HOST', 'smtp.gmail.com'),
