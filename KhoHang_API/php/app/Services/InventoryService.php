@@ -407,8 +407,14 @@ class InventoryService
 
     public static function createStockOut(array $data, array $user): object
     {
+        $normPurpose = (string) preg_replace('/\s+/u', ' ', trim((string) ($data['purpose'] ?? '')));
+        if ($normPurpose === '') {
+            Http::fail(400, 'Mục đích xuất kho không được để trống');
+        }
+        $canonicalPurpose = mb_strtolower($normPurpose, 'UTF-8') === 'bán hàng' ? 'Bán hàng' : $normPurpose;
+
         $now = Legacy::now();
-        $record = DB::transaction(function () use ($data, $user, $now) {
+        $record = DB::transaction(function () use ($data, $user, $now, $canonicalPurpose) {
             self::ensureWarehouseExists($data['warehouse_code']);
             $recordId = self::nextId('stock_out_records', 'PX', $data['warehouse_code'], $data['date']);
             $payload = [];
@@ -432,9 +438,13 @@ class InventoryService
                 DB::table('items')->where('id', $itemId)->update([
                     'quantity' => $qGlobal - $it['quantity'], 'updated_at' => $now,
                 ]);
-                [$price, $note] = self::validateSellPrice($item, $it['sell_price']);
-                if ($note) {
-                    $audit[] = $note;
+                if ($canonicalPurpose === 'Bán hàng') {
+                    [$price, $note] = self::validateSellPrice($item, $it['sell_price']);
+                    if ($note) {
+                        $audit[] = $note;
+                    }
+                } else {
+                    $price = $it['sell_price'] !== null ? (float) $it['sell_price'] : 0.0;
                 }
                 [$fifo, $allocation] = self::fifoIssue($layers[$itemId], $it['quantity'], (float) ($item->price ?: 0));
                 $avg = $it['quantity'] > 0 ? $fifo / $it['quantity'] : 0;
@@ -448,7 +458,7 @@ class InventoryService
             }
             $totalQty = array_sum(array_column($payload, 'quantity'));
             $totalAmt = null;
-            if ($data['purpose'] === 'Bán hàng') {
+            if ($canonicalPurpose === 'Bán hàng') {
                 $totalAmt = 0.0;
                 foreach ($payload as $p) {
                     $totalAmt += ($p['price'] ?: 0) * $p['quantity'];
@@ -462,7 +472,7 @@ class InventoryService
                 'id' => $recordId,
                 'warehouse_code' => $data['warehouse_code'],
                 'recipient' => $data['recipient'],
-                'purpose' => $data['purpose'],
+                'purpose' => $canonicalPurpose,
                 'date' => $data['date'],
                 'note' => $note,
                 'tax_rate' => $data['tax_rate'] ?: 0.0,

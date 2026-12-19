@@ -90,7 +90,7 @@ class StockController
     public function createStockIn(Request $r)
     {
         $user = Auth::user($r);
-        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'supplier' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'item' => ['fields' => [
+        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'supplier' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'max_items' => 200, 'item' => ['fields' => [
             'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
             'price' => ['float', 'default' => 0.0, 'ge' => 0],
         ]]]]);
@@ -158,7 +158,7 @@ class StockController
     public function createStockOut(Request $r)
     {
         $user = Auth::user($r);
-        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'recipient' => 'str', 'purpose' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'item' => ['fields' => [
+        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'recipient' => 'str', 'purpose' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'max_items' => 200, 'item' => ['fields' => [
             'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
             'sell_price' => ['?float', 'default' => null, 'ge' => 0],
         ]]]]);

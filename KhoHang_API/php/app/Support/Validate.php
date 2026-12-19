@@ -126,6 +126,14 @@ class Validate
                         'input' => $value, 'ctx' => ['field_type' => 'List', 'min_length' => $n, 'actual_length' => count($value)],
                     ];
                 }
+                if (isset($spec['max_items']) && count($value) > $spec['max_items']) {
+                    $n = $spec['max_items'];
+                    $this->errors[] = [
+                        'type' => 'too_long', 'loc' => $loc,
+                        'msg' => "List should have at most $n item".($n == 1 ? '' : 's').' after validation, not '.count($value),
+                        'input' => $value, 'ctx' => ['field_type' => 'List', 'max_length' => $n, 'actual_length' => count($value)],
+                    ];
+                }
                 if (! isset($spec['item'])) {
                     return $value;
                 }

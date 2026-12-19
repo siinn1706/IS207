@@ -398,7 +398,7 @@ class StockInBatchCreate(BaseModel):
     payment_method: str = PaymentMethod.CASH.value  # tiền_mặt, chuyển_khoản, công_nợ
     payment_bank_account: str = ""  # Số TK nếu chuyển khoản
     payment_bank_name: str = ""  # Tên ngân hàng nếu chuyển khoản
-    items: List[StockInItemCreate] = Field(..., min_length=1)
+    items: List[StockInItemCreate] = Field(..., min_length=1, max_length=200)
 
 
 class StockInItem(BaseModel):
@@ -446,7 +446,7 @@ class StockOutBatchCreate(BaseModel):
     payment_method: str = PaymentMethod.CASH.value  # tiền_mặt, chuyển_khoản, công_nợ
     payment_bank_account: str = ""  # Số TK nếu chuyển khoản
     payment_bank_name: str = ""  # Tên ngân hàng nếu chuyển khoản
-    items: List[StockOutItemCreate] = Field(..., min_length=1)
+    items: List[StockOutItemCreate] = Field(..., min_length=1, max_length=200)
 
 
 class StockOutItem(BaseModel):

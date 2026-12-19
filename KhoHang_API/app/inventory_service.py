@@ -482,6 +482,11 @@ async def create_stock_out_record(
     current_user: Optional[dict],
 ) -> StockOutRecordModel:
     """Create stock-out voucher with per-warehouse availability check and 2-pass FIFO costing."""
+    norm_purpose = re.sub(r"\s+", " ", (data.purpose or "").strip())
+    if not norm_purpose:
+        raise HTTPException(status_code=400, detail="Mục đích xuất kho không được để trống")
+    canonical_purpose = "Bán hàng" if norm_purpose.lower() == "bán hàng" else norm_purpose
+
     now = datetime.now(timezone.utc)
     actor_id = current_user.get("id") if current_user else None
     items_payload = []
@@ -525,13 +530,16 @@ async def create_stock_out_record(
             db_item.quantity = q_global - item.quantity  # type: ignore
             db_item.updated_at = now  # type: ignore
 
-            validated_price, price_audit_note = _validate_and_get_sell_price(
-                db_item,
-                item.sell_price,
-                str(db_item.name),
-            )
-            if price_audit_note:
-                price_audit_notes.append(price_audit_note)
+            if canonical_purpose == "Bán hàng":
+                validated_price, price_audit_note = _validate_and_get_sell_price(
+                    db_item,
+                    item.sell_price,
+                    str(db_item.name),
+                )
+                if price_audit_note:
+                    price_audit_notes.append(price_audit_note)
+            else:
+                validated_price = float(item.sell_price) if item.sell_price is not None else 0.0
 
             list_price = float(getattr(db_item, "price", 0) or 0)
             fifo_cost, allocation = fifo_issue(layers_by_item[item_db_id], item.quantity, list_price)
@@ -563,7 +571,7 @@ async def create_stock_out_record(
 
         total_qty = sum(i["quantity"] for i in items_payload)
         total_amt = None
-        if data.purpose == "Bán hàng":
+        if canonical_purpose == "Bán hàng":
             total_amt = sum((i["price"] or 0) * i["quantity"] for i in items_payload)
 
         combined_note = str(data.note or "").strip()
@@ -574,7 +582,7 @@ async def create_stock_out_record(
             id=record_id,
             warehouse_code=data.warehouse_code,
             recipient=data.recipient,
-            purpose=data.purpose,
+            purpose=canonical_purpose,
             date=data.date,
             note=combined_note,
             tax_rate=data.tax_rate or 0.0,
