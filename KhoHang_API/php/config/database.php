@@ -11,7 +11,7 @@ if (is_file($legacyEnvFile)) {
     try {
         $legacyEnv = Dotenv::parse((string) file_get_contents($legacyEnvFile));
     } catch (Throwable $e) {
-        error_log('[KhoHang config/database] Failed to parse shared env file: '.$e->getMessage());
+        error_log('[KhoHang config/database] Failed to parse shared env file ('.get_class($e).'); check file syntax.');
         $legacyEnv = [];
     }
 }
