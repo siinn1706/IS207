@@ -16,6 +16,7 @@ import re
 import uuid
 import asyncio
 
+from pathlib import Path
 from sqlalchemy import text
 from .database import (
     SessionLocal,
@@ -27,7 +28,9 @@ from .database import (
     RTMessageReactionModel,
     RTPinnedMessageModel,
     UploadedFileModel,
-    to_utc_iso  # Import timezone utility
+    DATA_DIR,
+    to_utc_iso,
+    immediate_transaction,
 )
 from .security import verify_token
 
@@ -720,7 +723,8 @@ async def handle_msg_pin(websocket: WebSocket, user_id: str, data: dict, db: Ses
     
     message = db.query(RTMessageModel).filter(
         RTMessageModel.id == message_id,
-        RTMessageModel.conversation_id == conversation_id
+        RTMessageModel.conversation_id == conversation_id,
+        RTMessageModel.deleted_at.is_(None),
     ).first()
     if not message:
         await manager.send_to_socket(websocket, {
@@ -743,33 +747,37 @@ async def handle_msg_pin(websocket: WebSocket, user_id: str, data: dict, db: Ses
         return
     
     pinned_at = datetime.now(timezone.utc)
-    pinned = RTPinnedMessageModel(
-        conversation_id=conversation_id,
-        message_id=message_id,
-        pinned_by=user_id,
-        pinned_at=pinned_at
-    )
-    db.add(pinned)
-    db.commit()
+    with immediate_transaction(db):
+        pinned = RTPinnedMessageModel(
+            conversation_id=conversation_id,
+            message_id=message_id,
+            pinned_by=user_id,
+            pinned_at=pinned_at
+        )
+        db.add(pinned)
+        db.flush()
+        pinned_at_iso = to_utc_iso(pinned_at)
+        member_ids = [
+            m.user_id
+            for m in db.query(RTConversationMemberModel).filter(
+                RTConversationMemberModel.conversation_id == conversation_id
+            ).all()
+        ]
     
     await manager.send_to_socket(websocket, {
         "type": "msg:pin:ack",
         "reqId": req_id,
-        "data": {"success": True, "pinnedAt": to_utc_iso(pinned_at)}
+        "data": {"success": True, "pinnedAt": pinned_at_iso}
     })
     
-    members = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id
-    ).all()
-    
-    for member in members:
-        await manager.send_to_user(member.user_id, {
+    for member_uid in member_ids:
+        await manager.send_to_user(member_uid, {
             "type": "msg:pinned",
             "data": {
                 "conversationId": conversation_id,
                 "messageId": message_id,
                 "pinnedBy": user_id,
-                "pinnedAt": to_utc_iso(pinned_at)
+                "pinnedAt": pinned_at_iso
             }
         })
 
@@ -804,33 +812,40 @@ async def handle_msg_unpin(websocket: WebSocket, user_id: str, data: dict, db: S
         })
         return
     
-    pinned = db.query(RTPinnedMessageModel).filter(
-        RTPinnedMessageModel.conversation_id == conversation_id,
-        RTPinnedMessageModel.message_id == message_id
-    ).first()
-    if not pinned:
+    with immediate_transaction(db):
+        pinned = db.query(RTPinnedMessageModel).filter(
+            RTPinnedMessageModel.conversation_id == conversation_id,
+            RTPinnedMessageModel.message_id == message_id
+        ).first()
+        if not pinned:
+            was_not_pinned = True
+            member_ids = []
+        else:
+            was_not_pinned = False
+            db.delete(pinned)
+            db.flush()
+            member_ids = [
+                m.user_id
+                for m in db.query(RTConversationMemberModel).filter(
+                    RTConversationMemberModel.conversation_id == conversation_id
+                ).all()
+            ]
+    if was_not_pinned:
         await manager.send_to_socket(websocket, {
             "type": "msg:unpin:ack",
             "reqId": req_id,
             "data": {"success": True, "wasNotPinned": True}
         })
         return
-    
-    db.delete(pinned)
-    db.commit()
-    
+
     await manager.send_to_socket(websocket, {
         "type": "msg:unpin:ack",
         "reqId": req_id,
         "data": {"success": True}
     })
-    
-    members = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id
-    ).all()
-    
-    for member in members:
-        await manager.send_to_user(member.user_id, {
+
+    for member_uid in member_ids:
+        await manager.send_to_user(member_uid, {
             "type": "msg:unpinned",
             "data": {
                 "conversationId": conversation_id,
@@ -858,12 +873,12 @@ async def handle_msg_edit(websocket: WebSocket, user_id: str, data: dict, db: Se
         })
         return
     
-    # Validate content length
-    if len(new_content) > 4000:
+    # Validate content type and length
+    if not isinstance(new_content, str) or len(new_content) > 4000:
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
-            "data": {"code": "INVALID_REQUEST", "message": "Content too long (max 4000 chars)"}
+            "data": {"code": "INVALID_REQUEST", "message": "Content must be a string up to 4000 chars"}
         })
         return
     
@@ -876,61 +891,56 @@ async def handle_msg_edit(websocket: WebSocket, user_id: str, data: dict, db: Se
         })
         return
 
-    # Check if message exists and user is the sender
-    msg = db.query(RTMessageModel).filter(
-        RTMessageModel.id == message_id,
-        RTMessageModel.conversation_id == conversation_id
-    ).first()
-    
-    if not msg:
+    err_code: Optional[str] = None
+    err_msg: Optional[str] = None
+    edited_at_iso = ""
+    message_dto: dict = {}
+    member_ids: list[str] = []
+    with immediate_transaction(db):
+        msg = db.query(RTMessageModel).filter(
+            RTMessageModel.id == message_id,
+            RTMessageModel.conversation_id == conversation_id
+        ).first()
+        if not msg:
+            err_code, err_msg = "NOT_FOUND", "Message not found"
+        elif msg.sender_id != user_id:
+            err_code, err_msg = "FORBIDDEN", "Can only edit your own messages"
+        elif msg.deleted_at:
+            err_code, err_msg = "FORBIDDEN", "Cannot edit deleted message"
+        else:
+            msg.content = new_content
+            msg.edited_at = datetime.now(timezone.utc)
+            db.flush()
+            sender = db.query(UserModel).filter(UserModel.id == user_id).first()
+            edited_at_iso = to_utc_iso(msg.edited_at)
+            message_dto = {
+                "id": msg.id,
+                "conversationId": msg.conversation_id,
+                "senderId": msg.sender_id,
+                "clientMessageId": msg.client_message_id,
+                "content": msg.content,
+                "contentType": msg.content_type,
+                "attachments": msg.attachments_json,
+                "createdAt": to_utc_iso(msg.created_at),
+                "editedAt": edited_at_iso,
+                "deletedAt": None,
+                "senderEmail": sender.email if sender else None,
+                "senderDisplayName": sender.display_name if sender else None,
+                "senderAvatarUrl": sender.avatar_url if sender else None
+            }
+            member_ids = [
+                m.user_id
+                for m in db.query(RTConversationMemberModel).filter(
+                    RTConversationMemberModel.conversation_id == conversation_id
+                ).all()
+            ]
+    if err_code:
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
-            "data": {"code": "NOT_FOUND", "message": "Message not found"}
+            "data": {"code": err_code, "message": err_msg}
         })
         return
-    
-    if msg.sender_id != user_id:
-        await manager.send_to_socket(websocket, {
-            "type": "error",
-            "reqId": req_id,
-            "data": {"code": "FORBIDDEN", "message": "Can only edit your own messages"}
-        })
-        return
-    
-    if msg.deleted_at:
-        await manager.send_to_socket(websocket, {
-            "type": "error",
-            "reqId": req_id,
-            "data": {"code": "FORBIDDEN", "message": "Cannot edit deleted message"}
-        })
-        return
-    
-    # Update message
-    msg.content = new_content
-    msg.edited_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(msg)
-    
-    # Load sender info
-    sender = db.query(UserModel).filter(UserModel.id == user_id).first()
-    
-    # Build updated message DTO
-    message_dto = {
-        "id": msg.id,
-        "conversationId": msg.conversation_id,
-        "senderId": msg.sender_id,
-        "clientMessageId": msg.client_message_id,
-        "content": msg.content,
-        "contentType": msg.content_type,
-        "attachments": msg.attachments_json,
-        "createdAt": to_utc_iso(msg.created_at),
-        "editedAt": to_utc_iso(msg.edited_at),
-        "deletedAt": None,
-        "senderEmail": sender.email if sender else None,
-        "senderDisplayName": sender.display_name if sender else None,
-        "senderAvatarUrl": sender.avatar_url if sender else None
-    }
     
     # Send ACK to sender
     await manager.send_to_socket(websocket, {
@@ -939,17 +949,13 @@ async def handle_msg_edit(websocket: WebSocket, user_id: str, data: dict, db: Se
         "data": {
             "conversationId": conversation_id,
             "messageId": message_id,
-            "editedAt": to_utc_iso(msg.edited_at)
+            "editedAt": edited_at_iso
         }
     })
     
     # Broadcast msg:edit to all members
-    members = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id
-    ).all()
-    
-    for member in members:
-        await manager.send_to_user(member.user_id, {
+    for member_uid in member_ids:
+        await manager.send_to_user(member_uid, {
             "type": "msg:edit",
             "data": {"message": message_dto}
         })
@@ -997,7 +1003,6 @@ async def handle_msg_delete(websocket: WebSocket, user_id: str, data: dict, db: 
         return
     
     if delete_for_everyone:
-        # Only sender can delete for everyone
         if msg.sender_id != user_id:
             await manager.send_to_socket(websocket, {
                 "type": "error",
@@ -1005,56 +1010,131 @@ async def handle_msg_delete(websocket: WebSocket, user_id: str, data: dict, db: 
                 "data": {"code": "FORBIDDEN", "message": "Can only delete your own messages for everyone"}
             })
             return
-        
-        # Soft delete: mark deleted_at and replace content
-        msg.deleted_at = datetime.now(timezone.utc)
-        msg.content = "Tin nhắn đã bị thu hồi"
-        db.commit()
-        db.refresh(msg)
-        
-        # Load sender info
-        sender = db.query(UserModel).filter(UserModel.id == user_id).first()
-        
-        # Build updated message DTO
-        message_dto = {
-            "id": msg.id,
-            "conversationId": msg.conversation_id,
-            "senderId": msg.sender_id,
-            "clientMessageId": msg.client_message_id,
-            "content": msg.content,
-            "contentType": msg.content_type,
-            "attachments": msg.attachments_json,
-            "createdAt": to_utc_iso(msg.created_at),
-            "editedAt": to_utc_iso(msg.edited_at),
-            "deletedAt": to_utc_iso(msg.deleted_at),
-            "senderEmail": sender.email if sender else None,
-            "senderDisplayName": sender.display_name if sender else None,
-            "senderAvatarUrl": sender.avatar_url if sender else None
-        }
-        
-        # Send ACK to sender
+
+        files_to_unlink: list[str] = []
+        not_found = False
+        deleted_at_iso = ""
+        message_dto = {}
+        member_ids = []
+        with immediate_transaction(db):
+            target = db.query(RTMessageModel).filter(
+                RTMessageModel.id == message_id,
+                RTMessageModel.conversation_id == conversation_id
+            ).first()
+            if not target:
+                not_found = True
+            else:
+                old_attachments = target.attachments_json
+                target.deleted_at = datetime.now(timezone.utc)
+                target.content = "Tin nhắn đã bị thu hồi"
+                target.content_type = "text"
+                target.attachments_json = None
+                db.query(RTPinnedMessageModel).filter(
+                    RTPinnedMessageModel.conversation_id == conversation_id,
+                    RTPinnedMessageModel.message_id == message_id,
+                ).delete(synchronize_session=False)
+                db.flush()
+
+                if isinstance(old_attachments, list):
+                    seen_urls: set[str] = set()
+                    for att in old_attachments:
+                        if not isinstance(att, dict) or not isinstance(att.get("url"), str):
+                            continue
+                        url = att["url"]
+                        if url in seen_urls:
+                            continue
+                        seen_urls.add(url)
+                        match = RT_ATTACHMENT_URL_RE.match(url)
+                        if not match:
+                            continue
+                        filename = match.group(1)
+                        rows = db.execute(
+                            text(
+                                "SELECT attachments_json FROM rt_messages "
+                                "WHERE deleted_at IS NULL AND attachments_json LIKE :pat ESCAPE '\\'"
+                            ),
+                            {"pat": _escape_like(filename)},
+                        ).fetchall()
+                        still_ref = False
+                        for (raw_json,) in rows:
+                            if not raw_json:
+                                continue
+                            try:
+                                parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                            except Exception:
+                                continue
+                            if isinstance(parsed, list) and any(
+                                isinstance(item, dict) and item.get("url") == url for item in parsed
+                            ):
+                                still_ref = True
+                                break
+                        if not still_ref:
+                            db.query(UploadedFileModel).filter(
+                                UploadedFileModel.folder == "rt_files",
+                                UploadedFileModel.filename == filename,
+                            ).delete(synchronize_session=False)
+                            files_to_unlink.append(filename)
+
+                sender = db.query(UserModel).filter(UserModel.id == user_id).first()
+                deleted_at_iso = to_utc_iso(target.deleted_at)
+                message_dto = {
+                    "id": target.id,
+                    "conversationId": target.conversation_id,
+                    "senderId": target.sender_id,
+                    "clientMessageId": target.client_message_id,
+                    "content": "Tin nhắn đã bị thu hồi",
+                    "contentType": "text",
+                    "attachments": None,
+                    "createdAt": to_utc_iso(target.created_at),
+                    "editedAt": to_utc_iso(target.edited_at),
+                    "deletedAt": deleted_at_iso,
+                    "senderEmail": sender.email if sender else None,
+                    "senderDisplayName": sender.display_name if sender else None,
+                    "senderAvatarUrl": sender.avatar_url if sender else None
+                }
+                member_ids = [
+                    m.user_id
+                    for m in db.query(RTConversationMemberModel).filter(
+                        RTConversationMemberModel.conversation_id == conversation_id
+                    ).all()
+                ]
+                db.flush()
+
+        if not_found:
+            await manager.send_to_socket(websocket, {
+                "type": "error",
+                "reqId": req_id,
+                "data": {"code": "NOT_FOUND", "message": "Message not found"}
+            })
+            return
+
+        rt_files_dir = (DATA_DIR / "uploads" / "rt_files").resolve()
+        for filename in files_to_unlink:
+            if Path(filename).name != filename:
+                continue
+            target_path = rt_files_dir / filename
+            try:
+                if not target_path.is_symlink() and target_path.resolve().parent == rt_files_dir and target_path.is_file():
+                    target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         await manager.send_to_socket(websocket, {
             "type": "msg:delete:ack",
             "reqId": req_id,
             "data": {
                 "conversationId": conversation_id,
                 "messageId": message_id,
-                "deletedAt": to_utc_iso(msg.deleted_at)
+                "deletedAt": deleted_at_iso
             }
         })
-        
-        # Broadcast msg:delete to all members
-        members = db.query(RTConversationMemberModel).filter(
-            RTConversationMemberModel.conversation_id == conversation_id
-        ).all()
-        
-        for member in members:
-            await manager.send_to_user(member.user_id, {
+
+        for member_uid in member_ids:
+            await manager.send_to_user(member_uid, {
                 "type": "msg:delete",
                 "data": {"message": message_dto}
             })
     else:
-        # Delete for me only - just send ACK (client handles locally)
         await manager.send_to_socket(websocket, {
             "type": "msg:delete:ack",
             "reqId": req_id,
@@ -1084,12 +1164,12 @@ async def handle_msg_react(websocket: WebSocket, user_id: str, data: dict, db: S
         })
         return
     
-    # Validate emoji length
-    if len(emoji) > 10:
+    # Validate emoji type and length
+    if not isinstance(emoji, str) or len(emoji) > 10:
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
-            "data": {"code": "INVALID_REQUEST", "message": "Emoji too long (max 10 chars)"}
+            "data": {"code": "INVALID_REQUEST", "message": "Emoji must be a string up to 10 chars"}
         })
         return
     
@@ -1102,44 +1182,49 @@ async def handle_msg_react(websocket: WebSocket, user_id: str, data: dict, db: S
         })
         return
 
-    # Check message exists
-    msg = db.query(RTMessageModel).filter(
-        RTMessageModel.id == message_id,
-        RTMessageModel.conversation_id == conversation_id
-    ).first()
+    not_found = False
+    action = ""
+    member_ids: list[str] = []
+    with immediate_transaction(db):
+        msg = db.query(RTMessageModel).filter(
+            RTMessageModel.id == message_id,
+            RTMessageModel.conversation_id == conversation_id
+        ).first()
+        if not msg:
+            not_found = True
+        else:
+            existing = db.query(RTMessageReactionModel).filter(
+                RTMessageReactionModel.message_id == message_id,
+                RTMessageReactionModel.user_id == user_id,
+                RTMessageReactionModel.emoji == emoji
+            ).first()
 
-    if not msg:
+            action = "removed" if existing else "added"
+            if existing:
+                db.delete(existing)
+            else:
+                reaction = RTMessageReactionModel(
+                    message_id=message_id,
+                    user_id=user_id,
+                    emoji=emoji,
+                    created_at=datetime.now(timezone.utc)
+                )
+                db.add(reaction)
+            db.flush()
+            member_ids = [
+                m.user_id
+                for m in db.query(RTConversationMemberModel).filter(
+                    RTConversationMemberModel.conversation_id == conversation_id
+                ).all()
+            ]
+
+    if not_found:
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
             "data": {"code": "NOT_FOUND", "message": "Message not found"}
         })
         return
-    
-    # Check if reaction already exists (toggle behavior)
-    existing = db.query(RTMessageReactionModel).filter(
-        RTMessageReactionModel.message_id == message_id,
-        RTMessageReactionModel.user_id == user_id,
-        RTMessageReactionModel.emoji == emoji
-    ).first()
-    
-    action = "removed" if existing else "added"
-    
-    if existing:
-        # Remove reaction
-        db.delete(existing)
-        db.commit()
-    else:
-        # Add reaction
-        reaction = RTMessageReactionModel(
-            message_id=message_id,
-            user_id=user_id,
-            emoji=emoji,
-            created_at=datetime.now(timezone.utc)
-        )
-        db.add(reaction)
-        db.commit()
-        db.refresh(reaction)
     
     # Send ACK to sender
     await manager.send_to_socket(websocket, {
@@ -1155,12 +1240,8 @@ async def handle_msg_react(websocket: WebSocket, user_id: str, data: dict, db: S
     })
     
     # Broadcast to all members in conversation
-    members = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id
-    ).all()
-    
-    for member in members:
-        await manager.send_to_user(member.user_id, {
+    for member_uid in member_ids:
+        await manager.send_to_user(member_uid, {
             "type": "msg:react",
             "data": {
                 "conversationId": conversation_id,
@@ -1168,7 +1249,7 @@ async def handle_msg_react(websocket: WebSocket, user_id: str, data: dict, db: S
                 "emoji": emoji,
                 "userId": user_id,
                 "action": action,
-                "createdAt": datetime.now(timezone.utc).isoformat()
+                "createdAt": to_utc_iso(datetime.now(timezone.utc))
             }
         })
 
@@ -1323,6 +1404,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                 })
                 continue
 
+            req_id = None
             try:
                 data = json.loads(data_raw)
                 if not isinstance(data, dict):
@@ -1396,6 +1478,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                 debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
                 await manager.send_to_socket(websocket, {
                     "type": "error",
+                    "reqId": req_id,
                     "data": {
                         "code": "INTERNAL_ERROR",
                         "message": str(e) if debug_mode else "Internal server error",

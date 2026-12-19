@@ -355,7 +355,7 @@ class RtController
         if (! self::isMember($conversationId, $uid)) {
             Http::fail(403, 'Not a conversation member');
         }
-        if (! DB::table('rt_messages')->where('id', $messageId)->where('conversation_id', $conversationId)->exists()) {
+        if (! DB::table('rt_messages')->where('id', $messageId)->where('conversation_id', $conversationId)->whereNull('deleted_at')->exists()) {
             Http::fail(404, 'Message not found');
         }
         if (DB::table('rt_pinned_messages')->where('conversation_id', $conversationId)->where('message_id', $messageId)->exists()) {

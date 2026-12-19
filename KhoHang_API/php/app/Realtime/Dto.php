@@ -11,14 +11,15 @@ class Dto
     /** @param callable(?string):?string $ts formatter for created/edited/deleted */
     public static function message(object $m, ?object $sender, callable $ts, bool $withReply = true): array
     {
+        $isDeleted = $m->deleted_at !== null && $m->deleted_at !== '';
         $dto = [
             'id' => $m->id,
             'conversationId' => $m->conversation_id,
             'senderId' => $m->sender_id,
             'clientMessageId' => $m->client_message_id,
-            'content' => $m->content,
-            'contentType' => $m->content_type,
-            'attachments' => Legacy::json($m->attachments_json),
+            'content' => $isDeleted ? 'Tin nhắn đã bị thu hồi' : $m->content,
+            'contentType' => $isDeleted ? 'text' : $m->content_type,
+            'attachments' => $isDeleted ? null : Legacy::json($m->attachments_json),
         ];
         if ($withReply) {
             $dto['replyToId'] = $m->reply_to_id;

@@ -3,6 +3,7 @@
 namespace App\Realtime;
 
 use App\Support\Http;
+use App\Support\Images;
 use App\Support\Jwt;
 use App\Support\Legacy;
 use App\Support\Realtime;
@@ -406,12 +407,12 @@ class RtServer
             return;
         }
         $this->lastPong[$c->id] = $now;
+        $reqId = is_array($frame) ? ($frame['reqId'] ?? null) : null;
         try {
             if (! is_array($frame) || array_is_list($frame) && $frame !== []) {
                 throw new \RuntimeException("'".get_debug_type($frame)."' object has no attribute 'get'");
             }
             $type = $frame['type'] ?? null;
-            $reqId = $frame['reqId'] ?? null;
             $data = array_key_exists('data', $frame) ? $frame['data'] : [];
             if (! is_array($data)) {
                 throw new \RuntimeException("'".get_debug_type($data)."' object does not support item assignment");
@@ -437,7 +438,7 @@ class RtServer
             });
         } catch (\Throwable $e) {
             Worker::safeEcho('[WS] Error handling event: '.$e->getMessage()."\n");
-            $this->toSocket($c, ['type' => 'error', 'data' => ['code' => 'INTERNAL_ERROR', 'message' => 'Internal server error']]);
+            $this->toSocket($c, ['type' => 'error', 'reqId' => $reqId, 'data' => ['code' => 'INTERNAL_ERROR', 'message' => 'Internal server error']]);
         }
     }
 
@@ -586,23 +587,28 @@ class RtServer
 
             return;
         }
-        if (self::strlenPy($content) > 4000) {
-            $this->error($c, $req, 'INVALID_REQUEST', 'Content too long (max 4000 chars)');
+        if (! is_string($content) || mb_strlen($content) > 4000) {
+            $this->error($c, $req, 'INVALID_REQUEST', 'Content must be a string up to 4000 chars');
 
             return;
+        }
+        if ($replyTo !== null) {
+            if (! is_string($replyTo) || $replyTo === '') {
+                $this->error($c, $req, 'INVALID_REQUEST', 'Invalid replyToId');
+
+                return;
+            }
+            if (! DB::table('rt_messages')->where('id', $replyTo)->where('conversation_id', $cid)->exists()) {
+                $this->error($c, $req, 'INVALID_REQUEST', 'Reply target not found in this conversation');
+
+                return;
+            }
         }
         $attErr = $this->validateAttachments($attachments, $uid);
         if ($attErr !== null) {
             $this->error($c, $req, $attErr[0], $attErr[1]);
 
             return;
-        }
-        if ($replyTo !== null && $replyTo !== '') {
-            if (! is_string($replyTo) || ! DB::table('rt_messages')->where('id', $replyTo)->where('conversation_id', $cid)->exists()) {
-                $this->error($c, $req, 'NOT_FOUND', 'Reply target message not found');
-
-                return;
-            }
         }
         $existing = DB::table('rt_messages')->where('sender_id', $uid)->where('client_message_id', $clientId)->first();
         if ($existing) {
@@ -808,7 +814,7 @@ class RtServer
 
             return;
         }
-        if (! DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->exists()) {
+        if (! DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->whereNull('deleted_at')->exists()) {
             $this->error($c, $req, 'NOT_FOUND', 'Message not found');
 
             return;
@@ -869,8 +875,8 @@ class RtServer
 
             return;
         }
-        if (self::strlenPy($content) > 4000) {
-            $this->error($c, $req, 'INVALID_REQUEST', 'Content too long (max 4000 chars)');
+        if (! is_string($content) || mb_strlen($content) > 4000) {
+            $this->error($c, $req, 'INVALID_REQUEST', 'Content must be a string up to 4000 chars');
 
             return;
         }
@@ -941,11 +947,71 @@ class RtServer
 
             return;
         }
-        DB::table('rt_messages')->where('id', $mid)->update(['deleted_at' => Legacy::now(), 'content' => 'Tin nhắn đã bị thu hồi']);
-        $msg = DB::table('rt_messages')->find($mid);
-        $dto = Dto::message($msg, DB::table('users')->find($uid), [Legacy::class, 'isoOffset'], withReply: false);
+        $urlsToUnlink = [];
+        $updated = DB::transaction(function () use ($cid, $mid, &$urlsToUnlink): object {
+            $row = DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->first();
+            $oldAttachments = $row ? Legacy::json($row->attachments_json) : null;
+            DB::table('rt_messages')->where('id', $mid)->update([
+                'deleted_at' => Legacy::now(),
+                'content' => 'Tin nhắn đã bị thu hồi',
+                'content_type' => 'text',
+                'attachments_json' => null,
+            ]);
+            DB::table('rt_pinned_messages')
+                ->where('conversation_id', $cid)
+                ->where('message_id', $mid)
+                ->delete();
+
+            if (is_array($oldAttachments)) {
+                $seenUrls = [];
+                foreach ($oldAttachments as $att) {
+                    if (! is_array($att) || ! is_string($att['url'] ?? null)) {
+                        continue;
+                    }
+                    $url = $att['url'];
+                    if (isset($seenUrls[$url])) {
+                        continue;
+                    }
+                    $seenUrls[$url] = true;
+                    if (! preg_match('#^/uploads/rt_files/([0-9a-f-]{36}\.[A-Za-z0-9]+)$#i', $url, $m)) {
+                        continue;
+                    }
+                    $filename = $m[1];
+                    $stillReferenced = false;
+                    $candidates = DB::table('rt_messages')
+                        ->whereNull('deleted_at')
+                        ->whereRaw("attachments_json LIKE ? ESCAPE '\\'", [Http::likeEscape($filename)])
+                        ->get(['attachments_json']);
+                    foreach ($candidates as $cand) {
+                        $list = Legacy::json($cand->attachments_json);
+                        if (! is_array($list)) {
+                            continue;
+                        }
+                        foreach ($list as $item) {
+                            if (is_array($item) && ($item['url'] ?? null) === $url) {
+                                $stillReferenced = true;
+                                break 2;
+                            }
+                        }
+                    }
+                    if (! $stillReferenced) {
+                        DB::table('uploaded_files')
+                            ->where('folder', 'rt_files')
+                            ->where('filename', $filename)
+                            ->delete();
+                        $urlsToUnlink[] = $url;
+                    }
+                }
+            }
+
+            return DB::table('rt_messages')->find($mid);
+        });
+        foreach ($urlsToUnlink as $url) {
+            Images::safeUnlinkUpload($url, 'rt_files', '/^[0-9a-f-]{36}\.[A-Za-z0-9]+$/i', 0);
+        }
+        $dto = Dto::message($updated, DB::table('users')->find($uid), [Legacy::class, 'isoOffset'], withReply: false);
         $this->toSocket($c, ['type' => 'msg:delete:ack', 'reqId' => $req, 'data' => [
-            'conversationId' => $cid, 'messageId' => $mid, 'deletedAt' => Legacy::isoOffset($msg->deleted_at),
+            'conversationId' => $cid, 'messageId' => $mid, 'deletedAt' => Legacy::isoOffset($updated->deleted_at),
         ]]);
         foreach ($this->memberIds($cid) as $m) {
             $this->toUser($m, ['type' => 'msg:delete', 'data' => ['message' => $dto]]);
@@ -963,8 +1029,8 @@ class RtServer
 
             return;
         }
-        if (self::strlenPy($emoji) > 10) {
-            $this->error($c, $req, 'INVALID_REQUEST', 'Emoji too long (max 10 chars)');
+        if (! is_string($emoji) || mb_strlen($emoji) > 10) {
+            $this->error($c, $req, 'INVALID_REQUEST', 'Emoji must be a string up to 10 chars');
 
             return;
         }
@@ -973,7 +1039,7 @@ class RtServer
 
             return;
         }
-        if (! DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->exists()) {
+        if (! DB::table('rt_messages')->where('id', $mid)->where('conversation_id', $cid)->whereNull('deleted_at')->exists()) {
             $this->error($c, $req, 'NOT_FOUND', 'Message not found');
 
             return;

@@ -916,14 +916,15 @@ def get_pinned_messages(
         msg = p.message
         message_dto = None
         if msg:
+            is_deleted = msg.deleted_at is not None
             message_dto = MessageDTO(
                 id=msg.id,
                 conversation_id=msg.conversation_id,
                 sender_id=msg.sender_id,
                 client_message_id=msg.client_message_id,
-                content=msg.content if not msg.deleted_at else "Tin nhắn đã bị thu hồi",
-                content_type=msg.content_type,
-                attachments=msg.attachments_json,
+                content="Tin nhắn đã bị thu hồi" if is_deleted else msg.content,
+                content_type="text" if is_deleted else msg.content_type,
+                attachments=None if is_deleted else msg.attachments_json,
                 reply_to_id=msg.reply_to_id,
                 created_at=ensure_utc(msg.created_at),
                 edited_at=ensure_utc(msg.edited_at),
@@ -972,29 +973,32 @@ def pin_message(
     
     message = db.query(RTMessageModel).filter(
         RTMessageModel.id == message_id,
-        RTMessageModel.conversation_id == conversation_id
+        RTMessageModel.conversation_id == conversation_id,
+        RTMessageModel.deleted_at.is_(None),
     ).first()
     if not message:
         raise HTTPException(404, "Message not found")
     
-    existing = db.query(RTPinnedMessageModel).filter(
-        RTPinnedMessageModel.conversation_id == conversation_id,
-        RTPinnedMessageModel.message_id == message_id
-    ).first()
-    if existing:
-        raise HTTPException(400, "Message already pinned")
-    
-    pinned_at = datetime.now(timezone.utc)
-    pinned = RTPinnedMessageModel(
-        conversation_id=conversation_id,
-        message_id=message_id,
-        pinned_by=current_user["id"],
-        pinned_at=pinned_at
-    )
-    db.add(pinned)
-    db.commit()
-    
-    return {"success": True, "pinnedAt": to_utc_iso(pinned_at)}
+    with immediate_transaction(db):
+        existing = db.query(RTPinnedMessageModel).filter(
+            RTPinnedMessageModel.conversation_id == conversation_id,
+            RTPinnedMessageModel.message_id == message_id
+        ).first()
+        if existing:
+            raise HTTPException(400, "Message already pinned")
+
+        pinned_at = datetime.now(timezone.utc)
+        pinned = RTPinnedMessageModel(
+            conversation_id=conversation_id,
+            message_id=message_id,
+            pinned_by=current_user["id"],
+            pinned_at=pinned_at
+        )
+        db.add(pinned)
+        db.flush()
+        pinned_at_iso = to_utc_iso(pinned_at)
+
+    return {"success": True, "pinnedAt": pinned_at_iso}
 
 
 @router.delete("/conversations/{conversation_id}/pin/{message_id}")
