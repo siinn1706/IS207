@@ -149,10 +149,15 @@ class RealtimeAndCliTest extends TestCase
             \RecursiveIteratorIterator::CHILD_FIRST
         );
         foreach ($it as $item) {
-            if ($item->isLink() || $item->isFile()) {
-                @unlink($item->getPathname());
+            $path = $item->getPathname();
+            if ($item->isLink()) {
+                if (! @unlink($path)) {
+                    @rmdir($path);
+                }
+            } elseif ($item->isFile()) {
+                @unlink($path);
             } elseif ($item->isDir()) {
-                @rmdir($item->getPathname());
+                @rmdir($path);
             }
         }
         @rmdir($dir);
@@ -173,7 +178,7 @@ class RealtimeAndCliTest extends TestCase
     }
 
     /** Run khohang:restore with a scratch default DB connection so RefreshDatabase's :memory: PDO stays intact. */
-    private function runRestoreIsolated(array $parameters, int $expectedExitCode): void
+    private function runRestoreIsolated(array $parameters, int $expectedExitCode, ?string $expectedOutput = null): void
     {
         $origDefault = (string) config('database.default');
         config([
@@ -185,7 +190,11 @@ class RealtimeAndCliTest extends TestCase
         ]);
         DB::setDefaultConnection('khohang_cli_scratch');
         try {
-            $this->artisan('khohang:restore', $parameters)->assertExitCode($expectedExitCode);
+            $pending = $this->artisan('khohang:restore', $parameters);
+            if ($expectedOutput !== null) {
+                $pending->expectsOutputToContain($expectedOutput);
+            }
+            $pending->assertExitCode($expectedExitCode)->execute();
         } finally {
             DB::purge('khohang_cli_scratch');
             DB::setDefaultConnection($origDefault);
@@ -624,6 +633,7 @@ class RealtimeAndCliTest extends TestCase
         @mkdir("$badTarget/uploads", 0775, true);
         @mkdir($outsideTargetDir, 0775, true);
         $junctions = [];
+        $ranAny = false;
 
         try {
             self::createSampleSqliteDb("$backupDir/data.db", 'valid-db');
@@ -634,56 +644,110 @@ class RealtimeAndCliTest extends TestCase
                 'uploads/rt_files/ok.txt' => hash_file('sha256', "$goodBackup/uploads/rt_files/ok.txt"),
             ]));
 
+            // Relative path segments (e.g. sub/..) must still restore cleanly on all OSes.
+            $relTarget = "$work/rel_target";
+            @mkdir("$work/sub_anchor", 0775, true);
+            $this->runRestoreIsolated([
+                'backup' => "$work/sub_anchor/../good_backup",
+                'target' => $relTarget,
+            ], 0);
+            $this->assertFileExists("$relTarget/data.db");
+            $this->assertSame('valid-upload', file_get_contents("$relTarget/uploads/rt_files/ok.txt"));
+
             $outside = "$work/secret_outside.txt";
             file_put_contents($outside, 'secret-content');
             $linkPath = "$backupDir/uploads/rt_files/linked.txt";
 
             if (@symlink($outside, $linkPath)) {
+                $ranAny = true;
                 file_put_contents("$backupDir/manifest.json", json_encode([
                     'data.db' => hash_file('sha256', "$backupDir/data.db"),
                     'uploads/rt_files/linked.txt' => hash_file('sha256', $outside),
                 ]));
 
-                $this->runRestoreIsolated(['backup' => $backupDir, 'target' => $targetDir, '--force' => true], 1);
+                $this->runRestoreIsolated(
+                    ['backup' => $backupDir, 'target' => $targetDir, '--force' => true],
+                    1,
+                    'Symlink rejected in backup'
+                );
+                $this->assertFileDoesNotExist("$targetDir/data.db");
                 $this->assertFileDoesNotExist("$targetDir/uploads/rt_files/linked.txt");
 
                 $this->assertTrue(@symlink($outsideTargetDir, "$badTarget/uploads/rt_files"));
-                $this->runRestoreIsolated(['backup' => $goodBackup, 'target' => $badTarget, '--force' => true], 1);
+                $this->runRestoreIsolated(
+                    ['backup' => $goodBackup, 'target' => $badTarget, '--force' => true],
+                    1,
+                    'Symlink rejected in target'
+                );
+                $this->assertFileDoesNotExist("$badTarget/data.db");
                 $this->assertFileDoesNotExist("$outsideTargetDir/ok.txt");
-            } elseif (PHP_OS_FAMILY === 'Windows') {
-                $outsideDir = "$work/outside_src";
-                @mkdir($outsideDir, 0775, true);
-                $outsideFile = "$outsideDir/linked.txt";
+            }
+
+            if (PHP_OS_FAMILY === 'Windows') {
+                $jBackupDir = "$work/j_backup";
+                $jTargetDir = "$work/j_target";
+                $jBadTarget = "$work/j_bad_target";
+                $jOutsideSrc = "$work/j_outside_src";
+                $jOutsideDst = "$work/j_outside_dst";
+                @mkdir("$jBackupDir/uploads", 0775, true);
+                @mkdir($jTargetDir, 0775, true);
+                @mkdir("$jBadTarget/uploads", 0775, true);
+                @mkdir($jOutsideSrc, 0775, true);
+                @mkdir($jOutsideDst, 0775, true);
+
+                self::createSampleSqliteDb("$jBackupDir/data.db", 'valid-db');
+                $outsideFile = "$jOutsideSrc/linked.txt";
                 file_put_contents($outsideFile, 'secret-content');
-                @rmdir("$backupDir/uploads/rt_files");
 
-                $jSrc = str_replace('/', DIRECTORY_SEPARATOR, "$backupDir/uploads/rt_files");
-                $jSrcTarget = str_replace('/', DIRECTORY_SEPARATOR, $outsideDir);
+                $jSrc = str_replace('/', DIRECTORY_SEPARATOR, "$jBackupDir/uploads/rt_files");
+                $jSrcTarget = str_replace('/', DIRECTORY_SEPARATOR, $jOutsideSrc);
                 exec('cmd /c mklink /J '.escapeshellarg($jSrc).' '.escapeshellarg($jSrcTarget).' 2>NUL', $o1, $rc1);
-                if ($rc1 !== 0) {
-                    $this->markTestSkipped('Symlink and directory junction creation unavailable on this OS');
+                if ($rc1 === 0) {
+                    $ranAny = true;
+                    $junctions[] = $jSrc;
+
+                    file_put_contents("$jBackupDir/manifest.json", json_encode([
+                        'data.db' => hash_file('sha256', "$jBackupDir/data.db"),
+                        'uploads/rt_files/linked.txt' => hash_file('sha256', $outsideFile),
+                    ]));
+
+                    $this->runRestoreIsolated(
+                        ['backup' => $jBackupDir, 'target' => $jTargetDir, '--force' => true],
+                        1,
+                        'Symlink rejected in backup'
+                    );
+                    $this->assertFileDoesNotExist("$jTargetDir/data.db");
+                    $this->assertFileDoesNotExist("$jTargetDir/uploads/rt_files/linked.txt");
+                    $this->assertFileExists($outsideFile);
+
+                    $jDst = str_replace('/', DIRECTORY_SEPARATOR, "$jBadTarget/uploads/rt_files");
+                    $jDstTarget = str_replace('/', DIRECTORY_SEPARATOR, $jOutsideDst);
+                    exec('cmd /c mklink /J '.escapeshellarg($jDst).' '.escapeshellarg($jDstTarget).' 2>NUL', $o2, $rc2);
+                    $this->assertSame(0, $rc2, 'Expected unprivileged Windows directory junction creation to succeed');
+                    $junctions[] = $jDst;
+
+                    $this->runRestoreIsolated(
+                        ['backup' => $goodBackup, 'target' => $jBadTarget, '--force' => true],
+                        1,
+                        'Symlink rejected in target'
+                    );
+                    $this->assertFileDoesNotExist("$jBadTarget/data.db");
+                    $this->assertFileDoesNotExist("$jOutsideDst/ok.txt");
+
+                    // Dangling junction in backup root must also be rejected fail-closed.
+                    $danglingTarget = "$work/will_vanish";
+                    @mkdir($danglingTarget, 0775, true);
+                    $jDangling = str_replace('/', DIRECTORY_SEPARATOR, "$work/dangling_backup");
+                    exec('cmd /c mklink /J '.escapeshellarg($jDangling).' '.escapeshellarg(str_replace('/', DIRECTORY_SEPARATOR, $danglingTarget)).' 2>NUL', $o3, $rc3);
+                    $this->assertSame(0, $rc3);
+                    $junctions[] = $jDangling;
+                    @rmdir($danglingTarget);
+                    $this->runRestoreIsolated(['backup' => $jDangling, 'target' => "$work/dangling_dst", '--force' => true], 1);
                 }
-                $junctions[] = $jSrc;
+            }
 
-                file_put_contents("$backupDir/manifest.json", json_encode([
-                    'data.db' => hash_file('sha256', "$backupDir/data.db"),
-                    'uploads/rt_files/linked.txt' => hash_file('sha256', $outsideFile),
-                ]));
-
-                $this->runRestoreIsolated(['backup' => $backupDir, 'target' => $targetDir, '--force' => true], 1);
-                $this->assertFileDoesNotExist("$targetDir/uploads/rt_files/linked.txt");
-                $this->assertFileExists($outsideFile);
-
-                $jDst = str_replace('/', DIRECTORY_SEPARATOR, "$badTarget/uploads/rt_files");
-                $jDstTarget = str_replace('/', DIRECTORY_SEPARATOR, $outsideTargetDir);
-                exec('cmd /c mklink /J '.escapeshellarg($jDst).' '.escapeshellarg($jDstTarget).' 2>NUL', $o2, $rc2);
-                $this->assertSame(0, $rc2, 'Expected unprivileged Windows directory junction creation to succeed');
-                $junctions[] = $jDst;
-
-                $this->runRestoreIsolated(['backup' => $goodBackup, 'target' => $badTarget, '--force' => true], 1);
-                $this->assertFileDoesNotExist("$outsideTargetDir/ok.txt");
-            } else {
-                $this->markTestSkipped('Symlink creation requires elevated privileges on this OS');
+            if (! $ranAny) {
+                $this->markTestSkipped('Symlink and directory junction creation unavailable on this OS');
             }
         } finally {
             foreach ($junctions as $j) {

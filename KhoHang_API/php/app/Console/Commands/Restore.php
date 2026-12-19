@@ -53,14 +53,28 @@ class Restore extends Command
             return true;
         }
         if (DIRECTORY_SEPARATOR === '\\' && (file_exists($clean) || is_dir($clean))) {
+            $base = basename($clean);
+            if ($base === '.' || $base === '..') {
+                return false;
+            }
             $parentReal = $expectedParentReal ?? realpath(dirname($clean));
             $actualReal = realpath($clean);
             if ($parentReal === false || $actualReal === false) {
                 return true;
             }
-            $expectedReal = rtrim($parentReal, '/\\').DIRECTORY_SEPARATOR.basename($clean);
-            if (strcasecmp($actualReal, $expectedReal) !== 0) {
-                return true;
+            $expectedReal = rtrim($parentReal, '/\\').DIRECTORY_SEPARATOR.$base;
+            if (mb_strtolower($actualReal, 'UTF-8') !== mb_strtolower($expectedReal, 'UTF-8')) {
+                $lst = @lstat($clean);
+                $st = @stat($clean);
+                $sameRealEntry = is_array($lst)
+                    && is_array($st)
+                    && (($lst['mode'] ?? 0) & 0170000) !== 0
+                    && ($lst['ino'] ?? 0) !== 0
+                    && ($lst['dev'] ?? null) === ($st['dev'] ?? null)
+                    && ($lst['ino'] ?? null) === ($st['ino'] ?? null);
+                if (! $sameRealEntry) {
+                    return true;
+                }
             }
         }
 
