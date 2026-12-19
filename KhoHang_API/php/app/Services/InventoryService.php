@@ -134,22 +134,146 @@ class InventoryService
     }
 
     /**
-     * Net manual warehouse-scoped stock adjustments (voucher_id IS NULL),
-     * keyed as $net[$warehouseCode][$itemId] = sum(in) - sum(out).
+     * Unlayered voucher stock-out quantities per item for a warehouse, in chronological
+     * order: [itemId => [[created_at, seq, qty], ...]].
+     * Captures explicit 'fifo' parts whose layer is null (or absent) plus Pass-2 legacy
+     * excess that could not be satisfied by prior stock-in layers.
      */
-    public static function manualNetByWarehouse(?int $itemId = null): array
+    private static function unlayeredVoucherOuts(string $warehouseCode, ?array $lines = null): array
+    {
+        $lines ??= self::fifoLines($warehouseCode);
+        $out = [];
+        foreach ($lines as $itemKey => $events) {
+            $itemId = (int) $itemKey;
+            $layers = [];
+            foreach ($events as [$createdAt, $kind, $id, $line, $qty, $it]) {
+                if ($kind === 0) {
+                    $layers["$id#$line"] = [
+                        'qty' => $qty,
+                        'created_at' => $createdAt,
+                    ];
+                }
+            }
+            $seq = 0;
+            $itemOuts = [];
+            foreach ($events as [$outCreatedAt, $kind, , , , $it]) {
+                if ($kind === 1 && is_array($it['fifo'] ?? null)) {
+                    foreach ($it['fifo'] as $part) {
+                        $key = $part['layer'] ?? null;
+                        $partQty = (int) ($part['qty'] ?? 0);
+                        if ($partQty <= 0) {
+                            continue;
+                        }
+                        if ($key !== null && isset($layers[$key])) {
+                            $layers[$key]['qty'] = max(0, $layers[$key]['qty'] - $partQty);
+                        } else {
+                            $itemOuts[] = [$outCreatedAt, $seq++, $partQty];
+                        }
+                    }
+                }
+            }
+            foreach ($events as [$outCreatedAt, $kind, , , $qty, $it]) {
+                if ($kind === 1 && ! is_array($it['fifo'] ?? null)) {
+                    $remaining = $qty;
+                    foreach ($layers as $key => $layer) {
+                        if ($remaining <= 0) {
+                            break;
+                        }
+                        if ($layer['created_at'] > $outCreatedAt || $layer['qty'] <= 0) {
+                            continue;
+                        }
+                        $take = min($layer['qty'], $remaining);
+                        $layers[$key]['qty'] -= $take;
+                        $remaining -= $take;
+                    }
+                    if ($remaining > 0) {
+                        $itemOuts[] = [$outCreatedAt, $seq++, $remaining];
+                    }
+                }
+            }
+            if ($itemOuts !== []) {
+                $out[$itemId] = $itemOuts;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Effective net manual warehouse-scoped stock adjustments (voucher_id IS NULL),
+     * replayed chronologically with unlayered voucher stock-outs so manual stock-in
+     * consumed by a stock-out voucher cannot be spent again against another warehouse:
+     * keyed as $net[$warehouseCode][$itemId] = manualPool - layerDeficit.
+     */
+    public static function manualNetByWarehouse(?int $itemId = null, ?array &$linesByWarehouse = null): array
     {
         $query = DB::table('stock_transactions')
-            ->selectRaw("warehouse_code, item_id, SUM(CASE WHEN type = 'in' THEN quantity WHEN type = 'out' THEN -quantity ELSE 0 END) as net_qty")
             ->whereNull('voucher_id')
             ->whereNotNull('warehouse_code')
-            ->where('warehouse_code', '!=', '');
+            ->where('warehouse_code', '!=', '')
+            ->orderBy('timestamp')
+            ->orderBy('id');
         if ($itemId !== null) {
             $query->where('item_id', $itemId);
         }
+
+        $manualEvents = [];
+        foreach ($query->get(['id', 'warehouse_code', 'item_id', 'type', 'quantity', 'timestamp']) as $row) {
+            $wh = (string) $row->warehouse_code;
+            $iid = (int) $row->item_id;
+            $qty = (int) $row->quantity;
+            if ($qty <= 0) {
+                continue;
+            }
+            $ts = (string) ($row->timestamp ?? '');
+            if ($row->type === 'in') {
+                $manualEvents[$wh][$iid][] = [$ts, 0, (int) $row->id, $qty];
+            } elseif ($row->type === 'out') {
+                $manualEvents[$wh][$iid][] = [$ts, 1, (int) $row->id, $qty];
+            }
+        }
+
+        if ($manualEvents === []) {
+            return [];
+        }
+
+        $localCache = [];
         $out = [];
-        foreach ($query->groupBy('warehouse_code', 'item_id')->get() as $row) {
-            $out[(string) $row->warehouse_code][(int) $row->item_id] = (int) $row->net_qty;
+        foreach ($manualEvents as $wh => $itemsMap) {
+            if ($linesByWarehouse !== null) {
+                if (! array_key_exists($wh, $linesByWarehouse)) {
+                    $linesByWarehouse[$wh] = self::fifoLines($wh);
+                }
+                $whLines = $linesByWarehouse[$wh];
+            } else {
+                if (! array_key_exists($wh, $localCache)) {
+                    $localCache[$wh] = self::fifoLines($wh);
+                }
+                $whLines = $localCache[$wh];
+            }
+            $unlayeredByItem = self::unlayeredVoucherOuts($wh, $whLines);
+
+            foreach ($itemsMap as $iid => $events) {
+                foreach ($unlayeredByItem[$iid] ?? [] as [$outTs, $seq, $outQty]) {
+                    $events[] = [$outTs, 2, $seq, $outQty];
+                }
+                usort($events, static fn ($a, $b) => [$a[0], $a[1], $a[2]] <=> [$b[0], $b[1], $b[2]]);
+
+                $manualPool = 0;
+                $layerDeficit = 0;
+                foreach ($events as [, $kind, , $qty]) {
+                    if ($kind === 0) {
+                        $manualPool += $qty;
+                    } elseif ($kind === 1) {
+                        $take = min($manualPool, $qty);
+                        $manualPool -= $take;
+                        $layerDeficit += ($qty - $take);
+                    } else {
+                        $manualPool = max(0, $manualPool - $qty);
+                    }
+                }
+                $out[$wh][$iid] = $manualPool - $layerDeficit;
+            }
         }
 
         return $out;
@@ -221,7 +345,7 @@ class InventoryService
             }
             $currentLayers = self::fifoLayers($itemId, $warehouseCode, $linesByWarehouse[$warehouseCode]);
         }
-        $manualNet ??= self::manualNetByWarehouse($itemId);
+        $manualNet ??= self::manualNetByWarehouse($itemId, $linesByWarehouse);
         $rW = max(0, self::sumLayerQty($currentLayers) + ($manualNet[$warehouseCode][$itemId] ?? 0));
         $rOther = self::otherWarehousesRemaining($itemId, $warehouseCode, $linesByWarehouse, $manualNet, $allWarehouseCodes);
         $u = max(0, $qGlobal - ($rW + $rOther));
@@ -474,6 +598,8 @@ class InventoryService
             $audit = [];
             $linesByWarehouse = []; // cached voucher lines per warehouse for this tx
             $layers = []; // FIFO layers per item in target warehouse, shared by the lines of this voucher
+            $manualNet = self::manualNetByWarehouse(null, $linesByWarehouse);
+            $allWhCodes = self::allAllocatedWarehouseCodes();
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
                 $itemId = (int) $item->id;
@@ -484,7 +610,15 @@ class InventoryService
                 if (! array_key_exists($itemId, $layers)) {
                     $layers[$itemId] = self::fifoLayers($itemId, $data['warehouse_code'], $linesByWarehouse[$data['warehouse_code']]);
                 }
-                $available = self::availableStockInWarehouse($itemId, $data['warehouse_code'], $qGlobal, $layers[$itemId], $linesByWarehouse);
+                $available = self::availableStockInWarehouse(
+                    $itemId,
+                    $data['warehouse_code'],
+                    $qGlobal,
+                    $layers[$itemId],
+                    $linesByWarehouse,
+                    $manualNet,
+                    $allWhCodes
+                );
                 if (! ($available >= $it['quantity'])) {
                     Http::fail(400, "Không đủ tồn kho cho hàng hoá {$item->name} (có $available, cần {$it['quantity']})");
                 }
@@ -500,6 +634,15 @@ class InventoryService
                     $price = $it['sell_price'] !== null ? (float) $it['sell_price'] : 0.0;
                 }
                 [$fifo, $allocation] = self::fifoIssue($layers[$itemId], $it['quantity'], (float) ($item->price ?: 0));
+                $unlayeredTaken = 0;
+                foreach ($allocation as $part) {
+                    if (($part['layer'] ?? null) === null) {
+                        $unlayeredTaken += (int) ($part['qty'] ?? 0);
+                    }
+                }
+                if ($unlayeredTaken > 0 && (($manualNet[$data['warehouse_code']][$itemId] ?? 0) > 0)) {
+                    $manualNet[$data['warehouse_code']][$itemId] = max(0, $manualNet[$data['warehouse_code']][$itemId] - $unlayeredTaken);
+                }
                 $avg = $it['quantity'] > 0 ? $fifo / $it['quantity'] : 0;
                 // 'fifo' is stored only (Serializers::stockOut does not return it)
                 $payload[] = self::payload($item, $it['quantity'], $it['unit'], $price, $avg) + ['fifo' => $allocation];

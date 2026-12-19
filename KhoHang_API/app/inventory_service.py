@@ -331,28 +331,132 @@ def _sum_layer_qty(layers: Dict[str, Dict[str, Any]]) -> int:
     return sum(int(layer.get("qty", 0) or 0) for layer in layers.values())
 
 
-def manual_net_by_warehouse(db: Session, item_id: Optional[int] = None) -> Dict[str, Dict[int, int]]:
-    """Net manual warehouse-scoped adjustments (voucher_id IS NULL): sum(in) - sum(out)."""
-    q = db.query(
-        StockTransactionModel.warehouse_code,
-        StockTransactionModel.item_id,
-        func.sum(
-            case(
-                (StockTransactionModel.type == TransactionType.IN.value, StockTransactionModel.quantity),
-                (StockTransactionModel.type == TransactionType.OUT.value, -StockTransactionModel.quantity),
-                else_=0,
-            )
-        ),
-    ).filter(
+def _unlayered_voucher_outs(
+    db: Session,
+    warehouse_code: str,
+    lines: Optional[Dict[str, List[tuple]]] = None,
+) -> Dict[int, List[tuple]]:
+    """
+    Unlayered voucher stock-out events per item for a warehouse:
+    {item_id: [(created_at, seq, qty), ...]}.
+    Captures explicit 'fifo' parts with layer=None (or missing layer) plus Pass-2 legacy excess.
+    """
+    if lines is None:
+        lines = fifo_lines(db, warehouse_code)
+    out: Dict[int, List[tuple]] = {}
+    for item_key, events in lines.items():
+        if not str(item_key).isdigit():
+            continue
+        item_id = int(item_key)
+        layers: Dict[str, Dict[str, Any]] = {}
+        for created_at, kind, rec_id, line_idx, qty, _it in events:
+            if kind == 0:
+                layers[f"{rec_id}#{line_idx}"] = {"qty": qty, "created_at": created_at}
+
+        seq = 0
+        item_outs: List[tuple] = []
+        for out_created_at, kind, _, _, _, it in events:
+            fifo_alloc = _get_attr(it, "fifo", None)
+            if kind == 1 and isinstance(fifo_alloc, list):
+                for part in fifo_alloc:
+                    if not isinstance(part, dict):
+                        continue
+                    part_qty = int(part.get("qty", 0) or 0)
+                    if part_qty <= 0:
+                        continue
+                    layer_key = part.get("layer")
+                    if layer_key is not None and layer_key in layers:
+                        layers[layer_key]["qty"] = max(0, layers[layer_key]["qty"] - part_qty)
+                    else:
+                        item_outs.append((out_created_at, seq, part_qty))
+                        seq += 1
+
+        for out_created_at, kind, _, _, qty, it in events:
+            fifo_alloc = _get_attr(it, "fifo", None)
+            if kind == 1 and not isinstance(fifo_alloc, list):
+                remaining = qty
+                for layer in layers.values():
+                    if remaining <= 0:
+                        break
+                    if layer["created_at"] > out_created_at or layer["qty"] <= 0:
+                        continue
+                    take = min(layer["qty"], remaining)
+                    layer["qty"] -= take
+                    remaining -= take
+                if remaining > 0:
+                    item_outs.append((out_created_at, seq, remaining))
+                    seq += 1
+
+        if item_outs:
+            out[item_id] = item_outs
+    return out
+
+
+def manual_net_by_warehouse(
+    db: Session,
+    item_id: Optional[int] = None,
+    lines_by_warehouse: Optional[Dict[str, Dict[str, List[tuple]]]] = None,
+) -> Dict[str, Dict[int, int]]:
+    """
+    Effective net manual warehouse-scoped adjustments (voucher_id IS NULL), replayed
+    chronologically with unlayered voucher stock-outs so manual stock-in consumed by a
+    stock-out voucher cannot be spent again against another warehouse.
+    """
+    q = db.query(StockTransactionModel).filter(
         StockTransactionModel.voucher_id.is_(None),
         StockTransactionModel.warehouse_code.isnot(None),
         StockTransactionModel.warehouse_code != "",
     )
     if item_id is not None:
         q = q.filter(StockTransactionModel.item_id == item_id)
+    rows = q.order_by(StockTransactionModel.timestamp.asc(), StockTransactionModel.id.asc()).all()
+
+    manual_events: Dict[str, Dict[int, List[tuple]]] = {}
+    for row in rows:
+        wh = str(row.warehouse_code or "")
+        iid = int(row.item_id)
+        qty = int(row.quantity or 0)
+        if not wh or qty <= 0:
+            continue
+        ts_str = _format_db_dt(row.timestamp)
+        if row.type == TransactionType.IN.value:
+            manual_events.setdefault(wh, {}).setdefault(iid, []).append((ts_str, 0, int(row.id), qty))
+        elif row.type == TransactionType.OUT.value:
+            manual_events.setdefault(wh, {}).setdefault(iid, []).append((ts_str, 1, int(row.id), qty))
+
+    if not manual_events:
+        return {}
+
+    local_cache: Dict[str, Dict[str, List[tuple]]] = {}
     out: Dict[str, Dict[int, int]] = {}
-    for wh_code, iid, net_val in q.group_by(StockTransactionModel.warehouse_code, StockTransactionModel.item_id).all():
-        out.setdefault(str(wh_code), {})[int(iid)] = int(net_val or 0)
+    for wh, items_map in manual_events.items():
+        if lines_by_warehouse is not None:
+            if wh not in lines_by_warehouse:
+                lines_by_warehouse[wh] = fifo_lines(db, wh)
+            wh_lines = lines_by_warehouse[wh]
+        else:
+            if wh not in local_cache:
+                local_cache[wh] = fifo_lines(db, wh)
+            wh_lines = local_cache[wh]
+        unlayered_by_item = _unlayered_voucher_outs(db, wh, wh_lines)
+
+        for iid, events in items_map.items():
+            for out_ts, seq, out_qty in unlayered_by_item.get(iid, []):
+                events.append((out_ts, 2, seq, out_qty))
+            events.sort(key=lambda e: (e[0], e[1], e[2]))
+
+            manual_pool = 0
+            layer_deficit = 0
+            for _, kind, _, qty in events:
+                if kind == 0:
+                    manual_pool += qty
+                elif kind == 1:
+                    take = min(manual_pool, qty)
+                    manual_pool -= take
+                    layer_deficit += qty - take
+                else:
+                    manual_pool = max(0, manual_pool - qty)
+            out.setdefault(wh, {})[iid] = manual_pool - layer_deficit
     return out
 
 
@@ -436,7 +540,7 @@ def available_stock_in_warehouse(
             lines_by_warehouse[warehouse_code] = fifo_lines(db, warehouse_code)
         current_layers = fifo_layers(db, item_id, warehouse_code, lines_by_warehouse[warehouse_code])
     if manual_net is None:
-        manual_net = manual_net_by_warehouse(db, item_id)
+        manual_net = manual_net_by_warehouse(db, item_id, lines_by_warehouse)
 
     r_w = max(0, _sum_layer_qty(current_layers) + manual_net.get(warehouse_code, {}).get(item_id, 0))
     r_other = _other_warehouses_remaining(db, item_id, warehouse_code, lines_by_warehouse, manual_net, all_wh_codes)
@@ -558,6 +662,8 @@ async def create_stock_out_record(
             data.warehouse_code: fifo_lines(db, data.warehouse_code)
         }
         layers_by_item: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        manual_net = manual_net_by_warehouse(db, None, lines_by_warehouse)
+        all_wh_codes = all_allocated_warehouse_codes(db)
 
         for item in sorted_items:
             db_item = resolve_item_by_identifier(db, item.item_id, item.item_code, for_update=True)
@@ -576,6 +682,8 @@ async def create_stock_out_record(
                 q_global=q_global,
                 current_layers=layers_by_item[item_db_id],
                 lines_by_warehouse=lines_by_warehouse,
+                manual_net=manual_net,
+                all_wh_codes=all_wh_codes,
             )
             if available < item.quantity:
                 raise HTTPException(
@@ -599,6 +707,12 @@ async def create_stock_out_record(
 
             list_price = float(getattr(db_item, "price", 0) or 0)
             fifo_cost, allocation = fifo_issue(layers_by_item[item_db_id], item.quantity, list_price)
+            unlayered_taken = sum(
+                int(part.get("qty", 0) or 0) for part in allocation if part.get("layer") is None
+            )
+            wh_manual = manual_net.get(data.warehouse_code)
+            if unlayered_taken > 0 and wh_manual is not None and wh_manual.get(item_db_id, 0) > 0:
+                wh_manual[item_db_id] = max(0, wh_manual[item_db_id] - unlayered_taken)
             avg_cost_per_unit = fifo_cost / item.quantity if item.quantity > 0 else 0.0
 
             items_payload.append(
