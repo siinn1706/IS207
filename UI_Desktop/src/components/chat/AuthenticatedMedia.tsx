@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { apiFetchRaw, BASE_URL } from '../../app/api_client';
+import { apiFetchRaw, BASE_URL, isBackendOrigin } from '../../app/api_client';
 import { resolveMediaUrl } from '../../utils/mediaUrl';
 
 export interface AuthenticatedMediaProps {
@@ -12,11 +12,11 @@ export interface AuthenticatedMediaProps {
 
 /**
  * Returns true if the URL points to a JWT-protected chat attachment endpoint
- * (/uploads/rt_files/*, /uploads/chat_files/*, or /download/*) that requires
- * an Authorization header rather than an unauthenticated <img> request.
+ * on the backend origin (/uploads/rt_files/*, /uploads/chat_files/*, or /download/*)
+ * that requires an Authorization header rather than an unauthenticated <img> request.
  */
 export function isProtectedMediaUrl(resolvedUrl: string): boolean {
-  if (resolvedUrl.startsWith('data:') || resolvedUrl.startsWith('blob:')) {
+  if (!isBackendOrigin(resolvedUrl)) {
     return false;
   }
   try {
@@ -50,10 +50,10 @@ export default function AuthenticatedMedia({
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setBlobUrl(null);
     setFailed(false);
 
     if (!resolvedUrl || !needsAuth) {
-      setBlobUrl(null);
       return;
     }
 
@@ -66,11 +66,16 @@ export default function AuthenticatedMedia({
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
+        const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+        if (!contentType.startsWith('image/')) {
+          throw new Error(`Unexpected media content-type: ${contentType}`);
+        }
         return res.blob();
       })
       .then((blob) => {
         if (cancelled) return;
         createdObjectUrl = URL.createObjectURL(blob);
+        setFailed(false);
         setBlobUrl(createdObjectUrl);
       })
       .catch((err) => {

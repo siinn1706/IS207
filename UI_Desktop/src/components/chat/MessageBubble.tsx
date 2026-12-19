@@ -12,7 +12,7 @@ import type { ContentType, Attachment } from "../../types/attachment";
 import { formatFileSize } from "../../types/attachment";
 import { resolveMediaUrl, resolveDownloadUrl, sanitizeExternalUrl } from "../../utils/mediaUrl";
 import { showToast } from "../../utils/toast";
-import { apiFetchRaw, BASE_URL, throwApiError } from "../../app/api_client";
+import { apiFetchRaw, BASE_URL, isBackendOrigin, throwApiError } from "../../app/api_client";
 
 async function downloadAttachmentWithAuth(attachment: Attachment): Promise<void> {
   const fileName = attachment.name || 'download';
@@ -472,6 +472,46 @@ export default function MessageBubble({
                             {children}
                           </a>
                         );
+                      },
+                      img: ({ src, alt }) => {
+                        const mediaUrl = resolveMediaUrl(src);
+                        let isAllowedBackendUpload = false;
+                        if (mediaUrl && isBackendOrigin(mediaUrl)) {
+                          try {
+                            const pathname = new URL(mediaUrl).pathname;
+                            isAllowedBackendUpload =
+                              /^\/uploads\/(rt_files|chat_files|items|avatars|logos|chatbot)\//.test(pathname);
+                          } catch {
+                            isAllowedBackendUpload = false;
+                          }
+                        }
+                        if (
+                          mediaUrl &&
+                          (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(mediaUrl) || isAllowedBackendUpload)
+                        ) {
+                          return (
+                            <AuthenticatedMedia
+                              src={src}
+                              alt={alt || "Hình ảnh"}
+                              className="max-w-full h-auto rounded-lg my-1 cursor-pointer"
+                              onClick={() => src && onImageClick?.(src)}
+                            />
+                          );
+                        }
+                        const externalUrl = sanitizeExternalUrl(src);
+                        if (externalUrl && /^https?:\/\//i.test(externalUrl)) {
+                          return (
+                            <a
+                              href={externalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline hover:opacity-80 break-all"
+                            >
+                              [Mở hình ảnh: {alt || externalUrl}]
+                            </a>
+                          );
+                        }
+                        return null;
                       },
                     }}
                   >

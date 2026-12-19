@@ -123,6 +123,20 @@ const AUTH_401_EXEMPT_PATHS = [
   '/auth/passkey/request-otp',
 ];
 
+export function isBackendOrigin(url: string): boolean {
+  if (!url || url.startsWith('data:') || url.startsWith('blob:')) {
+    return false;
+  }
+  try {
+    const fallbackOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
+    const backendOrigin = new URL(BASE_URL, fallbackOrigin).origin;
+    const runtimeBase = typeof window !== 'undefined' ? window.location.href : backendOrigin;
+    return new URL(url, runtimeBase).origin === backendOrigin;
+  } catch {
+    return false;
+  }
+}
+
 function is401ExemptUrl(url: string): boolean {
   try {
     const pathname = new URL(url, BASE_URL).pathname;
@@ -132,7 +146,7 @@ function is401ExemptUrl(url: string): boolean {
   }
 }
 
-function buildRequestHeaders(options: RequestInit): Headers {
+function buildRequestHeaders(url: string, options: RequestInit): Headers {
   const headers = new Headers(options.headers || {});
   const body = options.body;
 
@@ -150,7 +164,7 @@ function buildRequestHeaders(options: RequestInit): Headers {
     headers.set('Content-Type', 'application/json');
   }
 
-  if (!headers.has('Authorization')) {
+  if (!headers.has('Authorization') && isBackendOrigin(url)) {
     try {
       const token = useAuthStore.getState().token;
       if (token) {
@@ -169,7 +183,7 @@ function buildRequestHeaders(options: RequestInit): Headers {
  * Safe for FormData/Blob/URLSearchParams bodies and binary downloads.
  */
 export async function apiFetchRaw(url: string, options: RequestInit = {}): Promise<Response> {
-  const headers = buildRequestHeaders(options);
+  const headers = buildRequestHeaders(url, options);
 
   try {
     const response = await fetch(url, {
@@ -177,7 +191,12 @@ export async function apiFetchRaw(url: string, options: RequestInit = {}): Promi
       headers,
     });
 
-    if (response.status === 401 && !is401ExemptUrl(url) && useAuthStore.getState().token) {
+    if (
+      response.status === 401 &&
+      isBackendOrigin(url) &&
+      !is401ExemptUrl(url) &&
+      useAuthStore.getState().token
+    ) {
       resetUserSession();
     }
 
