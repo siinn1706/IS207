@@ -1,7 +1,8 @@
 /** Suppliers_Page.tsx - Quản lý nhà cung cấp */
 
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, apiGetSuppliers, apiCreateSupplier, apiUpdateSupplier, apiDeleteSupplier, apiGetSupplierTransactions, Supplier, SupplierTransactions } from '../../app/api_client';
+import { ApiError, apiGetSuppliers, apiCreateSupplier, apiUpdateSupplier, apiDeleteSupplier, apiGetSupplierTransactions, hasMinRole, Supplier, SupplierTransactions } from '../../app/api_client';
+import { useAuthStore } from '../../state/auth_store';
 import Modal from '../../components/ui/Modal';
 import PasskeyModal from '../../components/ui/PasskeyModal';
 import Icon from '../../components/ui/Icon';
@@ -18,6 +19,8 @@ interface SupplierForm {
 }
 
 export default function Suppliers_Page() {
+  const user = useAuthStore((state) => state.user);
+  const canManageSuppliers = hasMinRole(user?.role, 'manager');
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
   
@@ -215,14 +218,16 @@ export default function Suppliers_Page() {
           <h1 className="text-2xl font-bold text-[var(--text-1)]">Nhà cung cấp</h1>
           <p className="text-[var(--text-3)] text-sm mt-1">Quản lý thông tin nhà cung cấp</p>
         </div>
-        <button 
-          data-shortcut="add"
-          onClick={handleOpenAddModal}
-          className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
-        >
-          <Icon name="plus" size="sm" />
-          Thêm NCC
-        </button>
+        {canManageSuppliers && (
+          <button 
+            data-shortcut="add"
+            onClick={handleOpenAddModal}
+            className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
+          >
+            <Icon name="plus" size="sm" />
+            Thêm NCC
+          </button>
+        )}
       </div>
 
       {/* Table */}
@@ -274,20 +279,24 @@ export default function Suppliers_Page() {
                     </span>
                   </td>
                   <td className="px-4 py-3.5 text-center">
-                    <div className="flex items-center justify-center gap-2" onClick={(e) => e.stopPropagation()}>
-                      <button 
-                        onClick={() => handleOpenEditModal(sup)}
-                        className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
+                    {canManageSuppliers ? (
+                      <div className="flex items-center justify-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        <button 
+                          onClick={() => handleOpenEditModal(sup)}
+                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
+                          >
+                          <Icon name="pen" size="sm" />
+                          </button>
+                        <button 
+                          onClick={() => handleDelete(sup.id)}
+                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
                         >
-                        <Icon name="pen" size="sm" />
+                          <Icon name="trash" size="sm" />
                         </button>
-                      <button 
-                        onClick={() => handleDelete(sup.id)}
-                        className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
-                      >
-                        <Icon name="trash" size="sm" />
-                      </button>
-                    </div>
+                      </div>
+                    ) : (
+                      <span className="text-[12px] text-[var(--text-3)]">Chỉ xem</span>
+                    )}
                   </td>
                 </tr>
               ))

@@ -22,9 +22,11 @@ import {
   apiCreateStockIn,
   apiDeleteStockIn,
   ApiError,
+  hasMinRole,
   Supplier,
 } from '../../app/api_client';
 import { rtWSClient } from '../../services/rt_ws_client';
+import { useAuthStore } from '../../state/auth_store';
 import { useCompanyStore } from '../../state/company_store';
 import { showToast } from '../../utils/toast';
 
@@ -122,6 +124,8 @@ const formatCurrency = (amount: number): string => {
 // ============================================
 
 export default function Stock_In_Page() {
+  const user = useAuthStore((state) => state.user);
+  const canCancelVoucher = hasMinRole(user?.role, 'manager');
   // Get active warehouse
   const { warehouses, activeWarehouseId } = useCompanyStore();
   const activeWarehouse = warehouses.find(wh => wh.id === activeWarehouseId);
@@ -586,7 +590,7 @@ export default function Stock_In_Page() {
                         >
                           Chi tiết
                         </button>
-                        {record.status !== 'cancelled' && (
+                        {canCancelVoucher && record.status !== 'cancelled' && (
                           <button
                             type="button"
                             onClick={() => handleDeleteClick(record.id)}

@@ -17,6 +17,7 @@ import ChatBackground from "../chat/ChatBackground";
 import DateSeparator from "../chat/DateSeparator";
 import ChatDatePicker from "../chat/ChatDatePicker";
 import MessageBubble from "../chat/MessageBubble";
+import AuthenticatedMedia from "../chat/AuthenticatedMedia";
 import TypingIndicator from "../chat/TypingIndicator";
 import PinnedMessageBar from "./PinnedMessageBar";
 import PinnedMessagesListModal from "./PinnedMessagesListModal";
@@ -574,7 +575,7 @@ export default function RealtimeChatRoom({ conversationId, sidebarCollapsed, onE
           className="absolute inset-0 bg-black/90 flex items-center justify-center p-4 z-[100]"
           onClick={() => setLightboxImage(null)}
         >
-          <img
+          <AuthenticatedMedia
             src={lightboxImage}
             alt="Full size"
             className="max-w-full max-h-full rounded-lg object-contain"

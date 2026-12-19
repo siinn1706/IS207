@@ -11,6 +11,7 @@ import {
   apiSetActiveWarehouse,
   apiGetWarehouseInventory,
   BASE_URL,
+  hasMinRole,
   Warehouse, 
   WarehouseCreate,
   WarehouseInventoryStats,
@@ -41,6 +42,9 @@ interface WarehouseForm {
 }
 
 export default function Warehouse_Page() {
+  const authUser = useAuthStore((state) => state.user);
+  const isAdmin = hasMinRole(authUser?.role, 'admin');
+  const isManager = hasMinRole(authUser?.role, 'manager');
   // Sửa/xóa kho cần passkey thật (backend kiểm tra header X-Passkey).
   const [passkeyRequest, setPasskeyRequest] = useState<{
     title: string;
@@ -398,14 +402,16 @@ export default function Warehouse_Page() {
           <h1 className="text-2xl font-bold text-[var(--text-1)]">Kho hàng</h1>
           <p className="text-[var(--text-3)] text-sm mt-1">Quản lý kho hàng và thống kê hàng hóa</p>
         </div>
-        <button 
-          data-shortcut="add"
-          onClick={handleOpenAddModal}
-          className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
-        >
-          <Icon name="plus" size="sm" />
-          Thêm kho
-        </button>
+        {isAdmin && (
+          <button 
+            data-shortcut="add"
+            onClick={handleOpenAddModal}
+            className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
+          >
+            <Icon name="plus" size="sm" />
+            Thêm kho
+          </button>
+        )}
       </div>
 
       {/* Table */}
@@ -477,29 +483,37 @@ export default function Warehouse_Page() {
                     )}
                   </td>
                   <td className="px-4 py-3.5 text-center">
-                    <div className="flex items-center justify-center gap-2" onClick={(e) => e.stopPropagation()}>
-                      {!wh.is_active && (
+                    {isManager ? (
+                      <div className="flex items-center justify-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        {!wh.is_active && (
+                          <button 
+                            onClick={() => handleSetActive(wh.id)}
+                            className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--success-light)] text-[var(--success)] text-[13px] font-medium border border-[var(--success)]/20 hover:border-[var(--success)]/40 transition-colors"
+                            title="Đặt làm kho active"
+                          >
+                            <Icon name="check" size="sm" />
+                          </button>
+                        )}
                         <button 
-                          onClick={() => handleSetActive(wh.id)}
-                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--success-light)] text-[var(--success)] text-[13px] font-medium border border-[var(--success)]/20 hover:border-[var(--success)]/40 transition-colors"
-                          title="Đặt làm kho active"
+                          onClick={() => handleOpenEditModal(wh)}
+                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
+                          title="Chỉnh sửa kho"
                         >
-                          <Icon name="check" size="sm" />
+                          <Icon name="pen" size="sm" />
                         </button>
-                      )}
-                      <button 
-                        onClick={() => handleOpenEditModal(wh)}
-                        className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
-                      >
-                        <Icon name="pen" size="sm" />
-                      </button>
-                      <button 
-                        onClick={() => handleDelete(wh.id)}
-                        className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
-                      >
-                        <Icon name="trash" size="sm" />
-                      </button>
-                    </div>
+                        {isAdmin && (
+                          <button 
+                            onClick={() => handleDelete(wh.id)}
+                            className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
+                            title="Xóa kho"
+                          >
+                            <Icon name="trash" size="sm" />
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-[12px] text-[var(--text-3)]">Chỉ xem</span>
+                    )}
                   </td>
                 </tr>
               ))
@@ -984,7 +998,7 @@ export default function Warehouse_Page() {
                                 )}
                               </div>
 
-                              {canEdit && (
+                              {isManager && canEdit && (
                                 <button
                                   onClick={() => handleRemoveManagerFromWarehouse(manager.email)}
                                   className="ml-4 h-9 w-9 flex items-center justify-center rounded-lg bg-[var(--danger-light)] text-[var(--danger)] border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"

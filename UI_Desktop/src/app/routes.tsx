@@ -60,7 +60,7 @@ export default function AppRoutes() {
       <Route
         path="/dashboard"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Dashboard_Page />
             </Layout>
@@ -72,7 +72,7 @@ export default function AppRoutes() {
       <Route
         path="/items"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Items_List_Page />
             </Layout>
@@ -83,7 +83,7 @@ export default function AppRoutes() {
       <Route
         path="/items/tracking"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Items_Tracking_Page />
             </Layout>
@@ -94,7 +94,7 @@ export default function AppRoutes() {
       <Route
         path="/items/alerts"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Items_Alerts_Page />
             </Layout>
@@ -106,7 +106,7 @@ export default function AppRoutes() {
       <Route
         path="/stock"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Stock_InOut_Page />
             </Layout>
@@ -117,7 +117,7 @@ export default function AppRoutes() {
       <Route
         path="/stock/in"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Stock_In_Page />
             </Layout>
@@ -128,7 +128,7 @@ export default function AppRoutes() {
       <Route
         path="/stock/out"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Stock_Out_Page />
             </Layout>
@@ -140,7 +140,7 @@ export default function AppRoutes() {
       <Route
         path="/suppliers"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Suppliers_Page />
             </Layout>
@@ -152,7 +152,7 @@ export default function AppRoutes() {
       <Route
         path="/warehouses"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Warehouse_Page />
             </Layout>
@@ -164,7 +164,7 @@ export default function AppRoutes() {
       <Route
         path="/reports"
         element={
-          <Protected_Route>
+          <Protected_Route requiredRole="staff">
             <Layout>
               <Reports_Page />
             </Layout>

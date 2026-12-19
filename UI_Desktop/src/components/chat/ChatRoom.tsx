@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import MessageBubble from "./MessageBubble";
+import AuthenticatedMedia from "./AuthenticatedMedia";
 import TypingIndicator from "./TypingIndicator";
 import ChatBackground from "./ChatBackground";
 import DateSeparator from "./DateSeparator";
@@ -477,7 +478,7 @@ export default function ChatRoom({ conversationId, sidebarCollapsed, onExpandSid
           className="absolute inset-0 bg-black/90 flex items-center justify-center p-4 z-[100]"
           onClick={() => setLightboxImage(null)}
         >
-          <img
+          <AuthenticatedMedia
             src={lightboxImage}
             alt="Full size"
             className="max-w-full max-h-full rounded-lg object-contain"

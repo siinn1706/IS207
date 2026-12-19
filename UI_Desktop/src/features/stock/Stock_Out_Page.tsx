@@ -22,8 +22,10 @@ import {
   apiCreateStockOut,
   apiDeleteStockOut,
   ApiError,
+  hasMinRole,
 } from '../../app/api_client';
 import { rtWSClient } from '../../services/rt_ws_client';
+import { useAuthStore } from '../../state/auth_store';
 import { useCompanyStore } from '../../state/company_store';
 import { showSuccess, showError, showWarning } from '../../utils/toast';
 
@@ -127,6 +129,8 @@ const formatDate = (dateString: string): string => {
 // ============================================
 
 export default function Stock_Out_Page() {
+  const user = useAuthStore((state) => state.user);
+  const canCancelVoucher = hasMinRole(user?.role, 'manager');
   // Company store - lấy kho active
   const { warehouses, activeWarehouseId } = useCompanyStore();
   const activeWarehouse = warehouses.find(wh => wh.id === activeWarehouseId);
@@ -635,7 +639,7 @@ export default function Stock_Out_Page() {
                         >
                           Chi tiết
                         </button>
-                        {record.status !== 'cancelled' && (
+                        {canCancelVoucher && record.status !== 'cancelled' && (
                           <button
                             type="button"
                             onClick={() => handleDeleteClick(record.id)}

@@ -1161,3 +1161,65 @@ export async function apiGetProfitAnalysis(params?: {
   if (!res.ok) await throwApiError(res, 'Không thể tải báo cáo lợi nhuận FIFO');
   return res.json();
 }
+
+// =============================================================
+// RBAC HELPERS & USER ROLE MANAGEMENT API
+// =============================================================
+
+export type UserRole = 'staff' | 'manager' | 'admin';
+
+export const ROLE_LEVEL: Record<UserRole, number> = {
+  staff: 1,
+  manager: 2,
+  admin: 3,
+};
+
+export function hasMinRole(
+  userRole: string | null | undefined,
+  minRole: UserRole
+): boolean {
+  const normalized = (userRole || '').toLowerCase().trim() as UserRole;
+  return (ROLE_LEVEL[normalized] ?? 0) >= ROLE_LEVEL[minRole];
+}
+
+export interface ManagedUser {
+  id: string;
+  username: string;
+  email: string;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  role: UserRole;
+  is_verified: boolean;
+}
+
+export async function apiListUsers(params?: {
+  all?: boolean;
+  search?: string;
+  limit?: number;
+}): Promise<ManagedUser[]> {
+  const search = new URLSearchParams();
+  if (params?.all) search.set('all', 'true');
+  if (params?.search) search.set('search', params.search);
+  if (params?.limit) search.set('limit', String(params.limit));
+  const query = search.toString();
+  const res = await apiFetch(`${BASE_URL}/users${query ? `?${query}` : ''}`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách người dùng');
+  const data = await res.json();
+  return Array.isArray(data?.users) ? data.users : [];
+}
+
+export async function apiUpdateUserRole(
+  userId: string,
+  role: UserRole,
+  passkey: string
+): Promise<{ message: string; user: ManagedUser }> {
+  const res = await apiFetch(`${BASE_URL}/users/${encodeURIComponent(userId)}/role`, {
+    method: 'PATCH',
+    headers: {
+      'X-Passkey': passkey,
+    },
+    body: JSON.stringify({ role }),
+  });
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật vai trò người dùng');
+  return res.json();
+}

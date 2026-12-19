@@ -6,8 +6,10 @@ import {
   apiUpdateItem,
   apiDeleteItem,
   apiUploadItemImage,
+  hasMinRole,
   Item,
 } from '../../app/api_client';
+import { useAuthStore } from '../../state/auth_store';
 import { clearProductCache } from '../../app/product_lookup';
 import { resolveMediaUrl } from '../../utils/mediaUrl';
 import Icon from '../../components/ui/Icon';
@@ -112,6 +114,8 @@ function getDaysUntilExpiry(expiryDate?: string | null): number | null {
 
 
 export default function Items_List_Page() {
+  const user = useAuthStore((state) => state.user);
+  const canManageItems = hasMinRole(user?.role, 'manager');
   const [items, setItems] = useState<Item[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -420,10 +424,12 @@ export default function Items_List_Page() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <h1 className="text-[24px] font-semibold text-[var(--text-1)]">Danh sách hàng hoá</h1>
-        <button data-shortcut="add" onClick={handleOpenAdd} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity flex items-center gap-2">
-          <Icon name="plus" size="sm" className="text-white" />
-          Thêm hàng hoá
-        </button>
+        {canManageItems && (
+          <button data-shortcut="add" onClick={handleOpenAdd} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity flex items-center gap-2">
+            <Icon name="plus" size="sm" className="text-white" />
+            Thêm hàng hoá
+          </button>
+        )}
       </div>
 
       {/* Alert Badges */}
@@ -557,10 +563,14 @@ export default function Items_List_Page() {
                         ) : <span className="text-[var(--text-3)]">—</span>}
                       </td>
                       <td className="px-4 py-3.5">
-                        <div className="flex items-center justify-center gap-2">
-                          <button onClick={() => handleOpenEdit(item)} className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors">Sửa</button>
-                          <button onClick={() => handleOpenDelete(item)} className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors">Xoá</button>
-                        </div>
+                        {canManageItems ? (
+                          <div className="flex items-center justify-center gap-2">
+                            <button onClick={() => handleOpenEdit(item)} className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors">Sửa</button>
+                            <button onClick={() => handleOpenDelete(item)} className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors">Xoá</button>
+                          </div>
+                        ) : (
+                          <span className="text-[12px] text-[var(--text-3)] block text-center">Chỉ xem</span>
+                        )}
                       </td>
                     </tr>
                   );
