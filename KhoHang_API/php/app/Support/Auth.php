@@ -71,10 +71,10 @@ class Auth
     {
         $user = self::user($request);
         $provided = $request->headers->get('X-Passkey');
-        if (($provided === null || $provided === '') && $allowQuery) {
+        if ((! is_string($provided) || $provided === '') && $allowQuery) {
             $provided = $request->query('passkey');
         }
-        if ($provided === null || $provided === '') {
+        if (! is_string($provided) || $provided === '') {
             Http::fail(400, $allowQuery ? 'Thiếu passkey (X-Passkey hoặc ?passkey=)' : 'Thiếu passkey (X-Passkey)');
         }
         $hash = DB::table('users')->where('id', $user['id'])->value('passkey_hash');
@@ -87,7 +87,7 @@ class Auth
             $wait = RateLimiter::availableIn($key);
             Http::fail(429, "Too many attempts. Please wait $wait seconds", ['Retry-After' => (string) $wait]);
         }
-        if (! Passwords::verify((string) $provided, $hash)) {
+        if (strlen($provided) > 72 || ! Passwords::verify($provided, $hash)) {
             RateLimiter::hit($key, self::PASSKEY_LOCK_SECONDS);
             Http::fail(403, 'Passkey không hợp lệ');
         }

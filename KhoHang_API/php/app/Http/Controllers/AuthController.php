@@ -154,11 +154,23 @@ class AuthController
         }
     }
 
+    private static function ensureBcryptByteLimit(string $secret, string $label = 'Password'): void
+    {
+        if (strlen($secret) > 72) {
+            Http::fail(400, "$label must not exceed 72 bytes");
+        }
+    }
+
     private static function findByLogin(string $usernameOrEmail): ?object
     {
+        $trimmed = trim($usernameOrEmail);
+        $normUser = self::normalizeUsername($trimmed);
+        $normEmail = str_contains($trimmed, '@') ? (Validate::normalizeEmail($trimmed) ?? $trimmed) : $trimmed;
+
         return DB::table('users')
-            ->where('username', self::normalizeUsername($usernameOrEmail))
-            ->orWhere('email', $usernameOrEmail)
+            ->where('username', $normUser)
+            ->orWhere('email', $normEmail)
+            ->orWhere('email', $trimmed)
             ->first();
     }
 
@@ -192,6 +204,7 @@ class AuthController
         if (! preg_match('/^[a-z0-9._-]{3,24}$/', $username)) {
             Http::fail(400, 'Username must be 3-24 characters, lowercase letters, numbers, dots, underscores, hyphens only');
         }
+        self::ensureBcryptByteLimit($d['password'], 'Password');
         $avatarUrl = $d['avatar_url'];
         if ($avatarUrl !== null && $avatarUrl !== '') {
             if (! preg_match('#^https?://#i', $avatarUrl)) {
@@ -284,7 +297,10 @@ class AuthController
     public function login(Request $r)
     {
         [$d] = Validate::body($r, ['username_or_email' => 'str', 'password' => 'str']);
-        self::throttle('login:'.$r->ip().'|'.strtolower($d['username_or_email']), 10, 60);
+        $normId = self::normalizeUsername($d['username_or_email']);
+        $loginKey = 'login:'.$r->ip().'|'.$normId;
+        self::throttle('login-ip:'.$r->ip(), 30, 60);
+        self::throttle($loginKey, 10, 60);
         $user = self::findByLogin($d['username_or_email']);
         if (! $user) {
             Http::fail(401, 'Invalid credentials');
@@ -292,10 +308,10 @@ class AuthController
         if (! $user->is_verified) {
             Http::fail(403, 'Account not verified. Please check your email for OTP.');
         }
-        if (! Passwords::verify($d['password'], $user->password_hash)) {
+        if (strlen($d['password']) > 72 || ! Passwords::verify($d['password'], $user->password_hash)) {
             Http::fail(401, 'Invalid credentials');
         }
-        RateLimiter::clear('login:'.$r->ip().'|'.strtolower($d['username_or_email']));
+        RateLimiter::clear($loginKey);
 
         return Http::json([
             'access_token' => self::token($user),
@@ -362,6 +378,7 @@ class AuthController
                 'type' => 'missing', 'loc' => ['body', 'username_or_email'], 'msg' => 'Field required', 'input' => null,
             ]]);
         }
+        self::ensureBcryptByteLimit($d['new_password'], 'Password');
         $confirmKey = 'otp-confirm:reset:'.$r->ip().'|'.strtolower($identifier);
         self::throttle($confirmKey, 10, 600);
         $user = self::findByLogin($identifier);
@@ -385,12 +402,13 @@ class AuthController
         [$d] = Validate::body($r, [
             'email' => 'email', 'old_password' => 'str', 'new_password' => ['str', 'min' => 6, 'max' => 100],
         ]);
+        self::ensureBcryptByteLimit($d['new_password'], 'Password');
         self::throttle('change-password:'.$cu['id'], 5, 300);
         $user = DB::table('users')->find($cu['id']);
         if (! $user || strcasecmp($user->email, $d['email']) !== 0) {
             Http::fail(400, 'Email không khớp với tài khoản đang đăng nhập');
         }
-        if (! Passwords::verify($d['old_password'], $user->password_hash)) {
+        if (strlen($d['old_password']) > 72 || ! Passwords::verify($d['old_password'], $user->password_hash)) {
             Http::fail(401, 'Mật khẩu cũ không đúng');
         }
         if ($d['old_password'] === $d['new_password']) {
@@ -414,11 +432,12 @@ class AuthController
     {
         $cu = Auth::user($r);
         [$d] = Validate::body($r, ['password' => ['str', 'min' => 1]]);
+        self::throttle('passkey-otp:'.$cu['id'], 5, 300);
         $user = DB::table('users')->find($cu['id']);
         if (! $user) {
             Http::fail(404, 'User not found');
         }
-        if (! Passwords::verify($d['password'], $user->password_hash)) {
+        if (strlen($d['password']) > 72 || ! Passwords::verify($d['password'], $user->password_hash)) {
             Http::fail(401, 'Mật khẩu không đúng');
         }
         if (self::resendWait(self::validOtp($user->email, 'change_passkey')) !== null) {
@@ -437,6 +456,7 @@ class AuthController
     {
         $cu = Auth::user($r);
         [$d] = Validate::body($r, ['otp' => ['str', 'min' => 6, 'max' => 6], 'new_passkey' => ['str', 'min' => 4, 'max' => 50]]);
+        self::ensureBcryptByteLimit($d['new_passkey'], 'Passkey');
         $confirmKey = 'otp-confirm:passkey:'.$cu['id'];
         self::throttle($confirmKey, 10, 600);
         $user = DB::table('users')->find($cu['id']);
