@@ -2,7 +2,8 @@
 
 import { useEffect, useState, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { apiGetItems, apiGetTopItems, apiGetMonthlyTrend, Item } from '../../app/api_client';
+import { apiGetItems, apiGetSuppliers, apiGetTopItems, apiGetMonthlyTrend, Item, Supplier } from '../../app/api_client';
+import { getCalendarDaysUntilExpiry } from '../../utils/expiryDate';
 import DatePicker from '../../components/ui/DatePicker';
 import Icon from '../../components/ui/Icon';
 
@@ -46,6 +47,7 @@ function formatExpiryDate(expiryDate?: string | null): string {
 export default function Items_Tracking_Page() {
   const navigate = useNavigate();
   const [items, setItems] = useState<Item[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
   
   // Filter states
@@ -55,9 +57,14 @@ export default function Items_Tracking_Page() {
   const [endDate, setEndDate] = useState('');
 
   useEffect(() => {
-    apiGetItems()
-      .then(setItems)
-      .catch(() => setItems([]))
+    Promise.all([
+      apiGetItems().catch(() => []),
+      apiGetSuppliers().catch(() => []),
+    ])
+      .then(([loadedItems, loadedSuppliers]) => {
+        setItems(loadedItems);
+        setSuppliers(loadedSuppliers);
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -84,30 +91,36 @@ export default function Items_Tracking_Page() {
   }, []);
 
   const getStockStatus = (quantity: number, minStock?: number): { label: string; color: StockStatusKey; progress: number } => {
-    const threshold = minStock && minStock > 0 ? minStock : 10;
+    if (minStock !== undefined && minStock !== null && minStock <= 0) {
+      return { label: 'Đầy đủ', color: 'success', progress: 80 };
+    }
+    const threshold = minStock ?? 10;
     if (quantity > threshold * 2) return { label: 'Đầy đủ', color: 'success', progress: 80 };
     if (quantity > threshold) return { label: 'Trung bình', color: 'warning', progress: 50 };
     return { label: 'Thấp', color: 'danger', progress: 20 };
   };
 
   const lowStockCount = useMemo(
-    () => items.filter((item) => item.quantity <= (item.min_stock ?? 10)).length,
+    () =>
+      items.filter((item) => {
+        const min = item.min_stock ?? 10;
+        return min > 0 && item.quantity <= min;
+      }).length,
     [items]
   );
 
   const expiringSoonCount = useMemo(() => {
-    const nowMs = Date.now();
-    const soonLimitMs = nowMs + 30 * 24 * 60 * 60 * 1000;
     return items.filter((item) => {
-      if (!item.expiry_date) return false;
-      const expMs = Date.parse(item.expiry_date);
-      return !Number.isNaN(expMs) && expMs <= soonLimitMs;
+      const days = getCalendarDaysUntilExpiry(item.expiry_date);
+      return days !== null && days >= 0 && days <= 30;
     }).length;
   }, [items]);
 
+  const top5Items = useMemo(() => topItems.slice(0, 5), [topItems]);
+
   const maxTopValue = useMemo(
-    () => Math.max(...topItems.map((i) => i.value), 1),
-    [topItems]
+    () => Math.max(...top5Items.map((i) => i.value), 1),
+    [top5Items]
   );
 
   const maxMonthlyValue = useMemo(
@@ -115,14 +128,24 @@ export default function Items_Tracking_Page() {
     [monthlyData]
   );
 
+  const supplierNameById = useMemo(
+    () => new Map<number, string>(suppliers.map((s) => [Number(s.id), s.name])),
+    [suppliers]
+  );
+
   const filteredItems = useMemo(() => {
+    const query = supplierFilter.trim().toLowerCase();
     return items.filter((item) => {
-      if (
-        supplierFilter &&
-        !(item.name || '').toLowerCase().includes(supplierFilter.toLowerCase()) &&
-        !(item.category || '').toLowerCase().includes(supplierFilter.toLowerCase())
-      ) {
-        return false;
+      if (query) {
+        const supplierName =
+          item.supplier_id != null ? supplierNameById.get(Number(item.supplier_id)) || '' : '';
+        const matchesQuery =
+          (item.name || '').toLowerCase().includes(query) ||
+          (item.category || '').toLowerCase().includes(query) ||
+          supplierName.toLowerCase().includes(query);
+        if (!matchesQuery) {
+          return false;
+        }
       }
       if (
         itemCodeFilter &&
@@ -138,7 +161,7 @@ export default function Items_Tracking_Page() {
       }
       return true;
     });
-  }, [items, supplierFilter, itemCodeFilter, startDate, endDate]);
+  }, [items, supplierFilter, supplierNameById, itemCodeFilter, startDate, endDate]);
 
   if (loading) {
     return (
@@ -206,7 +229,7 @@ export default function Items_Tracking_Page() {
             <div>
               <p className="text-4xl font-bold text-[var(--info)]">{expiringSoonCount}</p>
               <p className="text-sm text-[var(--text-3)] mt-1">Sắp hết hạn</p>
-              <p className="text-xs text-[var(--info)] mt-1">Trong 30 ngày tới hoặc đã hết hạn</p>
+              <p className="text-xs text-[var(--info)] mt-1">Trong 30 ngày tới</p>
             </div>
             <Icon name="clock" size="2x" className="text-[var(--info)]" />
           </div>
@@ -225,12 +248,12 @@ export default function Items_Tracking_Page() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Top 5 Items */}
         <div className="bg-[var(--surface-1)] rounded-[var(--radius-xl)] border border-[var(--border)] p-6">
-          <h3 className="text-lg font-semibold mb-6 text-[var(--text-1)]">Top 5 hàng xuất nhiều nhất</h3>
+          <h3 className="text-lg font-semibold mb-6 text-[var(--text-1)]">Top 5 hàng tồn kho cao nhất</h3>
           <div className="space-y-4">
-            {topItems.length === 0 ? (
+            {top5Items.length === 0 ? (
               <p className="text-sm text-[var(--text-3)] text-center py-8">Chưa có dữ liệu</p>
             ) : (
-              topItems.map((item, idx) => (
+              top5Items.map((item, idx) => (
                 <div key={idx} className="flex items-center gap-3">
                   <span className="text-sm text-[var(--text-3)] w-6">{idx + 1}</span>
                   <div className="flex-1">
@@ -253,7 +276,7 @@ export default function Items_Tracking_Page() {
 
         {/* Monthly Trend */}
         <div className="bg-[var(--surface-1)] rounded-[var(--radius-xl)] border border-[var(--border)] p-6">
-          <h3 className="text-lg font-semibold mb-6 text-[var(--text-1)]">Xu hướng tồn kho theo tháng</h3>
+          <h3 className="text-lg font-semibold mb-6 text-[var(--text-1)]">Xu hướng nhập kho theo tháng</h3>
           {monthlyData.length === 0 ? (
             <p className="text-sm text-[var(--text-3)] text-center py-8">Chưa có dữ liệu</p>
           ) : (
@@ -290,7 +313,7 @@ export default function Items_Tracking_Page() {
                 type="text"
                 value={supplierFilter}
                 onChange={(e) => setSupplierFilter(e.target.value)}
-                placeholder="Tên NCC..."
+                placeholder="Tên hàng, danh mục, NCC..."
                 className="pl-9 pr-3 py-2 h-9 w-40 bg-[var(--surface-2)] border border-[var(--border)] rounded-[var(--radius-md)] text-sm text-[var(--text-1)] placeholder:text-[var(--text-3)] focus:outline-none focus:border-primary/50 transition-all duration-[180ms]"
               />
             </div>

@@ -124,33 +124,44 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
     }
   }, [isOpen, initialTab, isAdmin]);
 
-  // Load verified users list when Admin opens the Role Management tab
+  // Load verified users list (with debounced server-side search) when Admin opens the Role Management tab
   useEffect(() => {
     if (!isOpen || activeTab !== 'roles' || !isAdmin) return;
     let cancelled = false;
-    setRolesLoading(true);
-    apiListUsers({ all: true, limit: 50 })
-      .then((users) => {
-        if (cancelled) return;
-        setManagedUsers(users);
-        const drafts: Record<string, UserRole> = {};
-        users.forEach((u) => {
-          drafts[u.id] = u.role;
+    const query = roleSearch.trim();
+    const delayMs = query ? 250 : 0;
+
+    const timerId = window.setTimeout(() => {
+      setRolesLoading(true);
+      apiListUsers({ all: true, search: query || undefined, limit: 50 })
+        .then((users) => {
+          if (cancelled) return;
+          setManagedUsers(users);
+          setRoleDrafts((prev) => {
+            const next: Record<string, UserRole> = { ...prev };
+            users.forEach((u) => {
+              if (!(u.id in next)) {
+                next[u.id] = u.role;
+              }
+            });
+            return next;
+          });
+        })
+        .catch((error) => {
+          if (!cancelled) {
+            showToast.error(error instanceof Error ? error.message : 'Không thể tải danh sách người dùng');
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setRolesLoading(false);
         });
-        setRoleDrafts(drafts);
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          showToast.error(error instanceof Error ? error.message : 'Không thể tải danh sách người dùng');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setRolesLoading(false);
-      });
+    }, delayMs);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timerId);
     };
-  }, [isOpen, activeTab, isAdmin]);
+  }, [isOpen, activeTab, isAdmin, roleSearch]);
 
   // Sync company form when modal opens or companyInfo updates without resetting activeTab
   useEffect(() => {

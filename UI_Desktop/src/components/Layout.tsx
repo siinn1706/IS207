@@ -9,7 +9,7 @@ import ChatWidget from './chat/ChatWidget';
 import SettingsModal from './SettingsModal';
 import GlobalSearch from './GlobalSearch';
 import NotificationsPanel from './NotificationsPanel';
-import { apiLogout } from '../app/api_client';
+import { apiLogout, hasMinRole } from '../app/api_client';
 import { resolveMediaUrl } from '../utils/mediaUrl';
 import Icon from './ui/Icon';
 import { useKeyboardShortcuts, commonShortcuts } from '../hooks/useKeyboardShortcuts';
@@ -313,24 +313,28 @@ export default function Layout({ children }: LayoutProps) {
 
               {userMenuOpen && (
                 <div className="absolute bottom-full left-0 right-0 mb-2 mx-2 liquid-glass-dropdown animate-glass-in">
-                  <button
-                    onClick={() => {
-                      setUserMenuOpen(false);
-                      setSettingsTab('company');
-                      setSettingsOpen(true);
-                    }}
-                    className="w-full px-4 py-3 flex items-center gap-3 hover:bg-[var(--surface-2)]/70 transition-all duration-150 text-left"
-                  >
-                    <Icon name="building" size="md" />
-                    <span className="text-sm">Công ty</span>
-                  </button>
+                  {hasMinRole(user?.role, 'admin') && (
+                    <button
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setSettingsTab('company');
+                        setSettingsOpen(true);
+                      }}
+                      className="w-full px-4 py-3 flex items-center gap-3 hover:bg-[var(--surface-2)]/70 transition-all duration-150 text-left"
+                    >
+                      <Icon name="building" size="md" />
+                      <span className="text-sm">Công ty</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       setUserMenuOpen(false);
                       setSettingsTab('warehouse');
                       setSettingsOpen(true);
                     }}
-                    className="w-full px-4 py-3 flex items-center gap-3 hover:bg-[var(--surface-2)]/70 transition-all duration-150 text-left border-t dark:border-zinc-800 border-zinc-300"
+                    className={`w-full px-4 py-3 flex items-center gap-3 hover:bg-[var(--surface-2)]/70 transition-all duration-150 text-left ${
+                      hasMinRole(user?.role, 'admin') ? 'border-t dark:border-zinc-800 border-zinc-300' : ''
+                    }`}
                   >
                     <Icon name="warehouse" size="md" />
                     <span className="text-sm">Kho hàng</span>

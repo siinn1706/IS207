@@ -23,6 +23,7 @@ import {
 } from '../app/api_client';
 import { useCompanyStore } from '../state/company_store';
 import { getSessionGeneration } from '../state/auth_store';
+import { getCalendarDaysUntilExpiry } from '../utils/expiryDate';
 
 // ==================== CACHE ====================
 interface CacheEntry<T> {
@@ -84,7 +85,7 @@ function buildItemNotifications(items: Item[], config: NotificationConfig): Noti
   
   items.forEach((item) => {
     const quantity = item.quantity || 0;
-    const minStock = item.min_stock || config.lowStockThreshold;
+    const minStock = item.min_stock ?? config.lowStockThreshold;
     
     // Negative stock (data corruption)
     if (quantity < 0) {
@@ -104,8 +105,8 @@ function buildItemNotifications(items: Item[], config: NotificationConfig): Noti
         metadata: { itemId: item.id, sku: item.sku, quantity },
       });
     }
-    // Out of stock
-    else if (quantity === 0) {
+    // Out of stock (skip when min_stock === 0 disables low-stock tracking)
+    else if (minStock > 0 && quantity === 0) {
       notifications.push({
         id: `out_of_stock_${item.id}`,
         module: 'items',
@@ -123,7 +124,7 @@ function buildItemNotifications(items: Item[], config: NotificationConfig): Noti
       });
     }
     // Low stock
-    else if (quantity > 0 && quantity < minStock) {
+    else if (minStock > 0 && quantity > 0 && quantity < minStock) {
       notifications.push({
         id: `low_stock_${item.id}`,
         module: 'items',
@@ -141,43 +142,43 @@ function buildItemNotifications(items: Item[], config: NotificationConfig): Noti
       });
     }
     
-    // Expiry check
+    // Expiry check (local end-of-day calendar days)
     if (item.expiry_date) {
-      const expiryDate = new Date(item.expiry_date);
-      const daysUntilExpiry = Math.ceil((expiryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-      
-      if (daysUntilExpiry < 0) {
-        notifications.push({
-          id: `expired_${item.id}`,
-          module: 'items',
-          scope: { itemId: item.id.toString() },
-          kind: 'derived',
-          type: 'expired',
-          severity: 'critical',
-          title: 'Hàng hết hạn',
-          message: `${item.name} (${item.sku}) đã hết hạn`,
-          createdAt: now.toISOString(),
-          updatedAt: now.toISOString(),
-          actionUrl: '/items/alerts',
-          dedupeKey: `expired_${item.id}`,
-          metadata: { itemId: item.id, sku: item.sku, expiryDate: item.expiry_date },
-        });
-      } else if (daysUntilExpiry <= config.expiringDays) {
-        notifications.push({
-          id: `expiring_soon_${item.id}`,
-          module: 'items',
-          scope: { itemId: item.id.toString() },
-          kind: 'derived',
-          type: 'expiring_soon',
-          severity: 'warning',
-          title: 'Hàng sắp hết hạn',
-          message: `${item.name} (${item.sku}) sẽ hết hạn sau ${daysUntilExpiry} ngày`,
-          createdAt: now.toISOString(),
-          updatedAt: now.toISOString(),
-          actionUrl: '/items/alerts',
-          dedupeKey: `expiring_soon_${item.id}`,
-          metadata: { itemId: item.id, sku: item.sku, expiryDate: item.expiry_date, daysUntilExpiry },
-        });
+      const daysUntilExpiry = getCalendarDaysUntilExpiry(item.expiry_date, now);
+      if (daysUntilExpiry !== null) {
+        if (daysUntilExpiry < 0) {
+          notifications.push({
+            id: `expired_${item.id}`,
+            module: 'items',
+            scope: { itemId: item.id.toString() },
+            kind: 'derived',
+            type: 'expired',
+            severity: 'critical',
+            title: 'Hàng hết hạn',
+            message: `${item.name} (${item.sku}) đã hết hạn`,
+            createdAt: now.toISOString(),
+            updatedAt: now.toISOString(),
+            actionUrl: '/items/alerts',
+            dedupeKey: `expired_${item.id}`,
+            metadata: { itemId: item.id, sku: item.sku, expiryDate: item.expiry_date },
+          });
+        } else if (daysUntilExpiry <= config.expiringDays) {
+          notifications.push({
+            id: `expiring_soon_${item.id}`,
+            module: 'items',
+            scope: { itemId: item.id.toString() },
+            kind: 'derived',
+            type: 'expiring_soon',
+            severity: 'warning',
+            title: 'Hàng sắp hết hạn',
+            message: `${item.name} (${item.sku}) sẽ hết hạn sau ${daysUntilExpiry} ngày`,
+            createdAt: now.toISOString(),
+            updatedAt: now.toISOString(),
+            actionUrl: '/items/alerts',
+            dedupeKey: `expiring_soon_${item.id}`,
+            metadata: { itemId: item.id, sku: item.sku, expiryDate: item.expiry_date, daysUntilExpiry },
+          });
+        }
       }
     }
     

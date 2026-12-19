@@ -21,6 +21,7 @@ import Icon from '../../components/ui/Icon';
 import Modal from '../../components/ui/Modal';
 import PasskeyModal from '../../components/ui/PasskeyModal';
 import { showSuccess, showError, showWarning } from '../../utils/toast';
+import { resolveMediaUrl } from '../../utils/mediaUrl';
 import { useAuthStore } from '../../state/auth_store';
 import { useCompanyStore } from '../../state/company_store';
 
@@ -611,7 +612,9 @@ export default function Warehouse_Page() {
                         ref={dropdownRef}
                         className="absolute z-50 top-full left-0 right-0 mt-1 bg-[var(--surface-1)] border border-[var(--border)] rounded-lg shadow-lg max-h-48 overflow-auto"
                       >
-                        {userSearchResults.map(user => (
+                        {userSearchResults.map(user => {
+                          const avatarSrc = resolveMediaUrl(user.avatar_url);
+                          return (
                           <button
                             key={user.id}
                             type="button"
@@ -619,8 +622,8 @@ export default function Warehouse_Page() {
                             className="w-full px-3 py-2 flex items-center gap-2 hover:bg-[var(--surface-2)] text-left transition-colors"
                           >
                             <div className="w-8 h-8 rounded-full bg-[var(--primary-light)] flex items-center justify-center overflow-hidden">
-                              {user.avatar_url ? (
-                                <img src={`${BASE_URL}${user.avatar_url}`} alt="" className="w-full h-full object-cover" />
+                              {avatarSrc ? (
+                                <img src={avatarSrc} alt="" className="w-full h-full object-cover" />
                               ) : (
                                 <Icon name="user" size="sm" className="text-[var(--primary)]" />
                               )}
@@ -632,7 +635,8 @@ export default function Warehouse_Page() {
                               <p className="text-xs text-[var(--text-3)] truncate">{user.email}</p>
                             </div>
                           </button>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                     {activeManagerIndex === index && isSearchingUsers && (

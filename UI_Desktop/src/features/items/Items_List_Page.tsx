@@ -12,6 +12,7 @@ import {
 import { useAuthStore } from '../../state/auth_store';
 import { clearProductCache } from '../../app/product_lookup';
 import { resolveMediaUrl } from '../../utils/mediaUrl';
+import { getCalendarDaysUntilExpiry } from '../../utils/expiryDate';
 import Icon from '../../components/ui/Icon';
 import Modal from '../../components/ui/Modal';
 import CustomSelect from '../../components/ui/CustomSelect';
@@ -67,22 +68,17 @@ const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp
 const MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024;
 
 function isExpiringSoon(expiryDate?: string | null): boolean {
-  if (!expiryDate) return false;
-  const expiry = new Date(expiryDate);
-  const now = new Date();
-  const diffDays = Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-  return diffDays > 0 && diffDays <= 30;
+  const days = getCalendarDaysUntilExpiry(expiryDate);
+  return days !== null && days >= 0 && days <= 30;
 }
 
 function isExpired(expiryDate?: string | null): boolean {
-  if (!expiryDate) return false;
-  const expiry = new Date(expiryDate);
-  const now = new Date();
-  return expiry < now;
+  const days = getCalendarDaysUntilExpiry(expiryDate);
+  return days !== null && days < 0;
 }
 
 function isLowStock(quantity: number, minStock?: number | null): boolean {
-  if (!minStock) return false;
+  if (minStock == null || minStock <= 0) return false;
   return quantity <= minStock;
 }
 
@@ -106,10 +102,7 @@ function formatDate(dateString?: string | null): string {
 }
 
 function getDaysUntilExpiry(expiryDate?: string | null): number | null {
-  if (!expiryDate) return null;
-  const expiry = new Date(expiryDate);
-  const now = new Date();
-  return Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+  return getCalendarDaysUntilExpiry(expiryDate);
 }
 
 

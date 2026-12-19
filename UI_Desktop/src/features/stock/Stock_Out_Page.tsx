@@ -21,6 +21,7 @@ import {
   apiGetStockOutRecords,
   apiCreateStockOut,
   apiDeleteStockOut,
+  apiGetWarehouseInventory,
   ApiError,
   hasMinRole,
 } from '../../app/api_client';
@@ -70,6 +71,7 @@ interface ProductRow {
   quantity: string;
   unit: string;
   availableStock: number | null;
+  globalStock: number | null;
   isLookedUp: boolean;
   sellPrice: string; // Giá bán (cho trường hợp "Bán hàng")
 }
@@ -95,6 +97,7 @@ const createEmptyRow = (): ProductRow => ({
   quantity: '',
   unit: '',
   availableStock: null,
+  globalStock: null,
   isLookedUp: false,
   sellPrice: '', // Giá bán cho trường hợp "Bán hàng"
 });
@@ -148,6 +151,10 @@ export default function Stock_Out_Page() {
   // Modal states
   const [showModal, setShowModal] = useState(false);
   const [products, setProducts] = useState<ProductRow[]>([createEmptyRow()]);
+  const [activeWarehouseAvailMap, setActiveWarehouseAvailMap] = useState<{
+    warehouseId: string;
+    byItem: Record<string, number>;
+  } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const isSubmittingRef = useRef(false);
   const [batchInfo, setBatchInfo] = useState({
@@ -190,18 +197,76 @@ export default function Stock_Out_Page() {
     }
   }, []);
 
+  const loadActiveWarehouseInventory = useCallback(async () => {
+    if (!activeWarehouse?.id) {
+      setActiveWarehouseAvailMap(null);
+      return;
+    }
+    const whIdStr = String(activeWarehouse.id);
+    const whIdNum = Number(activeWarehouse.id);
+    if (!Number.isFinite(whIdNum) || whIdNum <= 0) {
+      return;
+    }
+    try {
+      const stats = await apiGetWarehouseInventory(whIdNum);
+      if (stats.available_by_item) {
+        setActiveWarehouseAvailMap({ warehouseId: whIdStr, byItem: stats.available_by_item });
+      } else {
+        const fallbackMap: Record<string, number> = {};
+        for (const row of stats.items || []) {
+          fallbackMap[String(row.item_id)] = row.available_stock ?? row.current_stock;
+        }
+        setActiveWarehouseAvailMap({ warehouseId: whIdStr, byItem: fallbackMap });
+      }
+    } catch (error) {
+      console.error('Lỗi tải tồn kho theo kho active:', error);
+    }
+  }, [activeWarehouse?.id]);
+
+  // Fetch active warehouse per-item availability only when modal is open or warehouse changes
+  useEffect(() => {
+    if (!showModal) return;
+    void loadActiveWarehouseInventory();
+  }, [showModal, loadActiveWarehouseInventory]);
+
   // Load data & subscribe to realtime inventory updates
   useEffect(() => {
     loadRecords();
     const handleInventoryUpdated = () => {
       clearProductCache();
       loadRecords();
+      if (showModal) {
+        void loadActiveWarehouseInventory();
+      }
     };
     rtWSClient.on('inventory:updated', handleInventoryUpdated);
     return () => {
       rtWSClient.off('inventory:updated', handleInventoryUpdated);
     };
-  }, [loadRecords]);
+  }, [loadRecords, showModal, loadActiveWarehouseInventory]);
+
+  const resolveAvailableStock = useCallback(
+    (itemId: string, globalQty: number): number => {
+      if (activeWarehouse?.id && activeWarehouseAvailMap?.warehouseId === String(activeWarehouse.id)) {
+        return activeWarehouseAvailMap.byItem[String(itemId)] ?? 0;
+      }
+      return Math.max(0, globalQty);
+    },
+    [activeWarehouse?.id, activeWarehouseAvailMap]
+  );
+
+  // Recalculate availableStock on already-selected rows when active warehouse availability resolves/changes
+  useEffect(() => {
+    setProducts((prev) =>
+      prev.map((row) => {
+        if (!row.isLookedUp || !row.itemId || row.globalStock === null) {
+          return row;
+        }
+        const nextAvail = resolveAvailableStock(row.itemId, row.globalStock);
+        return nextAvail === row.availableStock ? row : { ...row, availableStock: nextAvail };
+      })
+    );
+  }, [resolveAvailableStock]);
 
   // Product row handlers
   const addProduct = () => {
@@ -217,12 +282,14 @@ export default function Stock_Out_Page() {
   };
 
   const handleProductFound = (rowId: string, product: ProductLookupResult) => {
+    const avail = resolveAvailableStock(product.id, product.quantity);
     updateProduct(rowId, {
       itemId: product.id,
       itemName: product.name,
       itemCode: product.sku,
       unit: product.unit,
-      availableStock: product.quantity,
+      globalStock: product.quantity,
+      availableStock: avail,
       isLookedUp: true,
     });
   };
@@ -232,6 +299,7 @@ export default function Stock_Out_Page() {
       itemId: '',
       itemName: '',
       unit: '',
+      globalStock: null,
       availableStock: null,
       isLookedUp: false,
     });
@@ -765,6 +833,7 @@ export default function Stock_Out_Page() {
                           itemCode: val,
                           itemId: '',
                           unit: '',
+                          globalStock: null,
                           availableStock: null,
                           isLookedUp: false,
                         })
@@ -784,6 +853,7 @@ export default function Stock_Out_Page() {
                           itemName: val,
                           itemId: '',
                           unit: '',
+                          globalStock: null,
                           availableStock: null,
                           isLookedUp: false,
                         })
