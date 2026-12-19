@@ -291,30 +291,48 @@ class CoreController
     // ---------------- /export ----------------
 
     private const VOUCHER = [
-        'voucher_type' => 'str', 'voucher_no' => 'str', 'voucher_date' => 'str', 'partner_name' => 'str',
-        'invoice_no' => ['?str', 'default' => null], 'invoice_date' => ['?str', 'default' => null],
-        'warehouse_code' => 'str', 'warehouse_location' => ['?str', 'default' => null],
-        'attachments' => ['?str', 'default' => null], 'tax_rate' => ['?float', 'default' => 0.0],
-        'prepared_by' => ['?str', 'default' => null], 'receiver' => ['?str', 'default' => null],
-        'storekeeper' => ['?str', 'default' => null], 'director' => ['?str', 'default' => null],
+        'voucher_type' => ['str', 'min' => 2, 'max' => 2],
+        'voucher_no' => ['str', 'min' => 1, 'max' => 255],
+        'voucher_date' => ['str', 'min' => 1, 'max' => 255],
+        'partner_name' => ['str', 'max' => 255],
+        'invoice_no' => ['?str', 'default' => null, 'max' => 255],
+        'invoice_date' => ['?str', 'default' => null, 'max' => 255],
+        'warehouse_code' => ['str', 'min' => 1, 'max' => 255],
+        'warehouse_location' => ['?str', 'default' => null, 'max' => 255],
+        'attachments' => ['?str', 'default' => null, 'max' => 255],
+        'tax_rate' => ['?float', 'default' => 0.0, 'ge' => 0, 'le' => 100],
+        'prepared_by' => ['?str', 'default' => null, 'max' => 255],
+        'receiver' => ['?str', 'default' => null, 'max' => 255],
+        'storekeeper' => ['?str', 'default' => null, 'max' => 255],
+        'director' => ['?str', 'default' => null, 'max' => 255],
         'items' => ['list', 'item' => ['fields' => [
-            'sku' => 'str', 'name' => 'str', 'unit' => 'str',
-            'qty_doc' => 'float', 'qty_actual' => 'float', 'unit_price' => 'float',
+            'sku' => ['str', 'max' => 255],
+            'name' => ['str', 'max' => 255],
+            'unit' => ['str', 'max' => 255],
+            'qty_doc' => ['float', 'ge' => 0],
+            'qty_actual' => ['float', 'ge' => 0],
+            'unit_price' => ['float', 'ge' => 0],
         ]]],
     ];
 
     private function exportResponse(string $content, string $filename, string $mime)
     {
+        $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', $filename) ?: 'export';
+
         return response($content, 200, [
             'Content-Type' => $mime,
-            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+            'Content-Disposition' => HeaderUtils::makeDisposition(HeaderUtils::DISPOSITION_ATTACHMENT, $safeName),
             'Access-Control-Expose-Headers' => 'Content-Disposition',
+            'X-Content-Type-Options' => 'nosniff',
         ]);
     }
 
     public function exportExcel(Request $r)
     {
         [$d] = Validate::body($r, self::VOUCHER);
+        if (! in_array($d['voucher_type'], ['PN', 'PX'], true)) {
+            Http::fail(400, "voucher_type phải là 'PN' hoặc 'PX'");
+        }
         // FastAPI wrapped the 400 inside `except Exception` and re-raised it as 500.
         if (count($d['items']) > 18) {
             Http::fail(500, 'Export Excel error: 400: Template chỉ hỗ trợ tối đa 18 dòng hàng hóa');
@@ -332,6 +350,9 @@ class CoreController
     public function exportPdf(Request $r)
     {
         [$d] = Validate::body($r, self::VOUCHER);
+        if (! in_array($d['voucher_type'], ['PN', 'PX'], true)) {
+            Http::fail(400, "voucher_type phải là 'PN' hoặc 'PX'");
+        }
         if (count($d['items']) > 18) {
             Http::fail(500, 'Export PDF error: 400: Template chỉ hỗ trợ tối đa 18 dòng hàng hóa');
         }
