@@ -11,16 +11,19 @@ import { BASE_URL } from '../app/api_client';
  * Backend PHP chạy WebSocket (Workerman) ở tiến trình/cổng riêng (mặc định 8001),
  * cùng host với HTTP API. Có thể ghi đè bằng VITE_WS_URL, ví dụ ws://server:8001.
  */
-function resolveWsUrl(): string {
+function resolveWsEndpoint(): string {
   const explicit = import.meta.env.VITE_WS_URL;
-  if (explicit) return explicit.replace(/\/+$/, '');
-  const url = new URL(BASE_URL);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.port = import.meta.env.VITE_WS_PORT ?? '8001';
-  return url.origin;
+  let base: string;
+  if (explicit) {
+    base = explicit.replace(/\/+$/, '');
+  } else {
+    const url = new URL(BASE_URL);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.port = import.meta.env.VITE_WS_PORT ?? '8001';
+    base = url.origin;
+  }
+  return base.endsWith('/ws/rt') ? base : `${base}/ws/rt`;
 }
-
-const WS_URL = resolveWsUrl();
 
 export type WSStatus = 'connecting' | 'open' | 'closed';
 export type EventHandler = (data: any) => void;
@@ -60,7 +63,7 @@ interface QueuedEvent {
 
 class RealtimeWSClient {
   private ws: WebSocket | null = null;
-  private url: string;
+  private url: string | null = null;
   private token: string | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
@@ -76,8 +79,11 @@ class RealtimeWSClient {
   private isConnecting = false;
   private isManualClose = false;
 
-  constructor() {
-    this.url = WS_URL.endsWith('/ws/rt') ? WS_URL : `${WS_URL}/ws/rt`;
+  private getUrl(): string {
+    if (this.url === null) {
+      this.url = resolveWsEndpoint();
+    }
+    return this.url;
   }
 
   private clearReconnectTimer() {
@@ -153,8 +159,9 @@ class RealtimeWSClient {
     this.token = token;
     this.notifyStatus('connecting');
 
-    const wsUrl = `${this.url}?token=${encodeURIComponent(token)}`;
-    console.log('[RT-WS] Connecting to:', this.url);
+    const endpoint = this.getUrl();
+    const wsUrl = `${endpoint}?token=${encodeURIComponent(token)}`;
+    console.log('[RT-WS] Connecting to:', endpoint);
 
     try {
       const socket = new WebSocket(wsUrl);
