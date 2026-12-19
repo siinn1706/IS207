@@ -1,6 +1,7 @@
 """user_routes.py - User profile management endpoints"""
 
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Optional, List
@@ -24,9 +25,63 @@ DATA_DIR = get_datadir()
 UPLOAD_DIR = DATA_DIR / "uploads" / "avatars"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# Avatar settings
+# Avatar / image upload safety settings
 MAX_AVATAR_SIZE = 800  # Max width/height in pixels
 WEBP_QUALITY = 85  # WebP quality (0-100)
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_IMAGE_DIM = 8192
+MAX_IMAGE_PIXELS = 25_000_000
+
+
+def safe_unlink(path: Path, expected_dir: Path, ref_count: int = 0) -> bool:
+    """Safely delete a regular file strictly inside expected_dir when ref_count == 0."""
+    if ref_count != 0:
+        return False
+    if path.is_symlink():
+        return False
+    try:
+        base = expected_dir.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if resolved.parent != base or not resolved.is_relative_to(base) or not resolved.is_file():
+        return False
+    try:
+        resolved.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def safe_unlink_upload_url(
+    url: Optional[str],
+    url_prefix: str,
+    expected_dir: Path,
+    ref_count: int = 0,
+) -> bool:
+    """Resolve an upload URL strictly under expected_dir and unlink when unreferenced."""
+    if not url or ref_count != 0 or not url.startswith(url_prefix):
+        return False
+    filename = url[len(url_prefix):]
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or "\x00" in filename
+        or Path(filename).name != filename
+    ):
+        return False
+    return safe_unlink(expected_dir / filename, expected_dir, ref_count=ref_count)
+
+
+def validate_external_avatar_url(avatar_url: Optional[str]) -> Optional[str]:
+    """Allow only http(s) URLs for externally supplied avatar_url values."""
+    if avatar_url is None or avatar_url == "":
+        return None
+    if not re.match(r"^https?://", avatar_url, re.IGNORECASE):
+        raise HTTPException(status_code=400, detail="Invalid avatar_url: only http(s) URLs are allowed")
+    return avatar_url
 
 # ============================================
 # SCHEMAS
@@ -202,20 +257,31 @@ def update_profile(
     db: Session = Depends(get_db)
 ):
     """Update user profile"""
+    if data.avatar_url is not None:
+        if not re.match(r"^https?://", data.avatar_url, re.IGNORECASE):
+            raise HTTPException(status_code=400, detail="Invalid avatar_url: only http(s) URLs are allowed")
+
     user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    
+
+    old_avatar = user.avatar_url
+
     # Update fields
     if data.display_name is not None:
         user.display_name = data.display_name
-    
+
     if data.avatar_url is not None:
         user.avatar_url = data.avatar_url
-    
+
+    user.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(user)
-    
+
+    if data.avatar_url is not None and old_avatar and old_avatar != user.avatar_url:
+        ref_count = db.query(UserModel).filter(UserModel.avatar_url == old_avatar).count()
+        safe_unlink_upload_url(old_avatar, "/uploads/avatars/", UPLOAD_DIR, ref_count=ref_count)
+
     return {
         "message": "Profile updated successfully",
         "user": {
@@ -236,26 +302,34 @@ async def upload_avatar(
     db: Session = Depends(get_db)
 ):
     """Upload user avatar - converts to WebP format"""
-    
+
     # Validate file type
     allowed_types = ["image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp", "image/bmp"]
     if file.content_type not in allowed_types:
         raise HTTPException(status_code=400, detail="Invalid file type. Only images are allowed.")
-    
-    # Read file contents
-    contents = await file.read()
-    
-    # Validate file size before processing (max 10MB for upload)
-    if len(contents) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large. Max 10MB allowed.")
-    
+
+    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # Read bounded file contents before decoding
+    contents = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large. Max 10MB allowed.")
+    if len(contents) == 0:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    filename = f"{uuid.uuid4()}.webp"
+    file_path = UPLOAD_DIR / filename
+
     try:
-        # Open image with PIL
         image = Image.open(BytesIO(contents))
-        
-        # Convert to RGB if necessary (WebP doesn't support all modes)
+        w, h = image.size
+        if w <= 0 or h <= 0 or w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM or (w * h) > MAX_IMAGE_PIXELS:
+            raise ValueError("Image dimensions exceed safety limits")
+        image.load()
+
         if image.mode in ('RGBA', 'LA', 'P'):
-            # Create white background for transparency
             background = Image.new('RGB', image.size, (255, 255, 255))
             if image.mode == 'P':
                 image = image.convert('RGBA')
@@ -263,44 +337,33 @@ async def upload_avatar(
             image = background
         elif image.mode != 'RGB':
             image = image.convert('RGB')
-        
-        # Resize if image is too large
+
         if image.width > MAX_AVATAR_SIZE or image.height > MAX_AVATAR_SIZE:
-            # Calculate new size maintaining aspect ratio
             ratio = min(MAX_AVATAR_SIZE / image.width, MAX_AVATAR_SIZE / image.height)
-            new_size = (int(image.width * ratio), int(image.height * ratio))
+            new_size = (max(1, int(image.width * ratio)), max(1, int(image.height * ratio)))
             image = image.resize(new_size, Image.Resampling.LANCZOS)
-        
-        # Generate unique filename with .webp extension
-        filename = f"{uuid.uuid4()}.webp"
-        file_path = UPLOAD_DIR / filename
-        
-        # Save as WebP
+
         image.save(file_path, 'WEBP', quality=WEBP_QUALITY, method=6)
-        
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to process image: {str(e)}")
-    
-    # Update user avatar_url
-    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    # Delete old avatar if exists
-    if user.avatar_url and user.avatar_url.startswith("/uploads/avatars/"):
-        old_filename = user.avatar_url.split("/")[-1]
-        old_file = UPLOAD_DIR / old_filename
-        if old_file.exists():
-            try:
-                old_file.unlink()
-            except:
-                pass  # Ignore errors when deleting old file
-    
-    # Update URL
+    except HTTPException:
+        raise
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Failed to process image")
+
+    old_url = user.avatar_url
     avatar_url = f"/uploads/avatars/{filename}"
-    user.avatar_url = avatar_url
-    db.commit()
-    
+    try:
+        user.avatar_url = avatar_url
+        user.updated_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
+    if old_url and old_url != avatar_url:
+        ref_count = db.query(UserModel).filter(UserModel.avatar_url == old_url).count()
+        safe_unlink_upload_url(old_url, "/uploads/avatars/", UPLOAD_DIR, ref_count=ref_count)
+
     return {
         "message": "Avatar uploaded successfully",
         "avatar_url": avatar_url
@@ -316,14 +379,14 @@ def delete_avatar(
     user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    
-    # Delete file if exists
-    if user.avatar_url and user.avatar_url.startswith("/uploads/avatars/"):
-        file_path = Path(user.avatar_url.lstrip("/"))
-        if file_path.exists():
-            file_path.unlink()
-    
+
+    old_url = user.avatar_url
     user.avatar_url = None
+    user.updated_at = datetime.now(timezone.utc)
     db.commit()
-    
+
+    if old_url:
+        ref_count = db.query(UserModel).filter(UserModel.avatar_url == old_url).count()
+        safe_unlink_upload_url(old_url, "/uploads/avatars/", UPLOAD_DIR, ref_count=ref_count)
+
     return {"message": "Avatar deleted successfully"}

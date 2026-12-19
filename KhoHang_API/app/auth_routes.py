@@ -1,5 +1,6 @@
 """auth_routes.py - Authentication endpoints"""
 
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -99,6 +100,14 @@ def register_request_otp(data: RegisterRequestOTP, db: Session = Depends(get_db)
             detail="Username must be 3-24 characters, lowercase letters, numbers, dots, underscores, hyphens only"
         )
     
+    # Validate avatar_url (reject local/relative paths)
+    avatar_url = data.avatar_url
+    if avatar_url is not None and avatar_url != "":
+        if not re.match(r"^https?://", avatar_url, re.IGNORECASE):
+            raise HTTPException(status_code=400, detail="Invalid avatar_url: only http(s) URLs are allowed")
+    else:
+        avatar_url = None
+
     # Check if username exists
     if db.query(UserModel).filter(UserModel.username == username).first():
         raise HTTPException(status_code=400, detail="Username already exists")
@@ -137,7 +146,7 @@ def register_request_otp(data: RegisterRequestOTP, db: Session = Depends(get_db)
         username=username,
         email=data.email,
         display_name=data.display_name,
-        avatar_url=data.avatar_url,
+        avatar_url=avatar_url,
         password_hash=password_hash,
         role="staff",
         is_verified=False

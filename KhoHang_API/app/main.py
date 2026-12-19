@@ -9,6 +9,9 @@ import uuid
 import io
 import math
 import asyncio
+import threading
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, status, File, UploadFile, Depends, Query, Header
@@ -103,7 +106,7 @@ from .db_helpers import (
 
 # Import new auth routes
 from .auth_routes import router as auth_router
-from .user_routes import router as user_router
+from .user_routes import router as user_router, safe_unlink_upload_url
 from .chatbot_routes import router as chatbot_router
 from .rt_chat_routes import router as rt_chat_router
 from .rt_chat_ws import websocket_endpoint
@@ -155,22 +158,7 @@ def _safe_unlink_item_image(db: Session, image_url: Optional[str]) -> None:
     if not image_url or not ITEM_IMAGE_URL_RE.match(image_url):
         return
     refs = db.query(ItemModel).filter(ItemModel.image_url == image_url).count()
-    if refs > 0:
-        return
-    filename = image_url.split("/")[-1]
-    base = ITEM_IMAGES_DIR.resolve()
-    target = ITEM_IMAGES_DIR / filename
-    if target.is_symlink():
-        return
-    try:
-        resolved = target.resolve()
-    except OSError:
-        return
-    if resolved.parent == base and resolved.is_file():
-        try:
-            resolved.unlink()
-        except OSError:
-            pass
+    safe_unlink_upload_url(image_url, "/uploads/items/", ITEM_IMAGES_DIR, ref_count=refs)
 
 
 def _convert_item_image_to_webp(contents: bytes, dest: Path) -> None:
@@ -223,7 +211,17 @@ def _like_escape(term: str) -> str:
 def _resolve_upload_file(folder: str, filename: str) -> Path:
     if folder not in ALL_UPLOAD_FOLDERS:
         raise HTTPException(status_code=404, detail="Not Found")
-    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+    lower_name = filename.lower() if filename else ""
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or "%2f" in lower_name
+        or "%5c" in lower_name
+        or ".." in filename
+        or "\x00" in filename
+        or Path(filename).name != filename
+    ):
         raise HTTPException(status_code=404, detail="Not Found")
     base = (UPLOADS_DIR / folder).resolve()
     target = UPLOADS_DIR / folder / filename
@@ -233,7 +231,7 @@ def _resolve_upload_file(folder: str, filename: str) -> Path:
         resolved = target.resolve()
     except OSError:
         raise HTTPException(status_code=404, detail="Not Found")
-    if resolved.parent != base or not resolved.is_file():
+    if not resolved.is_relative_to(base) or resolved.parent != base or not resolved.is_file():
         raise HTTPException(status_code=404, detail="Not Found")
     return resolved
 
@@ -885,19 +883,62 @@ def get_dashboard_stats(db: Session = Depends(get_db), current_user: dict = Depe
 # AI CHAT
 # -------------------------------------------------
 
-@app.post("/ai/chat", response_model=schemas.AIChatResponse)
-def ai_chat(req: schemas.AIChatRequest, current_user: dict = Depends(require_auth)):
+_AI_RATE_LOCK = threading.Lock()
+_AI_RATE_BUCKETS: Dict[str, List[float]] = defaultdict(list)
+AI_RATE_LIMIT_MAX = 10
+AI_RATE_LIMIT_WINDOW_S = 60
+AI_PROMPT_MAX_LEN = 8000
+AI_SYSTEM_MAX_LEN = 2000
+
+
+def _invoke_ai_reply(req: schemas.AIChatRequest, current_user: dict) -> str:
+    now = time.monotonic()
+    key = str(current_user["id"])
+    with _AI_RATE_LOCK:
+        bucket = [ts for ts in _AI_RATE_BUCKETS[key] if now - ts < AI_RATE_LIMIT_WINDOW_S]
+        if len(bucket) >= AI_RATE_LIMIT_MAX:
+            retry_after = max(1, int(AI_RATE_LIMIT_WINDOW_S - (now - bucket[0])) + 1)
+            _AI_RATE_BUCKETS[key] = bucket
+            raise HTTPException(
+                status_code=429,
+                detail="Quá nhiều yêu cầu AI, vui lòng thử lại sau",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+        _AI_RATE_BUCKETS[key] = bucket
+
+    prompt = (req.prompt or "").strip()
+    if not prompt or len(prompt) > AI_PROMPT_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Prompt phải từ 1 đến {AI_PROMPT_MAX_LEN} ký tự",
+        )
+    if req.system_instruction is not None and len(req.system_instruction) > AI_SYSTEM_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"system_instruction không được vượt quá {AI_SYSTEM_MAX_LEN} ký tự",
+        )
+
     if not gemini_ready():
         raise HTTPException(status_code=501, detail="Gemini API chưa được cấu hình")
     try:
-        reply = generate_reply(req.prompt, req.system_instruction)
+        return generate_reply(prompt, req.system_instruction)
     except QuotaExceededError as e:
         headers = {}
         if e.retry_after:
             headers["Retry-After"] = str(int(e.retry_after))
         raise HTTPException(status_code=429, detail=str(e), headers=headers)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gemini error: {e}")
+        debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
+        raise HTTPException(
+            status_code=500,
+            detail=f"Gemini error: {e}" if debug_mode else "Gemini service error",
+        )
+
+
+@app.post("/ai/chat", response_model=schemas.AIChatResponse)
+def ai_chat(req: schemas.AIChatRequest, current_user: dict = Depends(require_auth)):
+    reply = _invoke_ai_reply(req, current_user)
     return schemas.AIChatResponse(reply=reply, model=MODEL_NAME)
 
 
@@ -907,17 +948,7 @@ def ai_chat(req: schemas.AIChatRequest, current_user: dict = Depends(require_aut
     responses={200: {"content": {"text/markdown": {}}}},
 )
 def ai_chat_markdown(req: schemas.AIChatRequest, current_user: dict = Depends(require_auth)):
-    if not gemini_ready():
-        raise HTTPException(status_code=501, detail="Gemini API chưa được cấu hình")
-    try:
-        reply = generate_reply(req.prompt, req.system_instruction)
-    except QuotaExceededError as e:
-        headers = {}
-        if e.retry_after:
-            headers["Retry-After"] = str(int(e.retry_after))
-        raise HTTPException(status_code=429, detail=str(e), headers=headers)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gemini error: {e}")
+    reply = _invoke_ai_reply(req, current_user)
     return PlainTextResponse(reply, media_type="text/markdown")
 
 
@@ -1234,33 +1265,53 @@ def export_voucher_pdf(data: VoucherExportRequest, current_user: dict = Depends(
 # COMPANY INFO
 # -------------------------------------------------
 
+LOGO_FORMAT_EXT = {
+    "png": "png",
+    "jpeg": "jpg",
+    "webp": "webp",
+}
+
+
 @app.post("/company/upload-logo")
 async def upload_company_logo(file: UploadFile = File(...), current_user: dict = Depends(require_admin)):
     try:
         MAX_SIZE = 10 * 1024 * 1024
-        contents = await file.read()
-        
+        contents = await file.read(MAX_SIZE + 1)
+
         if len(contents) > MAX_SIZE:
-            raise HTTPException(status_code=400, detail="Kích thước file vượt quá 10MB")
-        
+            raise HTTPException(status_code=413, detail="Kích thước file vượt quá 10MB")
+        if len(contents) == 0:
+            raise HTTPException(status_code=400, detail="File rỗng")
+
         try:
             image = Image.open(io.BytesIO(contents))
             width, height = image.size
+            if (
+                width <= 0
+                or height <= 0
+                or width > MAX_ITEM_IMAGE_DIM
+                or height > MAX_ITEM_IMAGE_DIM
+                or (width * height) > MAX_ITEM_IMAGE_PIXELS
+            ):
+                raise HTTPException(status_code=400, detail="Kích thước ảnh vượt giới hạn cho phép")
             if width != height:
                 raise HTTPException(status_code=400, detail=f"Ảnh phải vuông (1:1). Hiện tại: {width}x{height}")
-            if image.format.lower() not in ['png', 'jpg', 'jpeg', 'webp']:
+            img_format = (image.format or "").lower()
+            file_ext = LOGO_FORMAT_EXT.get(img_format)
+            if not file_ext:
                 raise HTTPException(status_code=400, detail="Chỉ hỗ trợ PNG, JPG, JPEG, WEBP")
-        except Exception as e:
-            if isinstance(e, HTTPException): raise e
+            image.load()
+        except HTTPException:
+            raise
+        except Exception:
             raise HTTPException(status_code=400, detail="File không phải ảnh hợp lệ")
-        
-        file_ext = file.filename.split('.')[-1].lower() if file.filename else 'png'
+
         new_filename = f"{uuid.uuid4()}.{file_ext}"
         file_path = LOGO_DIR / new_filename
-        
+
         with open(file_path, "wb") as f:
             f.write(contents)
-        
+
         return {
             "logo_url": f"/uploads/logos/{new_filename}",
             "filename": new_filename,
@@ -1270,7 +1321,11 @@ async def upload_company_logo(file: UploadFile = File(...), current_user: dict =
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi upload logo: {str(e)}")
+        debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
+        raise HTTPException(
+            status_code=500,
+            detail=f"Lỗi upload logo: {str(e)}" if debug_mode else "Lỗi upload logo",
+        )
 
 
 @app.get("/company", response_model=schemas.CompanyInfo | None)
@@ -1671,7 +1726,7 @@ def get_chat_messages(
     Notes: conversation_id should be "bot_{user_id}" for bot conversations to ensure isolation
     """
     expected_conversation_id = f"bot_{current_user['id']}"
-    if conversation_id != expected_conversation_id and not conversation_id.startswith("bot_"):
+    if conversation_id != expected_conversation_id:
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
     
     messages = db.query(ChatMessageModel).filter(
@@ -1716,12 +1771,14 @@ def create_chat_message(
     - 403: { "detail": "Access denied to this conversation" }
     """
     expected_conversation_id = f"bot_{current_user['id']}"
-    if message.conversation_id != expected_conversation_id and not message.conversation_id.startswith("bot_"):
+    if message.conversation_id != expected_conversation_id:
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
     
     # Kiểm tra message đã tồn tại chưa (tránh duplicate)
     existing = db.query(ChatMessageModel).filter(ChatMessageModel.id == message.id).first()
     if existing:
+        if existing.conversation_id != expected_conversation_id:
+            raise HTTPException(status_code=403, detail="Access denied to this conversation")
         return schemas.ChatMessage(
             id=existing.id,
             conversation_id=existing.conversation_id,
@@ -1779,7 +1836,7 @@ def update_message_reactions(
         raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn")
     
     expected_conversation_id = f"bot_{current_user['id']}"
-    if db_message.conversation_id != expected_conversation_id and not db_message.conversation_id.startswith("bot_"):
+    if db_message.conversation_id != expected_conversation_id:
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
     
     if update_data.reactions is not None:
@@ -1815,7 +1872,7 @@ def clear_chat_messages(
     Notes: Only owner of conversation can delete messages
     """
     expected_conversation_id = f"bot_{current_user['id']}"
-    if conversation_id != expected_conversation_id and not conversation_id.startswith("bot_"):
+    if conversation_id != expected_conversation_id:
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
     
     db.query(ChatMessageModel).filter(
