@@ -392,14 +392,14 @@ class RtServer
             self::withDbReconnect(function () use ($type, $c, $uid, $data, $withReq, $reqId): void {
                 match ($type) {
                     'client:hello' => $this->hello($c, $uid, $data),
-                    'conv:join' => $this->join($c, $uid, $data),
+                    'conv:join' => $this->join($c, $uid, $withReq),
                     'msg:send' => $this->send($c, $uid, $withReq),
                     'msg:edit' => $this->edit($c, $uid, $withReq),
                     'msg:delete' => $this->delete($c, $uid, $withReq),
                     'msg:react' => $this->react($c, $uid, $withReq),
                     'msg:pin' => $this->pin($c, $uid, $withReq),
                     'msg:unpin' => $this->unpin($c, $uid, $withReq),
-                    'msg:read' => $this->read($c, $uid, $data),
+                    'msg:read' => $this->read($c, $uid, $withReq),
                     'typing' => $this->typing($c, $uid, $data),
                     'conv:sync' => $this->sync($c, $uid, $withReq),
                     'pong' => null,
@@ -507,28 +507,29 @@ class RtServer
         return false;
     }
 
-    private function validateAttachments(mixed $attachments, string $uid): bool
+    /** @return array{0: string, 1: string}|null */
+    private function validateAttachments(mixed $attachments, string $uid): ?array
     {
         if ($attachments === null) {
-            return true;
+            return null;
         }
-        if (! is_array($attachments) || ! array_is_list($attachments) || count($attachments) > 20) {
-            return false;
+        if (! is_array($attachments) || ! array_is_list($attachments) || count($attachments) > 10) {
+            return ['INVALID_REQUEST', 'Invalid attachments list'];
         }
         foreach ($attachments as $att) {
             if (! is_array($att) || ! is_string($att['url'] ?? null)) {
-                return false;
+                return ['INVALID_REQUEST', 'Each attachment must include a valid url'];
             }
             $url = $att['url'];
             if (! preg_match('#^/uploads/rt_files/([0-9a-f-]{36}\.[A-Za-z0-9]+)$#i', $url, $m)) {
-                return false;
+                return ['INVALID_REQUEST', 'Invalid attachment URL'];
             }
             if (! $this->userCanUseAttachment($uid, $url, $m[1])) {
-                return false;
+                return ['FORBIDDEN', 'Access denied to attachment'];
             }
         }
 
-        return true;
+        return null;
     }
 
     private function send(TcpConnection $c, string $uid, array $d): void
@@ -561,8 +562,9 @@ class RtServer
 
             return;
         }
-        if (! $this->validateAttachments($attachments, $uid)) {
-            $this->error($c, $req, 'FORBIDDEN', 'Invalid or unauthorized attachment URL');
+        $attErr = $this->validateAttachments($attachments, $uid);
+        if ($attErr !== null) {
+            $this->error($c, $req, $attErr[0], $attErr[1]);
 
             return;
         }
@@ -694,13 +696,14 @@ class RtServer
     {
         $cid = $d['conversationId'] ?? null;
         $lastId = $d['lastReadMessageId'] ?? null;
+        $req = $d['_reqId'] ?? $d['reqId'] ?? null;
         if (! self::truthy($cid, $lastId)) {
-            $this->error($c, $d['reqId'] ?? null, 'INVALID_REQUEST', 'conversationId and lastReadMessageId required');
+            $this->error($c, $req, 'INVALID_REQUEST', 'conversationId and lastReadMessageId required');
 
             return;
         }
         if (! self::member((string) $cid, $uid)) {
-            $this->error($c, $d['reqId'] ?? null, 'FORBIDDEN', 'Not a member');
+            $this->error($c, $req, 'FORBIDDEN', 'Not a member');
 
             return;
         }
@@ -971,7 +974,7 @@ class RtServer
         $cid = $d['conversationId'] ?? null;
         $after = $d['afterMessageId'] ?? null;
         $limit = array_key_exists('limit', $d) ? $d['limit'] : 50;
-        $req = $d['reqId'] ?? null;
+        $req = $d['_reqId'] ?? $d['reqId'] ?? null;
         if (! $cid) {
             $this->error($c, $req, 'INVALID_REQUEST', 'conversationId required');
 

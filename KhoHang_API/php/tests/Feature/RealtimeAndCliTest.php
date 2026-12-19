@@ -295,7 +295,18 @@ class RealtimeAndCliTest extends TestCase
         $this->assertSame([], $u1['state']->sent);
         $this->assertSame([], $u2['state']->sent);
 
-        // Non-member msg:read -> FORBIDDEN
+        // Non-member conv:join -> FORBIDDEN preserving top-level reqId
+        $u3['state']->sent = [];
+        $server->onMessage($u3['conn'], json_encode([
+            'type' => 'conv:join',
+            'reqId' => 'r-join',
+            'data' => ['conversationId' => 'conv-1'],
+        ]));
+        $joinErr = $this->decodedFrames($u3['state']);
+        $this->assertSame('FORBIDDEN', $joinErr[0]['data']['code']);
+        $this->assertSame('r-join', $joinErr[0]['reqId']);
+
+        // Non-member msg:read -> FORBIDDEN (inner reqId fallback and top-level precedence)
         $u3['state']->sent = [];
         $server->onMessage($u3['conn'], json_encode([
             'type' => 'msg:read',
@@ -305,6 +316,16 @@ class RealtimeAndCliTest extends TestCase
         $this->assertSame('FORBIDDEN', $readErr[0]['data']['code']);
         $this->assertSame('r-read', $readErr[0]['reqId']);
         $this->assertSame([], $u1['state']->sent);
+
+        $u3['state']->sent = [];
+        $server->onMessage($u3['conn'], json_encode([
+            'type' => 'msg:read',
+            'reqId' => 'r-read-top',
+            'data' => ['reqId' => 'r-read-inner'],
+        ]));
+        $readInvalidErr = $this->decodedFrames($u3['state']);
+        $this->assertSame('INVALID_REQUEST', $readInvalidErr[0]['data']['code']);
+        $this->assertSame('r-read-top', $readInvalidErr[0]['reqId']);
 
         // Non-member msg:edit -> FORBIDDEN and content intact
         $u3['state']->sent = [];
@@ -361,13 +382,15 @@ class RealtimeAndCliTest extends TestCase
         $this->assertCount(100, $high[0]['data']['messages']);
         $this->assertTrue($high[0]['data']['hasMore']);
 
-        // Lower clamp to 1
+        // Lower clamp to 1 (and top-level reqId propagation)
         $u1['state']->sent = [];
         $server->onMessage($u1['conn'], json_encode([
             'type' => 'conv:sync',
-            'data' => ['conversationId' => 'conv-sync', 'limit' => 0, 'reqId' => 'sync-low'],
+            'reqId' => 'sync-low-top',
+            'data' => ['conversationId' => 'conv-sync', 'limit' => 0],
         ]));
         $low = $this->decodedFrames($u1['state']);
+        $this->assertSame('sync-low-top', $low[0]['reqId']);
         $this->assertCount(1, $low[0]['data']['messages']);
         $this->assertTrue($low[0]['data']['hasMore']);
     }
@@ -387,9 +410,10 @@ class RealtimeAndCliTest extends TestCase
         $u1 = $this->connectUser($server, 'u1', 'alice');
 
         foreach ([
-            ['req' => 'bad-data', 'cid' => 'cm-data', 'url' => 'data:text/html,<script>alert(1)</script>'],
-            ['req' => 'bad-foreign', 'cid' => 'cm-foreign', 'url' => "/uploads/rt_files/{$foreignFile}"],
-            ['req' => 'bad-ext', 'cid' => 'cm-ext', 'url' => 'https://attacker.example/pic.png'],
+            ['req' => 'bad-missing', 'cid' => 'cm-missing', 'att' => ['name' => 'f.png'], 'code' => 'INVALID_REQUEST'],
+            ['req' => 'bad-data', 'cid' => 'cm-data', 'att' => ['url' => 'data:text/html,<script>alert(1)</script>', 'name' => 'f.png'], 'code' => 'INVALID_REQUEST'],
+            ['req' => 'bad-foreign', 'cid' => 'cm-foreign', 'att' => ['url' => "/uploads/rt_files/{$foreignFile}", 'name' => 'f.png'], 'code' => 'FORBIDDEN'],
+            ['req' => 'bad-ext', 'cid' => 'cm-ext', 'att' => ['url' => 'https://attacker.example/pic.png', 'name' => 'f.png'], 'code' => 'INVALID_REQUEST'],
         ] as $case) {
             $u1['state']->sent = [];
             $server->onMessage($u1['conn'], json_encode([
@@ -400,12 +424,12 @@ class RealtimeAndCliTest extends TestCase
                     'clientMessageId' => $case['cid'],
                     'content' => 'attachment',
                     'contentType' => 'file',
-                    'attachments' => [['url' => $case['url'], 'name' => 'f.png']],
+                    'attachments' => [$case['att']],
                 ],
             ]));
             $frames = $this->decodedFrames($u1['state']);
             $this->assertSame('error', $frames[0]['type']);
-            $this->assertSame('FORBIDDEN', $frames[0]['data']['code']);
+            $this->assertSame($case['code'], $frames[0]['data']['code']);
         }
         $this->assertSame(0, DB::table('rt_messages')->count());
 
