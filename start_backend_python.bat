@@ -41,6 +41,12 @@ echo.
 netstat -ano | findstr /R /C:":8000 .*LISTENING" >nul 2>nul
 if not errorlevel 1 goto :err_port8000
 
+netstat -ano | findstr /R /C:":8001 .*LISTENING" >nul 2>nul
+if not errorlevel 1 goto :err_port8001
+
+netstat -ano | findstr /R /C:":8002 .*LISTENING" >nul 2>nul
+if not errorlevel 1 goto :err_port8002
+
 echo Validating JWT_SECRET configuration...
 python -B -c "import app.config"
 if errorlevel 1 goto :err_jwt
@@ -83,6 +89,16 @@ exit /b 1
 
 :err_port8000
 echo [ERROR] Port 8000 is already in use - likely by the PHP backend. Stop it before starting FastAPI.
+pause
+exit /b 1
+
+:err_port8001
+echo [ERROR] Port 8001 is already in use - likely by the PHP Workerman realtime server. Close the "KhoHang Realtime (WebSocket)" window before starting FastAPI rollback.
+pause
+exit /b 1
+
+:err_port8002
+echo [ERROR] Port 8002 is already in use - likely by the PHP Workerman internal bridge. Close the "KhoHang Realtime (WebSocket)" window before starting FastAPI rollback.
 pause
 exit /b 1
 

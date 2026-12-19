@@ -37,6 +37,9 @@ if not errorlevel 1 goto :err_port8000
 netstat -ano | findstr /R /C:":8001 .*LISTENING" >nul 2>nul
 if not errorlevel 1 goto :err_port8001
 
+netstat -ano | findstr /R /C:":8002 .*LISTENING" >nul 2>nul
+if not errorlevel 1 goto :err_port8002
+
 echo Checking database schema (backup is taken before any migration)...
 php artisan khohang:upgrade
 if errorlevel 1 goto :err_upgrade
@@ -88,7 +91,7 @@ exit /b 1
 :err_jwt
 echo.
 echo [ERROR] JWT_SECRET is missing, shorter than 32 chars, or uses an example value.
-echo Set a strong JWT_SECRET in KhoHang_API\.env or KhoHang_API\php\.env.
+echo Set a strong JWT_SECRET in shared KhoHang_API\.env (recommended so PHP and FastAPI rollback share the same secret).
 echo Example generator:
 echo   php -r "echo bin2hex(random_bytes(32));"
 pause
@@ -101,6 +104,11 @@ exit /b 1
 
 :err_port8001
 echo [ERROR] Port 8001 is already in use. Stop any existing Workerman realtime server first.
+pause
+exit /b 1
+
+:err_port8002
+echo [ERROR] Port 8002 is already in use. Stop any existing Workerman internal bridge ("KhoHang Realtime (WebSocket)") first.
 pause
 exit /b 1
 

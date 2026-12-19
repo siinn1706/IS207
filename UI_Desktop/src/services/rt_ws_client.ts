@@ -7,22 +7,38 @@
 import { useAuthStore } from '../state/auth_store';
 
 /**
- * Backend PHP chạy WebSocket (Workerman) ở tiến trình/cổng riêng (mặc định 8001),
- * cùng host với HTTP API. Có thể ghi đè bằng VITE_WS_URL, ví dụ ws://server:8001.
+ * Backend PHP chạy WebSocket (Workerman) ở cổng 8001, trong khi FastAPI rollback
+ * chạy WebSocket ngay trên cùng cổng HTTP (8000). Khi không cấu hình VITE_WS_URL
+ * hay VITE_WS_PORT, client tự thử cổng 8001 rồi chuyển dự phòng sang cổng HTTP API.
  */
-function resolveWsEndpoint(): string {
-  const explicit = import.meta.env.VITE_WS_URL;
-  let base: string;
-  if (explicit) {
-    base = explicit.replace(/\/+$/, '');
-  } else {
-    const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000';
-    const url = new URL(apiBase);
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    url.port = import.meta.env.VITE_WS_PORT ?? '8001';
-    base = url.origin;
-  }
+function normalizeWsEndpoint(raw: string): string {
+  const base = raw.replace(/\/+$/, '');
   return base.endsWith('/ws/rt') ? base : `${base}/ws/rt`;
+}
+
+function resolveApiBase(): string {
+  return (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+}
+
+function resolveWsEndpoints(): string[] {
+  const explicitUrl = (import.meta.env.VITE_WS_URL || '').trim();
+  if (explicitUrl) {
+    return [normalizeWsEndpoint(explicitUrl)];
+  }
+
+  const apiBase = resolveApiBase();
+  const parsed = new URL(apiBase);
+  const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  const host = parsed.hostname;
+  const explicitPort = (import.meta.env.VITE_WS_PORT || '').trim();
+  if (explicitPort) {
+    return [normalizeWsEndpoint(`${wsProto}//${host}:${explicitPort}`)];
+  }
+
+  const primary = normalizeWsEndpoint(`${wsProto}//${host}:8001`);
+  const apiPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const fallback = normalizeWsEndpoint(`${wsProto}//${host}:${apiPort}`);
+  return primary === fallback ? [primary] : [primary, fallback];
 }
 
 export type WSStatus = 'connecting' | 'open' | 'closed';
@@ -63,7 +79,9 @@ interface QueuedEvent {
 
 class RealtimeWSClient {
   private ws: WebSocket | null = null;
-  private url: string | null = null;
+  private endpoints: string[] | null = null;
+  private endpointIndex = 0;
+  private probedInCycle = 0;
   private token: string | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
@@ -79,11 +97,16 @@ class RealtimeWSClient {
   private isConnecting = false;
   private isManualClose = false;
 
-  private getUrl(): string {
-    if (this.url === null) {
-      this.url = resolveWsEndpoint();
+  private getEndpoints(): string[] {
+    if (this.endpoints === null) {
+      this.endpoints = resolveWsEndpoints();
     }
-    return this.url;
+    return this.endpoints;
+  }
+
+  private getUrl(): string {
+    const list = this.getEndpoints();
+    return list[this.endpointIndex % list.length];
   }
 
   private clearReconnectTimer() {
@@ -142,6 +165,8 @@ class RealtimeWSClient {
       this.ws = null;
       this.isConnecting = false;
       this.hasConnectedOnce = false;
+      this.endpointIndex = 0;
+      this.probedInCycle = 0;
       this.eventQueue = [];
     }
 
@@ -164,15 +189,18 @@ class RealtimeWSClient {
     console.log('[RT-WS] Connecting to:', endpoint);
 
     try {
+      let opened = false;
       const socket = new WebSocket(wsUrl);
       this.ws = socket;
 
       socket.onopen = () => {
         if (this.ws !== socket) return;
+        opened = true;
         const isReconnect = this.hasConnectedOnce;
         this.hasConnectedOnce = true;
         this.isConnecting = false;
         this.reconnectAttempts = 0;
+        this.probedInCycle = 0;
         this.reconnectDelay = 1000;
         this.lastActivityAt = Date.now();
         this.notifyStatus('open');
@@ -216,6 +244,8 @@ class RealtimeWSClient {
           this.isManualClose = true;
           this.token = null;
           this.clearReconnectTimer();
+          this.endpointIndex = 0;
+          this.probedInCycle = 0;
           this.eventQueue = [];
           import('../app/auth_service')
             .then(({ resetUserSession }) => resetUserSession())
@@ -224,6 +254,55 @@ class RealtimeWSClient {
         }
 
         if (!this.isManualClose && this.token) {
+          if (!opened) {
+            const endpoints = this.getEndpoints();
+            this.probedInCycle++;
+            if (endpoints.length > 1 && this.probedInCycle < endpoints.length) {
+              const probeToken = this.token;
+              const apiBase = resolveApiBase();
+              void fetch(`${apiBase}/auth/me`, {
+                headers: { Authorization: `Bearer ${probeToken}` },
+              })
+                .then((res) => {
+                  if (this.isManualClose || this.token !== probeToken) return;
+                  if (res.status === 401 || res.status === 403) {
+                    this.isManualClose = true;
+                    this.token = null;
+                    this.clearReconnectTimer();
+                    this.endpointIndex = 0;
+                    this.probedInCycle = 0;
+                    this.eventQueue = [];
+                    import('../app/auth_service')
+                      .then(({ resetUserSession }) => resetUserSession())
+                      .catch((err) => console.error('[RT-WS] Failed to reset session on revoked token:', err));
+                    return;
+                  }
+                  if (res.ok) {
+                    this.endpointIndex = (this.endpointIndex + 1) % endpoints.length;
+                    this.clearReconnectTimer();
+                    this.reconnectTimerId = setTimeout(() => {
+                      this.reconnectTimerId = null;
+                      if (!this.isManualClose && this.token === probeToken) {
+                        this.connect(probeToken);
+                      }
+                    }, 150);
+                    return;
+                  }
+                  this.endpointIndex = 0;
+                  this.probedInCycle = 0;
+                  this.scheduleReconnect();
+                })
+                .catch(() => {
+                  if (this.isManualClose || this.token !== probeToken) return;
+                  this.endpointIndex = 0;
+                  this.probedInCycle = 0;
+                  this.scheduleReconnect();
+                });
+              return;
+            }
+            this.endpointIndex = 0;
+            this.probedInCycle = 0;
+          }
           this.scheduleReconnect();
         }
       };
@@ -249,6 +328,8 @@ class RealtimeWSClient {
     this.hasConnectedOnce = false;
     this.token = null;
     this.reconnectAttempts = 0;
+    this.endpointIndex = 0;
+    this.probedInCycle = 0;
     this.eventQueue = [];
     this.notifyStatus('closed');
     this.emitLocal('disconnected', { type: 'disconnected', data: { code: 1000, reason: 'Manual disconnect' } });
@@ -270,6 +351,7 @@ class RealtimeWSClient {
 
     this.reconnectTimerId = setTimeout(() => {
       this.reconnectTimerId = null;
+      this.probedInCycle = 0;
       if (!this.isManualClose && this.token) {
         this.connect(this.token);
       }

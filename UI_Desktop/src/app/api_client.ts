@@ -8,7 +8,7 @@ import { useAuthStore } from '../state/auth_store';
 import { resetUserSession } from './auth_service';
 import { type MessageReaction } from '../state/chat_store';
 
-export const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+export const BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 
 export class ApiError extends Error {
   status: number;
@@ -856,6 +856,7 @@ export interface WarehouseItemStatus {
   total_in: number;
   total_out: number;
   current_stock: number;
+  available_stock?: number;
   damaged: number;
   missing: number;
   min_stock: number;
@@ -876,6 +877,7 @@ export interface WarehouseInventoryStats {
   total_damaged: number;
   total_missing: number;
   items: WarehouseItemStatus[];
+  available_by_item?: Record<string, number>;
 }
 
 export async function apiGetWarehouseInventory(warehouseId: number): Promise<WarehouseInventoryStats> {
