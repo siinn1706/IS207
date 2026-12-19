@@ -10,9 +10,11 @@ Flow:
 
 import os
 import io
+import re
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Any
 from copy import copy
+from xml.sax.saxutils import escape as xml_escape
 
 from openpyxl import load_workbook
 from openpyxl.styles import Font, Alignment, Border, Side
@@ -24,7 +26,7 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from .number_to_words_vi import amount_to_vietnamese_words
 
 
@@ -34,60 +36,29 @@ from .number_to_words_vi import amount_to_vietnamese_words
 
 class VoucherItem(BaseModel):
     """Chi tiết một dòng hàng hóa"""
-    sku: str                    # Mã hàng
-    name: str                   # Tên hàng
-    unit: str                   # Đơn vị tính
-    qty_doc: float              # Số lượng chứng từ
-    qty_actual: float           # Số lượng thực tế
-    unit_price: float           # Đơn giá
+    sku: str = Field(..., max_length=255)          # Mã hàng
+    name: str = Field(..., max_length=255)         # Tên hàng
+    unit: str = Field(..., max_length=255)         # Đơn vị tính
+    qty_doc: float = Field(..., ge=0)              # Số lượng chứng từ
+    qty_actual: float = Field(..., ge=0)           # Số lượng thực tế
+    unit_price: float = Field(..., ge=0)           # Đơn giá
 
 
 class VoucherExportRequest(BaseModel):
-    """
-    Request body để xuất phiếu
-    
-    JSON Contract:
-    {
-        "voucher_type": "PN" | "PX",
-        "voucher_no": "PN-000123",
-        "voucher_date": "2025-12-13",
-        "partner_name": "Nhà cung cấp A",
-        "invoice_no": "HD001",
-        "invoice_date": "2025-12-13",
-        "warehouse_code": "K01",
-        "warehouse_location": "Kho chính",
-        "attachments": "1 phiếu",
-        "tax_rate": 8,
-        "prepared_by": "Nguyễn Văn A",
-        "receiver": "Trần Văn B",
-        "storekeeper": "Lê Thị C",
-        "director": "Phạm Văn D",
-        "items": [
-            {
-                "sku": "SP-001",
-                "name": "Sản phẩm A",
-                "unit": "Cái",
-                "qty_doc": 10,
-                "qty_actual": 10,
-                "unit_price": 100000
-            }
-        ]
-    }
-    """
-    voucher_type: str           # "PN" (Phiếu Nhập) hoặc "PX" (Phiếu Xuất)
-    voucher_no: str             # Số phiếu
-    voucher_date: str           # Ngày phiếu (ISO format hoặc dd/MM/yyyy)
-    partner_name: str           # Tên đối tác (NCC/Khách hàng)
-    invoice_no: Optional[str] = None
-    invoice_date: Optional[str] = None
-    warehouse_code: str
-    warehouse_location: Optional[str] = None
-    attachments: Optional[str] = None
-    tax_rate: Optional[float] = 0  # Thuế suất (%): 0, 5, 8, 10...
-    prepared_by: Optional[str] = None
-    receiver: Optional[str] = None
-    storekeeper: Optional[str] = None
-    director: Optional[str] = None
+    voucher_type: str = Field(..., min_length=2, max_length=2)   # "PN" hoặc "PX"
+    voucher_no: str = Field(..., min_length=1, max_length=255)   # Số phiếu
+    voucher_date: str = Field(..., min_length=1, max_length=255) # Ngày phiếu
+    partner_name: str = Field(..., max_length=255)               # Tên đối tác
+    invoice_no: Optional[str] = Field(None, max_length=255)
+    invoice_date: Optional[str] = Field(None, max_length=255)
+    warehouse_code: str = Field(..., min_length=1, max_length=255)
+    warehouse_location: Optional[str] = Field(None, max_length=255)
+    attachments: Optional[str] = Field(None, max_length=255)
+    tax_rate: Optional[float] = Field(0, ge=0, le=100)           # Thuế suất (%)
+    prepared_by: Optional[str] = Field(None, max_length=255)
+    receiver: Optional[str] = Field(None, max_length=255)
+    storekeeper: Optional[str] = Field(None, max_length=255)
+    director: Optional[str] = Field(None, max_length=255)
     items: List[VoucherItem]
 
 
@@ -95,14 +66,40 @@ class VoucherExportRequest(BaseModel):
 # HELPER FUNCTIONS
 # ============================================
 
+_FORMULA_TRIGGER_RE = re.compile(r"^[ \t\r\n]*[=+\-@]")
+
+
+def _escape_formula(value: Any) -> str:
+    """Neutralize spreadsheet formula triggers (=, +, -, @, even after leading whitespace)."""
+    s = "" if value is None else str(value)
+    if s and _FORMULA_TRIGGER_RE.match(s):
+        return "'" + s
+    return s
+
+
+def _set_safe_str_cell(ws: Any, coord: str, value: Any) -> None:
+    cell = ws[coord]
+    cell.value = _escape_formula(value)
+    cell.data_type = "s"
+
+
+def _sanitize_filename_segment(value: str, fallback: str = "item") -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", value.replace("/", "-").replace("\\", "-")).lstrip(".")
+    return clean if clean else fallback
+
+
+def _assert_voucher_type(voucher_type: str) -> str:
+    if voucher_type not in ("PN", "PX"):
+        raise ValueError(f"Invalid voucher_type: {voucher_type}")
+    return voucher_type
+
+
 def _format_date(date_str: str) -> str:
     """Format date string to dd/MM/yyyy"""
     try:
-        # Try ISO format
-        date = datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-        return date.strftime('%d/%m/%Y')
-    except:
-        # Return as-is if already formatted
+        date = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+        return date.strftime("%d/%m/%Y")
+    except Exception:
         return date_str
 
 
@@ -113,33 +110,31 @@ def _format_number(num: float) -> str:
 
 def _get_template_path(voucher_type: str) -> str:
     """Get template file path based on voucher type"""
+    vtype = _assert_voucher_type(voucher_type)
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    template_dir = os.path.join(base_dir, 'templates')
-    
-    if voucher_type == 'PN':
-        return os.path.join(template_dir, 'Mau_Phieu_Nhap_TEMPLATE.xlsx')
-    else:
-        return os.path.join(template_dir, 'Mau_Phieu_Xuat_TEMPLATE.xlsx')
+    template_dir = os.path.join(base_dir, "templates")
+
+    if vtype == "PN":
+        return os.path.join(template_dir, "Mau_Phieu_Nhap_TEMPLATE.xlsx")
+    return os.path.join(template_dir, "Mau_Phieu_Xuat_TEMPLATE.xlsx")
 
 
 def _generate_filename(data: VoucherExportRequest, extension: str) -> str:
-    """
-    Generate filename: <voucher_type>_<warehouse_code>_<YYYYMM>_<voucher_no>.<ext>
-    VD: PN_K01_202512_PN-000123.xlsx
-    """
+    """Generate header-safe filename: <voucher_type>_<warehouse_code>_<YYYYMM>_<voucher_no>.<ext>"""
+    vtype = _assert_voucher_type(data.voucher_type)
     try:
-        date = datetime.fromisoformat(data.voucher_date.replace('Z', '+00:00'))
-    except:
+        date = datetime.fromisoformat(data.voucher_date.replace("Z", "+00:00"))
+    except Exception:
         date = datetime.now()
-    
+
     yyyy = date.year
-    mm = str(date.month).zfill(2)
-    
-    # Sanitize voucher_no for filename
-    voucher_no_safe = data.voucher_no.replace('/', '-').replace('\\', '-')
-    warehouse_safe = data.warehouse_code.replace('/', '-').replace('\\', '-')
-    
-    return f"{data.voucher_type}_{warehouse_safe}_{yyyy}{mm}_{voucher_no_safe}.{extension}"
+    mm_str = str(date.month).zfill(2)
+
+    voucher_no_safe = _sanitize_filename_segment(data.voucher_no, "voucher")
+    warehouse_safe = _sanitize_filename_segment(data.warehouse_code, "WH")
+    ext_safe = _sanitize_filename_segment(extension, "bin")
+
+    return f"{vtype}_{warehouse_safe}_{yyyy}{mm_str}_{voucher_no_safe}.{ext_safe}"
 
 
 # ============================================
@@ -192,54 +187,41 @@ def export_to_excel(data: VoucherExportRequest) -> tuple[io.BytesIO, str]:
     ws = wb.active
     
     # ============================================
-    # FILL HEADER
+    # FILL HEADER (explicit formula-safe strings)
     # ============================================
-    # Số phiếu (ô F7, sau label "Số phiếu:" ở D7)
-    ws['F7'] = data.voucher_no
-    
-    # Ngày (ô D2 có formula =TODAY(), ghi đè bằng ngày thực)
-    ws['D2'] = _format_date(data.voucher_date)
-    
-    # Tên người nhận / Nhà cung cấp (ô C9)
-    ws['C9'] = data.partner_name
-    
-    # Hóa đơn số (ô E10, sau label "Theo hóa đơn số:")
+    _set_safe_str_cell(ws, 'F7', data.voucher_no)
+    _set_safe_str_cell(ws, 'D2', _format_date(data.voucher_date))
+    _set_safe_str_cell(ws, 'C9', data.partner_name)
     if data.invoice_no:
-        ws['E10'] = data.invoice_no
-    
-    # Kho (ô C11, sau label "Nhận tại kho:")
-    ws['C11'] = data.warehouse_code
-    
-    # Địa điểm kho (ô F11)
+        _set_safe_str_cell(ws, 'E10', data.invoice_no)
+    _set_safe_str_cell(ws, 'C11', data.warehouse_code)
     if data.warehouse_location:
-        ws['F11'] = data.warehouse_location
-    
+        _set_safe_str_cell(ws, 'F11', data.warehouse_location)
+
     # ============================================
     # FILL ITEMS TABLE (rows 16-33)
     # ============================================
-    start_row = 16  # Row đầu tiên của items data
-    max_rows = 18   # Số dòng tối đa (16-33)
-    
-    total_amount = 0
-    
+    start_row = 16
+    max_rows = 18
+
+    total_amount = 0.0
+
     for i in range(max_rows):
         row = start_row + i
-        
+
         if i < len(data.items):
             item = data.items[i]
             line_total = item.qty_actual * item.unit_price
             total_amount += line_total
-            
-            ws[f'A{row}'] = i + 1                    # STT
-            ws[f'B{row}'] = item.name                # Tên hàng (cột B, merged với C)
-            ws[f'D{row}'] = item.sku                 # Mã số
-            ws[f'E{row}'] = item.unit                # Đơn vị tính
-            ws[f'F{row}'] = item.qty_doc             # SL Chứng từ
-            ws[f'G{row}'] = item.qty_actual          # SL Thực nhập
-            ws[f'H{row}'] = item.unit_price          # Đơn giá
-            # Cột I có formula tính thành tiền, không ghi đè
+
+            ws[f'A{row}'] = i + 1
+            _set_safe_str_cell(ws, f'B{row}', item.name)
+            _set_safe_str_cell(ws, f'D{row}', item.sku)
+            _set_safe_str_cell(ws, f'E{row}', item.unit)
+            ws[f'F{row}'] = item.qty_doc
+            ws[f'G{row}'] = item.qty_actual
+            ws[f'H{row}'] = item.unit_price
         else:
-            # Clear unused rows (giữ nguyên format)
             ws[f'A{row}'] = None
             ws[f'B{row}'] = None
             ws[f'D{row}'] = None
@@ -247,40 +229,31 @@ def export_to_excel(data: VoucherExportRequest) -> tuple[io.BytesIO, str]:
             ws[f'F{row}'] = None
             ws[f'G{row}'] = None
             ws[f'H{row}'] = None
-    
+
     # ============================================
     # FILL TAX & SUMMARY (rows 34-37)
     # ============================================
-    # Row 34: Thuế (template có label "Thuế 8%" - ta update theo tax_rate thực tế)
     tax_rate = data.tax_rate or 0
     tax_amount = total_amount * tax_rate / 100
     grand_total = total_amount + tax_amount
-    
-    # Update label thuế (cột B34)
-    ws['B34'] = f"Thuế {tax_rate:.0f}%" if tax_rate > 0 else "Thuế 0%"
-    # Có thể ghi tiền thuế vào cột I34 nếu template cho phép
+
+    _set_safe_str_cell(ws, 'B34', f"Thuế {tax_rate:.0f}%" if tax_rate > 0 else "Thuế 0%")
     ws['I34'] = tax_amount if tax_rate > 0 else None
-    
-    # Row 35: Cộng (subtotal) - template có formula SUM, ta để nguyên
-    # Nhưng cần ghi tổng tiền sau thuế vào đâu đó
-    
-    # Số tiền bằng chữ (row 36) - dùng grand_total (tổng sau thuế)
+
     total_in_words = amount_to_vietnamese_words(grand_total)
-    ws['C36'] = total_in_words
-    
-    # Số chứng từ kèm theo (row 37)
+    _set_safe_str_cell(ws, 'C36', total_in_words)
+
     if data.attachments:
-        ws['C37'] = data.attachments
-    
-    # Chữ ký (row 43-45, below labels at row 39)
+        _set_safe_str_cell(ws, 'C37', data.attachments)
+
     if data.prepared_by:
-        ws['B43'] = data.prepared_by
+        _set_safe_str_cell(ws, 'B43', data.prepared_by)
     if data.receiver:
-        ws['D43'] = data.receiver
+        _set_safe_str_cell(ws, 'D43', data.receiver)
     if data.storekeeper:
-        ws['F43'] = data.storekeeper
+        _set_safe_str_cell(ws, 'F43', data.storekeeper)
     if data.director:
-        ws['H43'] = data.director
+        _set_safe_str_cell(ws, 'H43', data.director)
     
     # ============================================
     # SAVE TO BUFFER
@@ -298,19 +271,24 @@ def export_to_excel(data: VoucherExportRequest) -> tuple[io.BytesIO, str]:
 # PDF EXPORT
 # ============================================
 
-def export_to_pdf(data: VoucherExportRequest) -> tuple[io.BytesIO, str]:
-    """
-    Export voucher data to PDF
-    
-    Sử dụng reportlab để tạo PDF với layout tương tự phiếu
-    
-    Args:
-        data: VoucherExportRequest with all voucher data
-    
-    Returns:
-        Tuple of (BytesIO buffer, filename)
-    """
+def export_to_pdf(data: VoucherExportRequest, db: Any = None) -> tuple[io.BytesIO, str]:
+    """Export voucher data to PDF using reportlab, loading company info from DB if available."""
+    vtype = _assert_voucher_type(data.voucher_type)
     buffer = io.BytesIO()
+
+    company_name = "CONG TY TNHH QUAN LY KHO N3T"
+    company_address = "Duong Dai hoc, P. Linh Trung, TP. Thu Duc"
+    if db is not None:
+        try:
+            from .database import CompanyInfoModel
+            company = db.query(CompanyInfoModel).first()
+            if company:
+                if (company.name or "").strip():
+                    company_name = str(company.name).strip()
+                if (company.address or "").strip():
+                    company_address = str(company.address).strip()
+        except Exception:
+            pass
     
     # Create PDF document
     doc = SimpleDocTemplate(
@@ -355,12 +333,12 @@ def export_to_pdf(data: VoucherExportRequest) -> tuple[io.BytesIO, str]:
     # ============================================
     # HEADER
     # ============================================
-    elements.append(Paragraph("CONG TY TNHH QUAN LY KHO N3T", header_style))
-    elements.append(Paragraph("Dia chi: Duong Dai hoc, P. Linh Trung, TP. Thu Duc", normal_style))
+    elements.append(Paragraph(xml_escape(company_name), header_style))
+    elements.append(Paragraph(f"Dia chi: {xml_escape(company_address)}", normal_style))
     elements.append(Spacer(1, 10))
-    
+
     # Title
-    title = "PHIEU NHAP KHO" if data.voucher_type == 'PN' else "PHIEU XUAT KHO"
+    title = "PHIEU NHAP KHO" if vtype == 'PN' else "PHIEU XUAT KHO"
     elements.append(Paragraph(f"<b>{title}</b>", title_style))
     elements.append(Spacer(1, 5))
     
@@ -461,7 +439,7 @@ def export_to_pdf(data: VoucherExportRequest) -> tuple[io.BytesIO, str]:
     
     # Total in words (use grand_total)
     total_in_words = amount_to_vietnamese_words(grand_total)
-    elements.append(Paragraph(f"<i>Bang chu: {total_in_words}</i>", normal_style))
+    elements.append(Paragraph(f"<i>Bang chu: {xml_escape(total_in_words)}</i>", normal_style))
     elements.append(Spacer(1, 20))
     
     # ============================================

@@ -1,12 +1,23 @@
 import { useState, useEffect, useRef, ChangeEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useUIStore } from '../state/ui_store';
 import { useThemeStore } from '../theme/themeStore';
 import { useAuthStore } from '../state/auth_store';
 import { useCompanyStore, Warehouse, type WarehouseManager } from '../state/company_store';
-import { apiLogout, apiUploadCompanyLogo } from '../app/api_client';
-import { BASE_URL } from '../app/api_client';
-import { authService } from '../app/auth_service';
+import {
+  ApiError,
+  apiListUsers,
+  apiLogout,
+  apiUpdateUserRole,
+  apiUploadCompanyLogo,
+  hasMinRole,
+  type ManagedUser,
+  type UserRole,
+} from '../app/api_client';
+import { authService, resetUserSession } from '../app/auth_service';
+import { clearProductCache } from '../app/product_lookup';
+import { clearNotificationCache } from '../services/notification_engine';
+import { clearSearchCache } from '../hooks/useGlobalSearch';
+import { resolveMediaUrl } from '../utils/mediaUrl';
 import CustomSelect from './ui/CustomSelect';
 import PasskeyModal from './ui/PasskeyModal';
 import EditProfileModal from './EditProfileModal';
@@ -14,7 +25,7 @@ import Icon from './ui/Icon';
 import { showToast } from '../utils/toast';
 import AppearanceSettings from './theme/AppearanceSettings';
 
-type TabKey = 'general' | 'appearance' | 'company' | 'warehouse' | 'account' | 'notifications' | 'about';
+type TabKey = 'general' | 'appearance' | 'company' | 'warehouse' | 'roles' | 'account' | 'notifications' | 'about';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -24,9 +35,11 @@ interface SettingsModalProps {
 
 export default function SettingsModal({ isOpen, onClose, initialTab = 'general' }: SettingsModalProps) {
   const { isDarkMode, toggleDarkMode } = useThemeStore();
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
+  const isAdmin = hasMinRole(user?.role, 'admin');
+  const isManager = hasMinRole(user?.role, 'manager');
   const { 
-    companyInfo, updateCompanyInfo, setCompanyLogo,
+    companyInfo, updateCompanyInfo,
     warehouses, activeWarehouseId, addWarehouse, updateWarehouse, deleteWarehouse, setActiveWarehouse 
   } = useCompanyStore();
   const navigate = useNavigate();
@@ -60,13 +73,11 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
 
   // Passkey states
   const [showChangePasskeyModal, setShowChangePasskeyModal] = useState(false);
-  const [showForgotPasskeyModal, setShowForgotPasskeyModal] = useState(false);
   const [changePasskeyData, setChangePasskeyData] = useState({ 
     currentPassword: '', 
     newPasskey: '', 
     confirmPasskey: '' 
   });
-  const [forgotPasskeyData, setForgotPasskeyData] = useState({ password: '', email: '' });
   
   // Passkey flow states (step-based)
   const [passkeyStep, setPasskeyStep] = useState<1 | 2 | 3>(1); // 1=Password, 2=OTP, 3=Set Passkey
@@ -75,10 +86,26 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
   const [passkeyError, setPasskeyError] = useState('');
   const [otpResendCountdown, setOtpResendCountdown] = useState(0);
   
-  // Passkey validation for warehouse operations
+  // Passkey validation for warehouse & admin role operations
   const [showPasskeyModal, setShowPasskeyModal] = useState(false);
-  const [passkeyAction, setPasskeyAction] = useState<'update' | 'delete' | null>(null);
+  const [passkeyAction, setPasskeyAction] = useState<'update' | 'delete' | 'role' | null>(null);
   const [pendingWarehouseId, setPendingWarehouseId] = useState<string | null>(null);
+  const [pendingRoleChange, setPendingRoleChange] = useState<{
+    userId: string;
+    username: string;
+    role: UserRole;
+  } | null>(null);
+  const [warehousePasskeyLoading, setWarehousePasskeyLoading] = useState(false);
+  const [warehousePasskeyError, setWarehousePasskeyError] = useState<string | null>(null);
+  const [warehousePasskeyRetryAfter, setWarehousePasskeyRetryAfter] = useState<number | null>(null);
+  const [isSavingCompany, setIsSavingCompany] = useState(false);
+  const [isSavingWarehouse, setIsSavingWarehouse] = useState(false);
+
+  // Admin role management states
+  const [managedUsers, setManagedUsers] = useState<ManagedUser[]>([]);
+  const [roleDrafts, setRoleDrafts] = useState<Record<string, UserRole>>({});
+  const [rolesLoading, setRolesLoading] = useState(false);
+  const [roleSearch, setRoleSearch] = useState('');
 
   // Edit profile modal
   const [showEditProfileModal, setShowEditProfileModal] = useState(false);
@@ -86,15 +113,63 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
   const APP_VERSION = '1.0.0';
   const BUILD_DATE = '13/11/2025';
 
-  // Sync tab when modal opens or initialTab changes
+  // Reset active tab and warehouse form visibility only when modal opens or initialTab changes
   useEffect(() => {
     if (isOpen) {
-      setActiveTab(initialTab);
-      setCompanyForm(companyInfo); // Reset form khi mở modal
+      const safeInitialTab =
+        (initialTab === 'company' || initialTab === 'roles') && !isAdmin ? 'general' : initialTab;
+      setActiveTab(safeInitialTab);
       setShowWarehouseForm(false);
       setEditingWarehouseId(null);
     }
-  }, [isOpen, initialTab, companyInfo]);
+  }, [isOpen, initialTab, isAdmin]);
+
+  // Load verified users list when Admin opens the Role Management tab
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'roles' || !isAdmin) return;
+    let cancelled = false;
+    setRolesLoading(true);
+    apiListUsers({ all: true, limit: 50 })
+      .then((users) => {
+        if (cancelled) return;
+        setManagedUsers(users);
+        const drafts: Record<string, UserRole> = {};
+        users.forEach((u) => {
+          drafts[u.id] = u.role;
+        });
+        setRoleDrafts(drafts);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          showToast.error(error instanceof Error ? error.message : 'Không thể tải danh sách người dùng');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRolesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeTab, isAdmin]);
+
+  // Sync company form when modal opens or companyInfo updates without resetting activeTab
+  useEffect(() => {
+    if (isOpen) {
+      setCompanyForm(companyInfo);
+    }
+  }, [isOpen, companyInfo]);
+
+  // Close settings modal on Escape when no nested modal is open
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !showChangePasskeyModal && !showPasskeyModal && !showEditProfileModal) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, showChangePasskeyModal, showPasskeyModal, showEditProfileModal, onClose]);
 
   // OTP countdown effect for passkey modal
   useEffect(() => {
@@ -114,9 +189,12 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
   };
 
   const handleClearCache = () => {
-    if (confirm('Bạn có chắc muốn xóa cache? Điều này có thể làm chậm lần khởi động tiếp theo.')) {
-      localStorage.clear();
-      showToast.info('Đã xóa cache thành công!');
+    if (confirm('Bạn có chắc muốn xóa bộ nhớ đệm ứng dụng?')) {
+      clearNotificationCache();
+      clearProductCache();
+      clearSearchCache();
+      localStorage.removeItem('n3t-ui-storage');
+      showToast.success('Đã xóa bộ nhớ đệm an toàn!');
     }
   };
 
@@ -129,9 +207,9 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
     try {
       await apiLogout();
     } catch {}
-    logout();
+    resetUserSession();
     onClose();
-    navigate('/login');
+    navigate('/login', { replace: true });
   };
 
   const handleChangePassword = () => {
@@ -144,9 +222,17 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
     setCompanyForm((prev) => ({ ...prev, [field]: value }));
   };
 
-  const handleSaveCompanyInfo = () => {
-    updateCompanyInfo(companyForm);
-    showToast.info('Đã lưu thông tin công ty!');
+  const handleSaveCompanyInfo = async () => {
+    if (isSavingCompany) return;
+    setIsSavingCompany(true);
+    try {
+      await updateCompanyInfo(companyForm);
+      showToast.success('Đã lưu thông tin công ty!');
+    } catch (error: any) {
+      showToast.error(error?.message || 'Không thể lưu thông tin công ty');
+    } finally {
+      setIsSavingCompany(false);
+    }
   };
 
   const handleLogoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -235,13 +321,31 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
     setWarehouseForm((prev) => ({ ...prev, managers: updated }));
   };
 
-  const handleAddWarehouse = () => {
+  const handleAddWarehouse = async () => {
+    if (isSavingWarehouse) return;
     if (!warehouseForm.name.trim() || !warehouseForm.code.trim()) {
       showToast.info('Vui lòng nhập tên kho và mã kho!');
       return;
     }
-    addWarehouse(warehouseForm);
-    resetWarehouseForm();
+    setIsSavingWarehouse(true);
+    try {
+      await addWarehouse(warehouseForm);
+      resetWarehouseForm();
+      showToast.success('Đã thêm kho mới!');
+    } catch (error: any) {
+      showToast.error(error?.message || 'Không thể thêm kho mới');
+    } finally {
+      setIsSavingWarehouse(false);
+    }
+  };
+
+  const handleSetActiveWarehouse = async (warehouseId: string) => {
+    try {
+      await setActiveWarehouse(warehouseId);
+      showToast.success('Đã chuyển kho hoạt động!');
+    } catch (error: any) {
+      showToast.error(error?.message || 'Không thể đổi kho hoạt động');
+    }
   };
 
   const handleEditWarehouse = (wh: Warehouse) => {
@@ -277,29 +381,69 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
     setShowPasskeyModal(true);
   };
   
+  const handleRequestRoleUpdate = (target: ManagedUser) => {
+    const nextRole = roleDrafts[target.id];
+    if (!nextRole || nextRole === target.role) return;
+    setPasskeyAction('role');
+    setPendingRoleChange({
+      userId: target.id,
+      username: target.display_name || target.username,
+      role: nextRole,
+    });
+    setWarehousePasskeyError(null);
+    setWarehousePasskeyRetryAfter(null);
+    setShowPasskeyModal(true);
+  };
+
   const handlePasskeyConfirm = async (passkey: string) => {
-    // Passkey được backend xác minh (header X-Passkey); UI không tự so khớp mã.
+    if (warehousePasskeyLoading) return;
+    setWarehousePasskeyLoading(true);
+    setWarehousePasskeyError(null);
+    setWarehousePasskeyRetryAfter(null);
+
     try {
       if (passkeyAction === 'update' && pendingWarehouseId) {
         await updateWarehouse(pendingWarehouseId, warehouseForm, passkey);
         resetWarehouseForm();
+        showToast.success('Đã cập nhật kho thành công!');
       } else if (passkeyAction === 'delete' && pendingWarehouseId) {
         await deleteWarehouse(pendingWarehouseId, passkey);
+        showToast.success('Đã xóa kho thành công!');
+      } else if (passkeyAction === 'role' && pendingRoleChange) {
+        const res = await apiUpdateUserRole(
+          pendingRoleChange.userId,
+          pendingRoleChange.role,
+          passkey
+        );
+        setManagedUsers((prev) =>
+          prev.map((u) => (u.id === pendingRoleChange.userId ? { ...u, role: res.user.role } : u))
+        );
+        setRoleDrafts((prev) => ({ ...prev, [pendingRoleChange.userId]: res.user.role }));
+        showToast.success(`Đã cập nhật vai trò của ${pendingRoleChange.username} thành ${res.user.role}!`);
       }
+      setShowPasskeyModal(false);
+      setPasskeyAction(null);
+      setPendingWarehouseId(null);
+      setPendingRoleChange(null);
     } catch (error: any) {
-      showToast.error(error?.message || 'Passkey không chính xác!');
+      const msg = error?.message || 'Passkey không chính xác!';
+      setWarehousePasskeyError(msg);
+      if (error instanceof ApiError && error.status === 429) {
+        setWarehousePasskeyRetryAfter(error.retryAfter ?? 60);
+      }
+      showToast.error(msg);
+    } finally {
+      setWarehousePasskeyLoading(false);
     }
-    
-    // Reset states
-    setShowPasskeyModal(false);
-    setPasskeyAction(null);
-    setPendingWarehouseId(null);
   };
   
   const handlePasskeyCancel = () => {
     setShowPasskeyModal(false);
     setPasskeyAction(null);
     setPendingWarehouseId(null);
+    setPendingRoleChange(null);
+    setWarehousePasskeyError(null);
+    setWarehousePasskeyRetryAfter(null);
   };
 
   // ===== PASSKEY HANDLERS =====
@@ -435,19 +579,19 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
   };
 
   const handleForgotPasskey = () => {
-    // Validate
-    if (!forgotPasskeyData.password || !forgotPasskeyData.email) {
-      showToast.info('Vui lòng điền đầy đủ thông tin!');
-      return;
-    }
-    // TODO: Call API để gửi passkey mới qua email (BE sẽ verify password)
-    showToast.info('Đã gửi passkey mới đến email của bạn!');
-    setShowForgotPasskeyModal(false);
-    setForgotPasskeyData({ password: '', email: '' });
+    onClose();
+    navigate('/change-passkey');
   };
 
+  const userAvatarSrc = resolveMediaUrl(user?.avatar_url);
+
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center liquid-glass-overlay">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Cài đặt"
+      className="fixed inset-0 z-[100] flex items-center justify-center liquid-glass-overlay"
+    >
       <div className="w-[700px] h-[600px] rounded-[32px] flex overflow-hidden liquid-glass-card text-[var(--text-1)] animate-glass-in">
         {/* Sidebar */}
         <div className="w-48 border-r border-[var(--border)]/50 bg-[var(--surface-2)]/60 backdrop-blur-xl">
@@ -475,16 +619,18 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
             >
               Giao diện
             </button>
-            <button
-              onClick={() => setActiveTab('company')}
-              className={`w-full text-left px-4 py-3 rounded-xl mb-1 transition-all duration-180 ${
-                activeTab === 'company'
-                  ? 'liquid-glass-tab-item active text-[var(--primary)] font-medium'
-                  : 'liquid-glass-hover text-[var(--text-2)]'
-              }`}
-            >
-              Công ty
-            </button>
+            {isAdmin && (
+              <button
+                onClick={() => setActiveTab('company')}
+                className={`w-full text-left px-4 py-3 rounded-xl mb-1 transition-all duration-180 ${
+                  activeTab === 'company'
+                    ? 'liquid-glass-tab-item active text-[var(--primary)] font-medium'
+                    : 'liquid-glass-hover text-[var(--text-2)]'
+                }`}
+              >
+                Công ty
+              </button>
+            )}
             <button
               onClick={() => setActiveTab('warehouse')}
               className={`w-full text-left px-4 py-3 rounded-xl mb-1 transition-all duration-180 ${
@@ -495,6 +641,18 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
             >
               Kho hàng
             </button>
+            {isAdmin && (
+              <button
+                onClick={() => setActiveTab('roles')}
+                className={`w-full text-left px-4 py-3 rounded-xl mb-1 transition-all duration-180 ${
+                  activeTab === 'roles'
+                    ? 'liquid-glass-tab-item active text-[var(--primary)] font-medium'
+                    : 'liquid-glass-hover text-[var(--text-2)]'
+                }`}
+              >
+                Phân quyền
+              </button>
+            )}
             <button
               onClick={() => setActiveTab('account')}
               className={`w-full text-left px-4 py-3 rounded-xl mb-1 transition-all duration-180 ${
@@ -537,6 +695,7 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
               {activeTab === 'appearance' && 'Giao diện'}
               {activeTab === 'company' && 'Thông tin công ty'}
               {activeTab === 'warehouse' && 'Quản lý kho hàng'}
+              {activeTab === 'roles' && 'Phân quyền người dùng'}
               {activeTab === 'account' && 'Tài khoản'}
               {activeTab === 'notifications' && 'Cài đặt thông báo'}
               {activeTab === 'about' && 'Thông tin ứng dụng'}
@@ -671,16 +830,16 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
             )}
 
             {/* ===== COMPANY TAB ===== */}
-            {activeTab === 'company' && (
+            {activeTab === 'company' && isAdmin && (
               <div className="space-y-6">
                 {/* Logo Upload */}
                 <div className="p-4 rounded-xl border bg-[var(--surface-2)] border-[var(--border)]">
                   <h4 className="font-semibold mb-3">Logo công ty</h4>
                   <div className="flex items-center gap-4">
                     <div className="w-24 h-24 rounded-xl border-2 border-dashed border-[var(--border)] flex items-center justify-center overflow-hidden bg-[var(--surface-1)]">
-                      {companyForm.logo ? (
+                      {resolveMediaUrl(companyForm.logo) ? (
                         <img 
-                          src={companyForm.logo.startsWith('http') ? companyForm.logo : `${BASE_URL}${companyForm.logo}`} 
+                          src={resolveMediaUrl(companyForm.logo)!} 
                           alt="Logo" 
                           className="w-full h-full object-contain" 
                         />
@@ -822,11 +981,13 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
 
                 {/* Save Button */}
                 <button
+                  type="button"
                   onClick={handleSaveCompanyInfo}
-                  className="w-full py-3 rounded-xl bg-[var(--primary)] text-white font-semibold hover:bg-[var(--primary-hover)] transition-colors"
+                  disabled={isSavingCompany}
+                  className="w-full py-3 rounded-xl bg-[var(--primary)] text-white font-semibold hover:bg-[var(--primary-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <Icon name="save" size="sm" className="inline mr-2" />
-                  Lưu thông tin
+                  <Icon name={isSavingCompany ? 'spinner' : 'save'} size="sm" className={`inline mr-2 ${isSavingCompany ? 'animate-spin' : ''}`} />
+                  {isSavingCompany ? 'Đang lưu...' : 'Lưu thông tin'}
                 </button>
               </div>
             )}
@@ -850,7 +1011,8 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                     </div>
                     <CustomSelect
                       value={activeWarehouseId || ''}
-                      onChange={(val) => setActiveWarehouse(val)}
+                      onChange={handleSetActiveWarehouse}
+                      disabled={!isManager}
                       options={warehouses.map((wh) => ({ value: wh.id, label: `${wh.code} - ${wh.name}` }))}
                       size="md"
                       className="w-full mt-2"
@@ -859,7 +1021,7 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                 )}
 
                 {/* Add Warehouse Button */}
-                {!showWarehouseForm && (
+                {isAdmin && !showWarehouseForm && (
                   <button
                     onClick={() => setShowWarehouseForm(true)}
                     className="w-full py-3 rounded-xl border-2 border-dashed border-[var(--border)] text-[var(--text-2)] hover:border-[var(--primary)] hover:text-[var(--primary)] transition-colors"
@@ -1052,24 +1214,26 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                               )}
                             </div>
                           </div>
-                          <div className="flex gap-1">
-                            <button
-                              onClick={() => handleEditWarehouse(wh)}
-                              className="p-2 rounded-lg hover:bg-[var(--surface-3)] transition-colors"
-                              title="Chỉnh sửa"
-                            >
-                              <Icon name="edit" size="sm" className="text-[var(--text-2)]" />
-                            </button>
-                            {warehouses.length > 1 && (
+                          {isManager && (
+                            <div className="flex gap-1">
                               <button
-                                onClick={() => handleDeleteWarehouse(wh.id)}
-                                className="p-2 rounded-lg hover:bg-[var(--danger-light)] transition-colors"
-                                title="Xóa"
+                                onClick={() => handleEditWarehouse(wh)}
+                                className="p-2 rounded-lg hover:bg-[var(--surface-3)] transition-colors"
+                                title="Chỉnh sửa"
                               >
-                                <Icon name="trash" size="sm" className="text-[var(--danger)]" />
+                                <Icon name="edit" size="sm" className="text-[var(--text-2)]" />
                               </button>
-                            )}
-                          </div>
+                              {isAdmin && warehouses.length > 1 && (
+                                <button
+                                  onClick={() => handleDeleteWarehouse(wh.id)}
+                                  className="p-2 rounded-lg hover:bg-[var(--danger-light)] transition-colors"
+                                  title="Xóa"
+                                >
+                                  <Icon name="trash" size="sm" className="text-[var(--danger)]" />
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1082,6 +1246,101 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                     <Icon name="warehouse" size="xl" className="mx-auto mb-3 opacity-50" />
                     <p>Chưa có kho hàng nào.</p>
                     <p className="text-sm">Thêm kho mới để bắt đầu quản lý.</p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ===== ADMIN ROLE MANAGEMENT TAB ===== */}
+            {activeTab === 'roles' && isAdmin && (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl border bg-[var(--info-light)] border-[var(--info)]/30 text-sm text-[var(--text-2)]">
+                  <Icon name="shield" size="sm" className="inline mr-2 text-[var(--info)]" />
+                  Phân quyền 3 cấp: <strong>admin</strong> (toàn quyền), <strong>manager</strong> (danh mục, NCC, hủy phiếu, đổi kho), <strong>staff</strong> (xem dữ liệu, lập phiếu nhập/xuất). Thay đổi vai trò yêu cầu xác thực Passkey.
+                </div>
+
+                <div className="relative">
+                  <Icon name="search" size="sm" className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-3)]" />
+                  <input
+                    type="text"
+                    value={roleSearch}
+                    onChange={(e) => setRoleSearch(e.target.value)}
+                    placeholder="Tìm theo tên, username hoặc email..."
+                    className="w-full h-10 pl-10 pr-4 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] focus:border-[var(--primary)] outline-none text-sm"
+                  />
+                </div>
+
+                {rolesLoading ? (
+                  <div className="py-10 text-center text-[var(--text-3)] flex items-center justify-center gap-2">
+                    <Icon name="spinner" size="md" spin />
+                    <span>Đang tải danh sách tài khoản...</span>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {managedUsers
+                      .filter((u) => {
+                        if (!roleSearch.trim()) return true;
+                        const q = roleSearch.trim().toLowerCase();
+                        return (
+                          u.username.toLowerCase().includes(q) ||
+                          u.email.toLowerCase().includes(q) ||
+                          (u.display_name || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((u) => {
+                        const draftRole = roleDrafts[u.id] || u.role;
+                        const changed = draftRole !== u.role;
+                        return (
+                          <div
+                            key={u.id}
+                            className="p-3.5 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-sm truncate">
+                                  {u.display_name || u.username}
+                                </span>
+                                {u.id === user?.id && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--primary-light)] text-[var(--primary)]">
+                                    Bạn
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[var(--text-3)] truncate">
+                                @{u.username} • {u.email}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 flex-shrink-0">
+                              <CustomSelect
+                                value={draftRole}
+                                onChange={(val) =>
+                                  setRoleDrafts((prev) => ({ ...prev, [u.id]: val as UserRole }))
+                                }
+                                size="sm"
+                                className="w-32"
+                                options={[
+                                  { value: 'staff', label: 'Staff' },
+                                  { value: 'manager', label: 'Manager' },
+                                  { value: 'admin', label: 'Admin' },
+                                ]}
+                              />
+                              <button
+                                type="button"
+                                disabled={!changed}
+                                onClick={() => handleRequestRoleUpdate(u)}
+                                className="h-9 px-3 rounded-lg bg-[var(--primary)] text-white text-xs font-semibold hover:bg-[var(--primary-hover)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                Lưu
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    {managedUsers.length === 0 && (
+                      <div className="py-8 text-center text-sm text-[var(--text-3)]">
+                        Không có tài khoản nào đã xác thực.
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1242,9 +1501,9 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                 <div className="p-6 rounded-xl border bg-[var(--surface-2)] border-[var(--border)]">
                   <div className="flex items-center gap-4 mb-6">
                     <div className="w-20 h-20 bg-gradient-to-br from-[var(--primary)] to-blue-600 rounded-full flex items-center justify-center text-white text-2xl font-bold overflow-hidden">
-                      {user?.avatar_url ? (
+                      {userAvatarSrc ? (
                         <img 
-                          src={user.avatar_url.startsWith('http') ? user.avatar_url : `${BASE_URL}${user.avatar_url}`} 
+                          src={userAvatarSrc} 
                           alt="Avatar" 
                           className="w-full h-full object-cover"
                         />
@@ -1335,7 +1594,8 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                       </button>
                       {user?.has_passkey && (
                         <button 
-                          onClick={() => setShowForgotPasskeyModal(true)}
+                          type="button"
+                          onClick={handleForgotPasskey}
                           className="flex-1 px-3 py-2 rounded-xl border transition-colors duration-150 border-[var(--warning)]/50 text-[var(--warning)] hover:bg-[var(--warning-light)] text-sm"
                         >
                           Quên Passkey
@@ -1496,7 +1756,7 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                   <div>
                     <label className="block text-sm font-medium mb-2">Passkey mới (6 chữ số) *</label>
                     <input
-                      type="text"
+                      type="password"
                       inputMode="numeric"
                       maxLength={6}
                       value={changePasskeyData.newPasskey}
@@ -1513,7 +1773,7 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
                   <div>
                     <label className="block text-sm font-medium mb-2">Xác nhận Passkey *</label>
                     <input
-                      type="text"
+                      type="password"
                       inputMode="numeric"
                       maxLength={6}
                       value={changePasskeyData.confirmPasskey}
@@ -1565,76 +1825,26 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
         </div>
       )}
 
-      {/* Forgot Passkey Modal */}
-      {showForgotPasskeyModal && (
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm">
-          <div className="w-[450px] rounded-[24px] bg-[var(--surface-1)] border border-[var(--border)] p-6">
-            <div className="flex items-center justify-between mb-6">
-              <h3 className="text-lg font-semibold">Quên Passkey</h3>
-              <button
-                onClick={() => {
-                  setShowForgotPasskeyModal(false);
-                  setForgotPasskeyData({ password: '', email: '' });
-                }}
-                className="p-2 rounded-full hover:bg-[var(--surface-2)] transition-colors"
-              >
-                <Icon name="close" size="sm" />
-              </button>
-            </div>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium mb-1">Mật khẩu *</label>
-                <input
-                  type="password"
-                  value={forgotPasskeyData.password}
-                  onChange={(e) => setForgotPasskeyData({ ...forgotPasskeyData, password: e.target.value })}
-                  placeholder="Nhập mật khẩu để xác thực"
-                  className="w-full px-3 py-2 rounded-lg border bg-[var(--surface-2)] border-[var(--border)] focus:border-[var(--primary)] outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-1">Email *</label>
-                <input
-                  type="email"
-                  value={forgotPasskeyData.email}
-                  onChange={(e) => setForgotPasskeyData({ ...forgotPasskeyData, email: e.target.value })}
-                  placeholder="email@example.com"
-                  className="w-full px-3 py-2 rounded-lg border bg-[var(--surface-2)] border-[var(--border)] focus:border-[var(--primary)] outline-none"
-                />
-              </div>
-              <p className="text-xs text-[var(--text-2)] bg-[var(--warning-light)] p-3 rounded-lg border border-[var(--warning)]/30">
-                <Icon name="warning" size="xs" className="inline mr-1" />
-                Passkey mới sẽ được gửi đến email sau khi xác thực thành công.
-              </p>
-            </div>
-            <div className="flex gap-2 mt-6">
-              <button
-                onClick={() => {
-                  setShowForgotPasskeyModal(false);
-                  setForgotPasskeyData({ password: '', email: '' });
-                }}
-                className="flex-1 px-4 py-2 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] hover:bg-[var(--surface-3)] transition-colors"
-              >
-                Hủy
-              </button>
-              <button
-                onClick={handleForgotPasskey}
-                className="flex-1 px-4 py-2 rounded-xl bg-[var(--warning)] text-white font-semibold hover:opacity-90 transition-colors"
-              >
-                Gửi yêu cầu
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-      
-      {/* Passkey Modal for Warehouse Operations */}
+      {/* Passkey Modal for Warehouse & Role Operations */}
       <PasskeyModal
         isOpen={showPasskeyModal}
         onClose={handlePasskeyCancel}
         onConfirm={handlePasskeyConfirm}
-        title={passkeyAction === 'delete' ? "Xác nhận xóa kho" : "Xác nhận cập nhật kho"}
-        message="Vui lòng nhập Passkey 6 chữ số để xác thực"
+        loading={warehousePasskeyLoading}
+        error={warehousePasskeyError}
+        retryAfter={warehousePasskeyRetryAfter}
+        title={
+          passkeyAction === 'delete'
+            ? 'Xác nhận xóa kho'
+            : passkeyAction === 'role'
+            ? 'Xác nhận thay đổi vai trò'
+            : 'Xác nhận cập nhật kho'
+        }
+        message={
+          passkeyAction === 'role' && pendingRoleChange
+            ? `Nhập Passkey 6 chữ số để đổi vai trò của "${pendingRoleChange.username}" sang ${pendingRoleChange.role}`
+            : 'Vui lòng nhập Passkey 6 chữ số để xác thực'
+        }
       />
 
       {/* Edit Profile Modal */}

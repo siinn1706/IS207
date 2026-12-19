@@ -1,19 +1,13 @@
 /**
  * exportApi.ts - API client để gọi backend export Excel/PDF
- * 
- * Flow:
- * 1. Gọi API POST /export/excel hoặc /export/pdf với JSON data
- * 2. Nhận file stream từ backend
- * 3. Mở Tauri save dialog để chọn nơi lưu
- * 4. Ghi file xuống đĩa
+ *
+ * Hỗ trợ cả Tauri desktop (save dialog + writeFile) và trình duyệt web (Blob download fallback).
  */
 
-import { save } from '@tauri-apps/plugin-dialog';
-import { writeFile } from '@tauri-apps/plugin-fs';
+import { apiFetchRaw, BASE_URL, throwApiError } from './api_client';
 import { showToast } from '../utils/toast';
 
-// API Base URL (điều chỉnh theo môi trường)
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+export const MAX_VOUCHER_EXPORT_ITEMS = 18;
 
 // ============================================
 // TYPES
@@ -38,7 +32,7 @@ export interface VoucherExportData {
   warehouse_code: string;
   warehouse_location?: string;
   attachments?: string;
-  tax_rate?: number;  // Thuế suất (%): 0, 5, 8, 10...
+  tax_rate?: number;
   prepared_by?: string;
   receiver?: string;
   storekeeper?: string;
@@ -50,84 +44,119 @@ export interface VoucherExportData {
 // HELPER FUNCTIONS
 // ============================================
 
-/**
- * Extract filename from Content-Disposition header
- */
+function sanitizeFilename(rawName: string, fallback: string): string {
+  const base = rawName.split(/[\\/]/).pop() || '';
+  const cleaned = base
+    .replace(/[\x00-\x1f<>:"|?*]/g, '')
+    .replace(/\.\./g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
 function extractFilename(contentDisposition: string | null, defaultName: string): string {
-  if (!contentDisposition) return defaultName;
-  
-  const match = contentDisposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-  if (match && match[1]) {
-    return match[1].replace(/['"]/g, '');
+  const safeDefault = sanitizeFilename(defaultName, 'voucher');
+  if (!contentDisposition) return safeDefault;
+
+  const utf8Match = contentDisposition.match(/filename\*\s*=\s*UTF-8''([^;\n]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return sanitizeFilename(decodeURIComponent(utf8Match[1]), safeDefault);
+    } catch {
+      return sanitizeFilename(utf8Match[1], safeDefault);
+    }
   }
-  return defaultName;
+
+  const match = contentDisposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/i);
+  if (match && match[1]) {
+    return sanitizeFilename(match[1].replace(/['"]/g, ''), safeDefault);
+  }
+  return safeDefault;
+}
+
+function isTauriEnvironment(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function triggerBrowserDownload(arrayBuffer: ArrayBuffer, filename: string, mimeType: string): void {
+  const blob = new Blob([arrayBuffer], { type: mimeType });
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+}
+
+async function saveExportedFile(
+  arrayBuffer: ArrayBuffer,
+  suggestedFilename: string,
+  mimeType: string,
+  filterName: string,
+  extension: string,
+  dialogTitle: string
+): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    const [{ save }, { writeFile }] = await Promise.all([
+      import('@tauri-apps/plugin-dialog'),
+      import('@tauri-apps/plugin-fs'),
+    ]);
+
+    const filePath = await save({
+      defaultPath: suggestedFilename,
+      filters: [{ name: filterName, extensions: [extension] }],
+      title: dialogTitle,
+    });
+
+    if (!filePath) {
+      return false;
+    }
+
+    await writeFile(filePath, new Uint8Array(arrayBuffer));
+    showToast.success(`Đã xuất file thành công: ${filePath}`);
+    return true;
+  }
+
+  triggerBrowserDownload(arrayBuffer, suggestedFilename, mimeType);
+  showToast.success(`Đã tải xuống file: ${suggestedFilename}`);
+  return true;
 }
 
 // ============================================
 // EXPORT FUNCTIONS
 // ============================================
 
-/**
- * Export phiếu ra file Excel qua API
- * 
- * @param data - VoucherExportData
- * @returns Promise<boolean> - true nếu thành công
- */
 export async function exportToExcel(data: VoucherExportData): Promise<boolean> {
   try {
-    // Validate
-    if (data.items.length > 30) {
-      showToast.warning('Template chỉ hỗ trợ tối đa 30 dòng hàng hóa.');
+    if (data.items.length > MAX_VOUCHER_EXPORT_ITEMS) {
+      showToast.warning(`Template chỉ hỗ trợ tối đa ${MAX_VOUCHER_EXPORT_ITEMS} dòng hàng hóa.`);
       return false;
     }
 
-    /**
-     * API: POST /export/excel
-     * Purpose: Export voucher to Excel file
-     * Request (JSON): VoucherExportData
-     * Response: File stream (application/vnd.openxmlformats-officedocument.spreadsheetml.sheet)
-     * Headers: Content-Disposition: attachment; filename="..."
-     */
-    const response = await fetch(`${API_BASE_URL}/export/excel`, {
+    const response = await apiFetchRaw(`${BASE_URL}/export/excel`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify(data),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-      throw new Error(error.detail || `HTTP ${response.status}`);
+      await throwApiError(response, `Không thể xuất Excel (HTTP ${response.status})`);
     }
 
-    // Get filename from header
     const contentDisposition = response.headers.get('Content-Disposition');
     const defaultFilename = `${data.voucher_type}_${data.warehouse_code}_${data.voucher_no}.xlsx`;
     const suggestedFilename = extractFilename(contentDisposition, defaultFilename);
-
-    // Get file data
     const arrayBuffer = await response.arrayBuffer();
 
-    // Open save dialog
-    const filePath = await save({
-      defaultPath: suggestedFilename,
-      filters: [{ name: 'Excel Files', extensions: ['xlsx'] }],
-      title: `Lưu ${data.voucher_type === 'PN' ? 'Phiếu Nhập' : 'Phiếu Xuất'} Kho`,
-    });
-
-    if (!filePath) {
-      // User cancelled
-      return false;
-    }
-
-    // Write file using explicit options
-    const uint8Array = new Uint8Array(arrayBuffer);
-    await writeFile(filePath, uint8Array);
-    
-    showToast.success(`Đã xuất file thành công: ${filePath}`);
-
-    return true;
+    return await saveExportedFile(
+      arrayBuffer,
+      suggestedFilename,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Excel Files',
+      'xlsx',
+      `Lưu ${data.voucher_type === 'PN' ? 'Phiếu Nhập' : 'Phiếu Xuất'} Kho`
+    );
   } catch (error) {
     console.error('Export Excel error:', error);
     const errorMsg = error instanceof Error ? error.message : String(error);
@@ -136,67 +165,35 @@ export async function exportToExcel(data: VoucherExportData): Promise<boolean> {
   }
 }
 
-/**
- * Export phiếu ra file PDF qua API
- * 
- * @param data - VoucherExportData
- * @returns Promise<boolean> - true nếu thành công
- */
 export async function exportToPdf(data: VoucherExportData): Promise<boolean> {
   try {
-    // Validate
-    if (data.items.length > 30) {
-      showToast.warning('Template chỉ hỗ trợ tối đa 30 dòng hàng hóa.');
+    if (data.items.length > MAX_VOUCHER_EXPORT_ITEMS) {
+      showToast.warning(`Template chỉ hỗ trợ tối đa ${MAX_VOUCHER_EXPORT_ITEMS} dòng hàng hóa.`);
       return false;
     }
 
-    /**
-     * API: POST /export/pdf
-     * Purpose: Export voucher to PDF file
-     * Request (JSON): VoucherExportData
-     * Response: File stream (application/pdf)
-     * Headers: Content-Disposition: attachment; filename="..."
-     */
-    const response = await fetch(`${API_BASE_URL}/export/pdf`, {
+    const response = await apiFetchRaw(`${BASE_URL}/export/pdf`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify(data),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-      throw new Error(error.detail || `HTTP ${response.status}`);
+      await throwApiError(response, `Không thể xuất PDF (HTTP ${response.status})`);
     }
 
-    // Get filename from header
     const contentDisposition = response.headers.get('Content-Disposition');
     const defaultFilename = `${data.voucher_type}_${data.warehouse_code}_${data.voucher_no}.pdf`;
     const suggestedFilename = extractFilename(contentDisposition, defaultFilename);
-
-    // Get file data
     const arrayBuffer = await response.arrayBuffer();
 
-    // Open save dialog
-    const filePath = await save({
-      defaultPath: suggestedFilename,
-      filters: [{ name: 'PDF Files', extensions: ['pdf'] }],
-      title: `Lưu ${data.voucher_type === 'PN' ? 'Phiếu Nhập' : 'Phiếu Xuất'} Kho`,
-    });
-
-    if (!filePath) {
-      // User cancelled
-      return false;
-    }
-
-    // Write file using explicit options
-    const uint8Array = new Uint8Array(arrayBuffer);
-    await writeFile(filePath, uint8Array);
-    
-    showToast.success(`Đã xuất file thành công: ${filePath}`);
-
-    return true;
+    return await saveExportedFile(
+      arrayBuffer,
+      suggestedFilename,
+      'application/pdf',
+      'PDF Files',
+      'pdf',
+      `Lưu ${data.voucher_type === 'PN' ? 'Phiếu Nhập' : 'Phiếu Xuất'} Kho`
+    );
   } catch (error) {
     console.error('Export PDF error:', error);
     const errorMsg = error instanceof Error ? error.message : String(error);

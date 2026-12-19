@@ -25,6 +25,7 @@ export default function SupplierAutocomplete({
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const suppressOpenRef = useRef(false);
 
   useEffect(() => {
     // Load suppliers khi component mount
@@ -34,10 +35,18 @@ export default function SupplierAutocomplete({
   }, []);
 
   useEffect(() => {
+    if (suppressOpenRef.current) {
+      suppressOpenRef.current = false;
+      setShowDropdown(false);
+      setSelectedIndex(-1);
+      return;
+    }
+
     // Filter suppliers khi value thay đổi
     if (value.trim()) {
+      const normalized = value.toLowerCase();
       const filtered = suppliers.filter(sup =>
-        sup.name.toLowerCase().includes(value.toLowerCase())
+        (sup.name || '').toLowerCase().includes(normalized)
       );
       setFilteredSuppliers(filtered);
       setShowDropdown(filtered.length > 0);
@@ -71,6 +80,7 @@ export default function SupplierAutocomplete({
   };
 
   const handleSelectSupplier = (supplier: Supplier) => {
+    suppressOpenRef.current = true;
     onChange(supplier.name, supplier);
     if (onSupplierSelect) onSupplierSelect(supplier);
     setShowDropdown(false);
@@ -124,12 +134,14 @@ export default function SupplierAutocomplete({
         />
         {value && !disabled && (
           <button
+            type="button"
             onClick={() => {
               onChange('');
               if (onSupplierSelect) onSupplierSelect(null);
               inputRef.current?.focus();
             }}
             className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--text-3)] hover:text-[var(--text-1)] transition-colors"
+            aria-label="Xóa nhà cung cấp"
           >
             <Icon name="close" size="sm" />
           </button>
@@ -145,6 +157,7 @@ export default function SupplierAutocomplete({
           {filteredSuppliers.map((supplier, index) => (
             <button
               key={supplier.id}
+              type="button"
               onClick={() => handleSelectSupplier(supplier)}
               className={`w-full px-4 py-2.5 text-left transition-colors ${
                 index === selectedIndex

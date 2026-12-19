@@ -18,16 +18,35 @@ class StockController
     private const COMMON = [
         'date' => 'str',
         'note' => ['str', 'default' => ''],
-        'tax_rate' => ['float', 'default' => 0.0],
+        'tax_rate' => ['float', 'default' => 0.0, 'ge' => 0, 'le' => 100],
         'payment_method' => ['str', 'default' => 'tiền_mặt'],
         'payment_bank_account' => ['str', 'default' => ''],
         'payment_bank_name' => ['str', 'default' => ''],
     ];
 
+    private static function applyDateRange($query, ?string $dateFrom, ?string $dateTo): void
+    {
+        if ($dateFrom !== null && $dateFrom !== '') {
+            $query->where('date', '>=', $dateFrom);
+        }
+        if ($dateTo !== null && $dateTo !== '') {
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
+                $dt = Legacy::fromIso($dateTo);
+                if ($dt) {
+                    $query->where('date', '<', $dt->modify('+1 day')->format('Y-m-d'));
+
+                    return;
+                }
+            }
+            $query->where('date', '<=', $dateTo);
+        }
+    }
+
     // ---------------- STOCK IN ----------------
 
     public function stockIn(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['?str', 'default' => null], 'warehouse_code' => ['?str', 'default' => null],
             'supplier' => ['?str', 'default' => null], 'date_from' => ['?str', 'default' => null],
@@ -36,30 +55,30 @@ class StockController
         ]);
         $query = DB::table('stock_in_records');
         if (! $q['include_cancelled']) {
-            $query->where('status', '!=', 'cancelled');
+            $query->where(fn ($w) => $w->whereNull('status')->orWhere('status', '!=', 'cancelled'));
         }
-        if ($q['q']) {
-            $p = Http::likeEscape($q['q']);
-            $query->where(fn ($w) => $w->where('id', 'like', $p)->orWhere('note', 'like', $p)->orWhere('supplier', 'like', $p));
+        if ($q['q'] !== null && $q['q'] !== '') {
+            $term = $q['q'];
+            $query->where(function ($w) use ($term) {
+                Http::whereLike($w, 'id', $term);
+                Http::orWhereLike($w, 'note', $term);
+                Http::orWhereLike($w, 'supplier', $term);
+            });
         }
         foreach (['warehouse_code', 'supplier'] as $f) {
-            if ($q[$f]) {
+            if ($q[$f] !== null && $q[$f] !== '') {
                 $query->where($f, $q[$f]);
             }
         }
-        if ($q['date_from']) {
-            $query->where('date', '>=', $q['date_from']);
-        }
-        if ($q['date_to']) {
-            $query->where('date', '<=', $q['date_to']);
-        }
+        self::applyDateRange($query, $q['date_from'], $q['date_to']);
         $query->orderByDesc('created_at');
 
         return Http::json(Http::paginate($query, $q['page'], $q['page_size'], [S::class, 'stockIn']));
     }
 
-    public function stockInOne(string $recordId)
+    public function stockInOne(Request $r, string $recordId)
     {
+        Auth::user($r);
         $rec = DB::table('stock_in_records')->find($recordId);
         if (! $rec) {
             Http::fail(404, 'Không tìm thấy phiếu nhập kho');
@@ -71,34 +90,30 @@ class StockController
     public function createStockIn(Request $r)
     {
         $user = Auth::user($r);
-        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'supplier' => 'str'] + self::COMMON + ['items' => ['list', 'item' => ['fields' => [
-            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => 'int', 'unit' => 'str',
-            'price' => ['float', 'default' => 0.0],
+        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'supplier' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'item' => ['fields' => [
+            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
+            'price' => ['float', 'default' => 0.0, 'ge' => 0],
         ]]]]);
-        $rec = InventoryService::withIdRetry(function () use ($data, $user) {
-            $id = InventoryService::nextId('stock_in_records', 'PN', $data['warehouse_code'], $data['date']);
-
-            return InventoryService::createStockIn($data, $id, $user);
-        }, 'phiếu nhập');
+        $rec = InventoryService::withIdRetry(
+            fn () => InventoryService::createStockIn($data, $user),
+            'phiếu nhập'
+        );
 
         return Http::json(S::stockIn($rec), 201);
     }
 
     public function deleteStockIn(Request $r, string $recordId)
     {
-        $user = Auth::passkey($r);
-        $rec = DB::table('stock_in_records')->find($recordId);
-        if (! $rec) {
-            Http::fail(404, 'Không tìm thấy phiếu nhập kho');
-        }
+        $user = Auth::passkey($r, 'manager');
 
-        return Http::json(S::stockIn(InventoryService::cancelStockIn($rec, $user['id'])));
+        return Http::json(S::stockIn(InventoryService::cancelStockIn($recordId, $user['id'])));
     }
 
     // ---------------- STOCK OUT ----------------
 
     public function stockOut(Request $r)
     {
+        Auth::user($r);
         $q = Validate::query($r, [
             'q' => ['?str', 'default' => null], 'warehouse_code' => ['?str', 'default' => null],
             'recipient' => ['?str', 'default' => null], 'purpose' => ['?str', 'default' => null],
@@ -108,30 +123,30 @@ class StockController
         ]);
         $query = DB::table('stock_out_records');
         if (! $q['include_cancelled']) {
-            $query->where('status', '!=', 'cancelled');
+            $query->where(fn ($w) => $w->whereNull('status')->orWhere('status', '!=', 'cancelled'));
         }
-        if ($q['q']) {
-            $p = Http::likeEscape($q['q']);
-            $query->where(fn ($w) => $w->where('id', 'like', $p)->orWhere('note', 'like', $p)->orWhere('recipient', 'like', $p));
+        if ($q['q'] !== null && $q['q'] !== '') {
+            $term = $q['q'];
+            $query->where(function ($w) use ($term) {
+                Http::whereLike($w, 'id', $term);
+                Http::orWhereLike($w, 'note', $term);
+                Http::orWhereLike($w, 'recipient', $term);
+            });
         }
         foreach (['warehouse_code', 'recipient', 'purpose'] as $f) {
-            if ($q[$f]) {
+            if ($q[$f] !== null && $q[$f] !== '') {
                 $query->where($f, $q[$f]);
             }
         }
-        if ($q['date_from']) {
-            $query->where('date', '>=', $q['date_from']);
-        }
-        if ($q['date_to']) {
-            $query->where('date', '<=', $q['date_to']);
-        }
+        self::applyDateRange($query, $q['date_from'], $q['date_to']);
         $query->orderByDesc('created_at');
 
         return Http::json(Http::paginate($query, $q['page'], $q['page_size'], [S::class, 'stockOut']));
     }
 
-    public function stockOutOne(string $recordId)
+    public function stockOutOne(Request $r, string $recordId)
     {
+        Auth::user($r);
         $rec = DB::table('stock_out_records')->find($recordId);
         if (! $rec) {
             Http::fail(404, 'Không tìm thấy phiếu xuất kho');
@@ -143,28 +158,23 @@ class StockController
     public function createStockOut(Request $r)
     {
         $user = Auth::user($r);
-        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'recipient' => 'str', 'purpose' => 'str'] + self::COMMON + ['items' => ['list', 'item' => ['fields' => [
-            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => 'int', 'unit' => 'str',
-            'sell_price' => ['?float', 'default' => null],
+        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'recipient' => 'str', 'purpose' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'item' => ['fields' => [
+            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
+            'sell_price' => ['?float', 'default' => null, 'ge' => 0],
         ]]]]);
-        $rec = InventoryService::withIdRetry(function () use ($data, $user) {
-            $id = InventoryService::nextId('stock_out_records', 'PX', $data['warehouse_code'], $data['date']);
-
-            return InventoryService::createStockOut($data, $id, $user);
-        }, 'phiếu xuất');
+        $rec = InventoryService::withIdRetry(
+            fn () => InventoryService::createStockOut($data, $user),
+            'phiếu xuất'
+        );
 
         return Http::json(S::stockOut($rec), 201);
     }
 
     public function deleteStockOut(Request $r, string $recordId)
     {
-        $user = Auth::passkey($r);
-        $rec = DB::table('stock_out_records')->find($recordId);
-        if (! $rec) {
-            Http::fail(404, 'Không tìm thấy phiếu xuất kho');
-        }
+        $user = Auth::passkey($r, 'manager');
 
-        return Http::json(S::stockOut(InventoryService::cancelStockOut($rec, $user['id'])));
+        return Http::json(S::stockOut(InventoryService::cancelStockOut($recordId, $user['id'])));
     }
 
     // ---------------- COMPANY ----------------
@@ -173,11 +183,27 @@ class StockController
 
     public function uploadLogo(Request $r)
     {
+        Auth::requireRole($r, 'admin');
         $file = $r->file('file');
         if (! $file) {
             throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
         }
-        $contents = (string) file_get_contents($file->getRealPath());
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'Kích thước file vượt quá 10MB');
+            }
+            Http::fail(400, 'File tải lên không hợp lệ');
+        }
+        $size = (int) $file->getSize();
+        if ($size <= 0 || $size > 10 * 1024 * 1024) {
+            Http::fail(400, 'Kích thước file vượt quá 10MB');
+        }
+        $realPath = $file->getRealPath();
+        if (! is_string($realPath) || ! is_file($realPath)) {
+            Http::fail(400, 'File tải lên không hợp lệ');
+        }
+        $contents = (string) file_get_contents($realPath);
         if (strlen($contents) > 10 * 1024 * 1024) {
             Http::fail(400, 'Kích thước file vượt quá 10MB');
         }
@@ -186,19 +212,24 @@ class StockController
             Http::fail(400, 'File không phải ảnh hợp lệ');
         }
         [$w, $h, $type] = $info;
+        if ($w <= 0 || $h <= 0 || $w > 8192 || $h > 8192) {
+            Http::fail(400, 'Kích thước ảnh không hợp lệ');
+        }
         if ($w !== $h) {
             Http::fail(400, "Ảnh phải vuông (1:1). Hiện tại: {$w}x{$h}");
         }
-        if (! in_array($type, [IMAGETYPE_PNG, IMAGETYPE_JPEG, IMAGETYPE_WEBP], true)) {
-            Http::fail(400, 'Chỉ hỗ trợ PNG, JPG, JPEG, WEBP');
-        }
-        $original = $file->getClientOriginalName();
-        $parts = explode('.', $original !== '' ? $original : 'png');
-        $ext = strtolower(end($parts));
+        $ext = match ($type) {
+            IMAGETYPE_PNG => 'png',
+            IMAGETYPE_JPEG => 'jpg',
+            IMAGETYPE_WEBP => 'webp',
+            default => Http::fail(400, 'Chỉ hỗ trợ PNG, JPG, JPEG, WEBP'),
+        };
         $name = Legacy::uuid4().'.'.$ext;
         $dir = config('khohang.uploads_dir').'/logos';
         @mkdir($dir, 0775, true);
-        file_put_contents("$dir/$name", $contents);
+        if (file_put_contents("$dir/$name", $contents) === false) {
+            Http::fail(500, 'Không thể lưu file logo');
+        }
 
         return Http::json([
             'logo_url' => "/uploads/logos/$name",
@@ -208,8 +239,9 @@ class StockController
         ]);
     }
 
-    public function company()
+    public function company(Request $r)
     {
+        Auth::user($r);
         $c = DB::table('company_info')->orderBy('id')->first();
 
         return Http::json($c ? S::company($c) : null);
@@ -217,7 +249,7 @@ class StockController
 
     public function createOrUpdateCompany(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'admin');
         [$data, $set] = Validate::body($r, array_fill_keys(self::COMPANY_FIELDS, ['str', 'default' => '']));
         $c = DB::table('company_info')->orderBy('id')->first();
         $now = Legacy::now();
@@ -233,7 +265,7 @@ class StockController
 
     public function updateCompany(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'admin');
         [$data] = Validate::body($r, array_fill_keys(self::COMPANY_FIELDS, ['?str', 'default' => null]));
         $c = DB::table('company_info')->orderBy('id')->first();
         if (! $c) {
@@ -249,15 +281,17 @@ class StockController
 
     private const MANAGER = ['list', 'item' => ['fields' => ['email' => 'email', 'position' => 'str']]];
 
-    public function warehouses()
+    public function warehouses(Request $r)
     {
+        Auth::user($r);
         $activeId = DB::table('warehouses')->where('is_active', true)->orderBy('id')->value('id');
 
         return Http::json(DB::table('warehouses')->get()->map(fn ($w) => S::warehouse($w, $w->id === $activeId))->all());
     }
 
-    public function activeWarehouse()
+    public function activeWarehouse(Request $r)
     {
+        Auth::user($r);
         $w = DB::table('warehouses')->where('is_active', true)->orderBy('id')->first();
 
         return Http::json($w ? S::warehouse($w) : null);
@@ -265,7 +299,7 @@ class StockController
 
     public function createWarehouse(Request $r)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'admin');
         [$data] = Validate::body($r, [
             'name' => 'str', 'code' => 'str', 'address' => ['str', 'default' => ''], 'phone' => ['str', 'default' => ''],
             'managers' => self::MANAGER + ['default' => []], 'notes' => ['str', 'default' => ''],
@@ -281,10 +315,10 @@ class StockController
         return Http::json(S::warehouse(DB::table('warehouses')->find($id)));
     }
 
-    /** Approved security change: requires the caller's real passkey in X-Passkey. */
+    /** Requires manager+ role and caller's real passkey in X-Passkey. */
     public function updateWarehouse(Request $r, string $warehouseId)
     {
-        Auth::passkey($r, allowQuery: false);
+        Auth::passkey($r, 'manager');
         [$data, $set] = Validate::body($r, [
             'name' => ['?str', 'default' => null], 'code' => ['?str', 'default' => null],
             'address' => ['?str', 'default' => null], 'phone' => ['?str', 'default' => null],
@@ -292,33 +326,52 @@ class StockController
             'notes' => ['?str', 'default' => null],
         ]);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
-        $w = DB::table('warehouses')->find($id);
-        if (! $w) {
-            Http::fail(404, 'Không tìm thấy kho');
+        if ($data['code'] !== null && trim($data['code']) === '') {
+            Http::fail(400, 'Mã kho không được để trống');
         }
-        if ($data['code'] && $data['code'] !== $w->code
-            && DB::table('warehouses')->where('code', $data['code'])->where('id', '!=', $id)->exists()) {
-            Http::fail(400, "Mã kho '{$data['code']}' đã tồn tại");
-        }
-        $update = array_filter(array_intersect_key($data, $set), fn ($v) => $v !== null);
-        if (isset($update['managers'])) {
-            $update['managers'] = Legacy::toJson($update['managers']);
-        }
-        DB::table('warehouses')->where('id', $id)->update($update + ['updated_at' => Legacy::now()]);
+        $updated = DB::transaction(function () use ($id, $data, $set) {
+            $w = DB::table('warehouses')->find($id);
+            if (! $w) {
+                Http::fail(404, 'Không tìm thấy kho');
+            }
+            $newCode = $data['code'];
+            if ($newCode !== null && $newCode !== '' && $newCode !== $w->code
+                && DB::table('warehouses')->where('code', $newCode)->where('id', '!=', $id)->exists()) {
+                Http::fail(400, "Mã kho '$newCode' đã tồn tại");
+            }
+            $update = array_filter(array_intersect_key($data, $set), fn ($v) => $v !== null);
+            if (isset($update['managers'])) {
+                $update['managers'] = Legacy::toJson($update['managers']);
+            }
+            DB::table('warehouses')->where('id', $id)->update($update + ['updated_at' => Legacy::now()]);
+            if ($newCode !== null && $newCode !== '' && $newCode !== $w->code) {
+                DB::table('stock_in_records')->where('warehouse_code', $w->code)->update(['warehouse_code' => $newCode]);
+                DB::table('stock_out_records')->where('warehouse_code', $w->code)->update(['warehouse_code' => $newCode]);
+                DB::table('stock_transactions')->where('warehouse_code', $w->code)->update(['warehouse_code' => $newCode]);
+            }
 
-        return Http::json(S::warehouse(DB::table('warehouses')->find($id)));
+            return DB::table('warehouses')->find($id);
+        });
+
+        return Http::json(S::warehouse($updated));
     }
 
-    /** Approved security change: requires the caller's real passkey in X-Passkey. */
+    /** Requires admin role and caller's real passkey in X-Passkey. */
     public function deleteWarehouse(Request $r, string $warehouseId)
     {
-        Auth::passkey($r, allowQuery: false);
+        Auth::passkey($r, 'admin');
         $id = Http::pathInt($warehouseId, 'warehouse_id');
-        $w = DB::table('warehouses')->find($id);
-        if (! $w) {
-            Http::fail(404, 'Không tìm thấy kho');
-        }
-        DB::transaction(function () use ($w, $id) {
+        DB::transaction(function () use ($id) {
+            $w = DB::table('warehouses')->find($id);
+            if (! $w) {
+                Http::fail(404, 'Không tìm thấy kho');
+            }
+            $inUse = DB::table('stock_in_records')->where('warehouse_code', $w->code)->exists()
+                || DB::table('stock_out_records')->where('warehouse_code', $w->code)->exists()
+                || DB::table('stock_transactions')->where('warehouse_code', $w->code)->exists();
+            if ($inUse) {
+                Http::fail(409, "Không thể xóa kho '{$w->code}' vì vẫn còn phiếu hoặc giao dịch liên quan");
+            }
             DB::table('warehouses')->where('id', $id)->delete();
             if ($w->is_active) {
                 $first = DB::table('warehouses')->orderBy('id')->first();
@@ -333,7 +386,7 @@ class StockController
 
     public function setActiveWarehouse(Request $r, string $warehouseId)
     {
-        Auth::user($r);
+        Auth::requireRole($r, 'manager');
         $id = Http::pathInt($warehouseId, 'warehouse_id');
         if (! DB::table('warehouses')->where('id', $id)->exists()) {
             Http::fail(404, 'Không tìm thấy kho');
@@ -346,8 +399,9 @@ class StockController
         return Http::json(['message' => 'Đã đổi kho active', 'warehouse_id' => $id]);
     }
 
-    public function warehouseInventory(string $warehouseId)
+    public function warehouseInventory(Request $r, string $warehouseId)
     {
+        Auth::user($r);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
         $w = DB::table('warehouses')->find($id);
         if (! $w) {
@@ -360,26 +414,37 @@ class StockController
             'damaged' => 0, 'missing' => 0, 'min_stock' => $min, 'status' => 'normal',
         ];
         $inLines = [];
-        foreach (DB::table('stock_in_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get(['items']) as $rec) {
+        foreach (DB::table('stock_in_records')
+            ->where('warehouse_code', $w->code)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->get(['items']) as $rec) {
             array_push($inLines, ...(Legacy::json($rec->items) ?: []));
         }
-        // one query for every item's min_stock instead of one per item
-        $ids = array_values(array_unique(array_map(fn ($it) => (int) $it['item_id'], $inLines)));
+        $outLines = [];
+        foreach (DB::table('stock_out_records')
+            ->where('warehouse_code', $w->code)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->get(['items']) as $rec) {
+            array_push($outLines, ...(Legacy::json($rec->items) ?: []));
+        }
+        // One query for every item's min_stock across both stock-in and stock-out lines.
+        $ids = array_values(array_unique(array_map(fn ($it) => (int) $it['item_id'], array_merge($inLines, $outLines))));
         $minStock = $ids ? DB::table('items')->whereIn('id', $ids)->pluck('min_stock', 'id')->all() : [];
         foreach ($inLines as $it) {
             $key = (string) $it['item_id'];
             if (! isset($stats[$key])) {
-                $id = (int) $key;
-                $stats[$key] = $blank($it, array_key_exists($id, $minStock) ? (int) $minStock[$id] : 10);
+                $itemId = (int) $key;
+                $stats[$key] = $blank($it, (int) (($minStock[$itemId] ?? null) ?: 10));
             }
             $stats[$key]['total_in'] += (int) $it['quantity'];
         }
-        foreach (DB::table('stock_out_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get(['items']) as $rec) {
-            foreach (Legacy::json($rec->items) ?: [] as $it) {
-                $key = (string) $it['item_id'];
-                $stats[$key] ??= $blank($it, 10);
-                $stats[$key]['total_out'] += (int) $it['quantity'];
+        foreach ($outLines as $it) {
+            $key = (string) $it['item_id'];
+            if (! isset($stats[$key])) {
+                $itemId = (int) $key;
+                $stats[$key] = $blank($it, (int) (($minStock[$itemId] ?? null) ?: 10));
             }
+            $stats[$key]['total_out'] += (int) $it['quantity'];
         }
         $c = ['in' => 0, 'low' => 0, 'out' => 0, 'missing' => 0, 'qty' => 0, 'total_missing' => 0];
         foreach ($stats as &$s) {
@@ -404,7 +469,7 @@ class StockController
         unset($s);
 
         return Http::json([
-            'warehouse_id' => $id,
+            'warehouse_id' => (int) $w->id,
             'warehouse_code' => $w->code,
             'warehouse_name' => $w->name,
             'total_items' => count($stats),
@@ -422,8 +487,9 @@ class StockController
 
     // ---------------- REPORTS ----------------
 
-    public function inventoryByCategory()
+    public function inventoryByCategory(Request $r)
     {
+        Auth::user($r);
         $colors = ['#00BCD4', '#4CAF50', '#FF9800', '#9C27B0', '#F44336', '#2196F3', '#FFC107', '#795548', '#607D8B', '#E91E63'];
         $stats = [];
         foreach (DB::table('items')->get() as $i) {
@@ -440,11 +506,14 @@ class StockController
         return Http::json($out);
     }
 
-    public function monthlyTrendReport()
+    public function monthlyTrendReport(Request $r)
     {
+        Auth::user($r);
         $data = [];
         foreach (['stock_in_records' => 'import', 'stock_out_records' => 'export'] as $table => $key) {
-            foreach (DB::table($table)->get() as $rec) {
+            foreach (DB::table($table)
+                ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+                ->get() as $rec) {
                 $dt = Legacy::fromIso((string) $rec->date);
                 if (! $dt) {
                     continue;
@@ -465,18 +534,31 @@ class StockController
         return Http::json(array_slice($out, -12));
     }
 
-    public function lowStockItems()
+    public function lowStockItems(Request $r)
     {
+        Auth::user($r);
         $out = [];
         foreach (DB::table('items')->get() as $i) {
             $qty = (int) ($i->quantity ?: 0);
             $min = (int) ($i->min_stock ?: 10);
             if ($qty < $min) {
-                $out[] = ['name' => $i->name, 'stock' => $qty, 'min' => $min, 'status' => $qty == 0 ? 'danger' : 'warning'];
+                $out[] = ['name' => $i->name, 'stock' => $qty, 'min' => $min, 'status' => $qty <= 0 ? 'danger' : 'warning'];
             }
         }
-        usort($out, fn ($a, $b) => [$a['status'] === 'danger', $a['stock']] <=> [$b['status'] === 'danger', $b['stock']]);
+        usort($out, fn ($a, $b) => [$a['status'] !== 'danger', $a['stock']] <=> [$b['status'] !== 'danger', $b['stock']]);
 
         return Http::json($out);
+    }
+
+    public function profitAnalysis(Request $r)
+    {
+        Auth::user($r);
+        $q = Validate::query($r, [
+            'warehouse_code' => ['?str', 'default' => null],
+            'date_from' => ['?str', 'default' => null],
+            'date_to' => ['?str', 'default' => null],
+        ]);
+
+        return Http::json(InventoryService::profitAnalysis($q['warehouse_code'], $q['date_from'], $q['date_to']));
     }
 }

@@ -11,12 +11,13 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 
 interface DatePickerProps {
-  value: string; // Format: YYYY-MM-DD
+  value: string; // Format: YYYY-MM-DD (also safely accepts ISO datetime strings)
   onChange: (date: string) => void;
   placeholder?: string;
   className?: string;
   disabled?: boolean;
   minDate?: string; // Format: YYYY-MM-DD - Ngày tối thiểu có thể chọn
+  allowFuture?: boolean; // Cho phép chọn ngày tương lai (VD: hạn sử dụng)
 }
 
 const DAYS_OF_WEEK = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
@@ -218,6 +219,7 @@ export default function DatePicker({
   className = '',
   disabled = false,
   minDate = '',
+  allowFuture = false,
 }: DatePickerProps) {
   const [isOpen, setIsOpen] = useState(false);
   // pickerMode: 'calendar' | 'year' | 'month'
@@ -236,11 +238,17 @@ export default function DatePicker({
     };
   }, []);
 
-  // Parse value hoặc dùng ngày hiện tại
+  // Parse value hoặc dùng ngày hiện tại (cắt phòng thủ .slice(0, 10) với chuỗi ISO datetime)
   const parseDate = useCallback((dateStr: string) => {
     if (dateStr) {
-      const [year, month, day] = dateStr.split('-').map(Number);
-      return { year, month: month - 1, day };
+      const dateOnly = dateStr.slice(0, 10);
+      const parts = dateOnly.split('-').map(Number);
+      if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
+        const [year, month, day] = parts;
+        if (year >= 1900 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+          return { year, month: month - 1, day };
+        }
+      }
     }
     return { year: currentYear, month: currentMonth, day: currentDay };
   }, [currentYear, currentMonth, currentDay]);
@@ -259,7 +267,10 @@ export default function DatePicker({
   // Format ngày hiển thị
   const formatDisplayDate = (dateStr: string) => {
     if (!dateStr) return '';
-    const [year, month, day] = dateStr.split('-');
+    const dateOnly = dateStr.slice(0, 10);
+    const parts = dateOnly.split('-');
+    if (parts.length !== 3) return dateStr;
+    const [year, month, day] = parts;
     return `${day}/${month}/${year}`;
   };
 
@@ -308,12 +319,14 @@ export default function DatePicker({
     }
   };
 
+  const maxYear = allowFuture ? currentYear + 20 : currentYear;
+
   const handleNextMonth = () => {
-    // Không cho chọn qua tháng hiện tại của năm hiện tại
-    if (viewYear === currentYear && viewMonth >= currentMonth) return;
+    if (!allowFuture && viewYear === currentYear && viewMonth >= currentMonth) return;
+    if (viewYear >= maxYear && viewMonth === 11) return;
     
     if (viewMonth === 11) {
-      if (viewYear < currentYear) {
+      if (viewYear < maxYear) {
         setViewMonth(0);
         setViewYear(viewYear + 1);
       }
@@ -344,8 +357,8 @@ export default function DatePicker({
     setViewYear(tempYear);
     setTempMonth(viewMonth);
     
-    // Nếu năm mới là năm hiện tại và tháng view > tháng hiện tại → reset
-    if (tempYear === currentYear && viewMonth > currentMonth) {
+    // Nếu không cho phép tương lai và năm mới là năm hiện tại và tháng view > tháng hiện tại → reset
+    if (!allowFuture && tempYear === currentYear && viewMonth > currentMonth) {
       setTempMonth(currentMonth);
       setViewMonth(currentMonth);
     }
@@ -369,7 +382,7 @@ export default function DatePicker({
   const handleMonthConfirm = () => {
     // Validate
     let finalMonth = tempMonth;
-    if (tempYear === currentYear && finalMonth > currentMonth) {
+    if (!allowFuture && tempYear === currentYear && finalMonth > currentMonth) {
       finalMonth = currentMonth;
     }
     
@@ -385,24 +398,27 @@ export default function DatePicker({
 
   // ========== Generate items cho pickers ==========
   const yearItems = useMemo(() => {
-    return Array.from({ length: 50 }, (_, i) => {
-      const year = currentYear - 49 + i;
+    const startYear = currentYear - 49;
+    const endYear = allowFuture ? currentYear + 20 : currentYear;
+    const total = endYear - startYear + 1;
+    return Array.from({ length: total }, (_, i) => {
+      const year = startYear + i;
       return { 
         value: year, 
         label: String(year),
-        disabled: year > currentYear 
+        disabled: !allowFuture && year > currentYear 
       };
     });
-  }, [currentYear]);
+  }, [currentYear, allowFuture]);
 
   const monthItems = useMemo(() => {
     const targetYear = pickerMode === 'month' ? tempYear : viewYear;
     return MONTHS.map((label, idx) => ({
       value: idx,
       label,
-      disabled: targetYear === currentYear && idx > currentMonth
+      disabled: !allowFuture && targetYear === currentYear && idx > currentMonth
     }));
-  }, [tempYear, viewYear, pickerMode, currentYear, currentMonth]);
+  }, [tempYear, viewYear, pickerMode, currentYear, currentMonth, allowFuture]);
 
   // ========== Calendar grid ==========
   const daysInMonth = getDaysInMonth(viewYear, viewMonth);
@@ -418,7 +434,7 @@ export default function DatePicker({
 
   const isSelected = (day: number) => {
     if (!value) return false;
-    const [y, m, d] = value.split('-').map(Number);
+    const [y, m, d] = value.slice(0, 10).split('-').map(Number);
     return y === viewYear && m === viewMonth + 1 && d === day;
   };
 
@@ -437,7 +453,7 @@ export default function DatePicker({
   // Kiểm tra ngày có nhỏ hơn minDate không
   const isBeforeMinDate = (day: number) => {
     if (!minDate) return false;
-    const [minYear, minMonth, minDay] = minDate.split('-').map(Number);
+    const [minYear, minMonth, minDay] = minDate.slice(0, 10).split('-').map(Number);
     
     if (viewYear < minYear) return true;
     if (viewYear === minYear && viewMonth < minMonth - 1) return true;
@@ -445,13 +461,15 @@ export default function DatePicker({
     return false;
   };
 
-  // Kiểm tra ngày có bị disabled không (tương lai hoặc trước minDate)
+  // Kiểm tra ngày có bị disabled không (tương lai khi !allowFuture hoặc trước minDate)
   const isDateDisabled = (day: number) => {
-    return isFutureDate(day) || isBeforeMinDate(day);
+    return (!allowFuture && isFutureDate(day)) || isBeforeMinDate(day);
   };
 
-  // Disable nút next nếu đang ở tháng hiện tại
-  const isNextDisabled = viewYear === currentYear && viewMonth >= currentMonth;
+  // Disable nút next nếu đang ở tháng tối đa
+  const isNextDisabled = allowFuture
+    ? viewYear >= maxYear && viewMonth === 11
+    : viewYear === currentYear && viewMonth >= currentMonth;
 
   // Tính toán vị trí dropdown để không bị tràn
   const [dropdownPosition, setDropdownPosition] = useState<'left' | 'right'>('left');

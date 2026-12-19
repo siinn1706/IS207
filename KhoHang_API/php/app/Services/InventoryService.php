@@ -18,21 +18,38 @@ class InventoryService
 
     public static function nextId(string $table, string $kind, string $warehouseCode, string $date): string
     {
+        if (! in_array($table, ['stock_in_records', 'stock_out_records'], true)) {
+            throw new \InvalidArgumentException("Unsupported voucher table: $table");
+        }
         $dt = Legacy::fromIso($date) ?? new \DateTimeImmutable('now');
         $prefix = "{$warehouseCode}_{$kind}_".$dt->format('my').'_';
-        $max = DB::table($table)->where('id', 'like', $prefix.'%')->orderByDesc('id')->value('id');
-        $next = 1;
-        if ($max !== null) {
-            $rest = str_replace($prefix, '', $max);
-            if (preg_match('/^\s*[+-]?\d+\s*$/', $rest)) {
-                $next = (int) trim($rest) + 1;
-            }
-        }
+        $prefixLen = mb_strlen($prefix, 'UTF-8');
+        $upper = substr($prefix, 0, -1).chr(ord(substr($prefix, -1)) + 1);
+        $startPos = $prefixLen + 1;
+
+        $row = DB::selectOne(
+            "SELECT MAX(CAST(substr(id, ?) AS INTEGER)) AS max_seq
+             FROM $table
+             WHERE id >= ? AND id < ? AND length(id) > ? AND substr(id, ?) NOT GLOB '*[^0-9]*'",
+            [$startPos, $prefix, $upper, $prefixLen, $startPos]
+        );
+        $next = ($row && $row->max_seq !== null) ? ((int) $row->max_seq + 1) : 1;
 
         return $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
     }
 
-    /** Retry wrapper of main.create_stock_in / create_stock_out (IntegrityError/OperationalError). */
+    private static function isRetryableIdError(QueryException $e): bool
+    {
+        $msg = strtolower($e->getMessage());
+
+        return str_contains($msg, 'unique constraint failed')
+            || str_contains($msg, 'primary key')
+            || str_contains($msg, 'database is locked')
+            || str_contains($msg, 'database table is locked')
+            || str_contains($msg, 'busy');
+    }
+
+    /** Retry wrapper of main.create_stock_in / create_stock_out (SQLite lock/PK contention only). */
     public static function withIdRetry(callable $attempt, string $label): mixed
     {
         $max = 5;
@@ -40,6 +57,9 @@ class InventoryService
             try {
                 return $attempt();
             } catch (QueryException $e) {
+                if (! self::isRetryableIdError($e)) {
+                    throw $e;
+                }
                 if ($i === $max - 1) {
                     Http::fail(409, "Không thể tạo $label sau $max lần thử. Vui lòng thử lại.");
                 }
@@ -96,6 +116,70 @@ class InventoryService
         ];
     }
 
+    public static function ensureWarehouseExists(string $warehouseCode): void
+    {
+        if ($warehouseCode === '' || ! DB::table('warehouses')->where('code', $warehouseCode)->exists()) {
+            Http::fail(400, "Không tìm thấy kho '$warehouseCode'");
+        }
+    }
+
+    private static function sumLayerQty(array $layers): int
+    {
+        $sum = 0;
+        foreach ($layers as $layer) {
+            $sum += (int) ($layer['qty'] ?? 0);
+        }
+
+        return $sum;
+    }
+
+    private static function otherWarehousesRemaining(int $itemId, string $excludeWarehouse, array &$linesByWarehouse): int
+    {
+        $codes = DB::table('stock_in_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->where('warehouse_code', '!=', $excludeWarehouse)
+            ->distinct()
+            ->pluck('warehouse_code')
+            ->all();
+        $sum = 0;
+        foreach ($codes as $code) {
+            $codeStr = (string) $code;
+            if (! array_key_exists($codeStr, $linesByWarehouse)) {
+                $linesByWarehouse[$codeStr] = self::fifoLines($codeStr);
+            }
+            $sum += self::sumLayerQty(self::fifoLayers($itemId, $codeStr, $linesByWarehouse[$codeStr]));
+        }
+
+        return $sum;
+    }
+
+    /**
+     * Leak-free per-warehouse available quantity compatible with unallocated opening stock:
+     * R_w = sum remainingQty(fifoLayers(itemId, w))
+     * U   = max(0, Q_global - sum_{w'} R_{w'})
+     * A_w = min(R_w + U, Q_global)
+     */
+    public static function availableStockInWarehouse(
+        int $itemId,
+        string $warehouseCode,
+        ?int $qGlobal = null,
+        ?array $currentLayers = null,
+        array &$linesByWarehouse = []
+    ): int {
+        $qGlobal ??= (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
+        if ($currentLayers === null) {
+            if (! array_key_exists($warehouseCode, $linesByWarehouse)) {
+                $linesByWarehouse[$warehouseCode] = self::fifoLines($warehouseCode);
+            }
+            $currentLayers = self::fifoLayers($itemId, $warehouseCode, $linesByWarehouse[$warehouseCode]);
+        }
+        $rW = self::sumLayerQty($currentLayers);
+        $rOther = self::otherWarehousesRemaining($itemId, $warehouseCode, $linesByWarehouse);
+        $u = max(0, $qGlobal - ($rW + $rOther));
+
+        return min($rW + $u, max(0, $qGlobal));
+    }
+
     /** @return array{0: float, 1: ?string} */
     public static function validateSellPrice(object $item, ?float $requested): array
     {
@@ -106,11 +190,15 @@ class InventoryService
 
             return [$dbPrice, "[SECURITY] Price override: Client provided $shown, using database price ".Legacy::f2($dbPrice)." for '$name'"];
         }
-        if ($dbPrice > 0) {
-            $diff = abs($requested - $dbPrice) / $dbPrice * 100;
-            if ($diff <= 5) {
-                return [$requested, null];
-            }
+        if ($dbPrice <= 0) {
+            return [$requested,
+                "[AUDIT] Price set for '$name': "
+                .'Client requested '.Legacy::f2($requested).' (database price is 0.00). '
+                .'Using requested price.'];
+        }
+        $diff = abs($requested - $dbPrice) / $dbPrice * 100;
+        if ($diff <= 5) {
+            return [$requested, null];
         }
         if ($requested < $dbPrice * 0.95) {
             return [$dbPrice,
@@ -151,27 +239,60 @@ class InventoryService
         $lines ??= self::fifoLines($warehouseCode);
         $events = $lines[(string) $itemId] ?? [];
 
+        // Pass 1: load every non-cancelled stock-in layer, then deduct all explicit 'fifo'
+        // allocations regardless of created_at clock skew between stock-in and stock-out rows.
         $layers = [];
-        foreach ($events as [, $kind, $id, $line, $qty, $it]) {
+        foreach ($events as [$createdAt, $kind, $id, $line, $qty, $it]) {
             if ($kind === 0) {
-                $layers["$id#$line"] = ['qty' => $qty, 'price' => (float) ($it['price'] ?? 0)];
-            } elseif (is_array($it['fifo'] ?? null)) {
+                $layers["$id#$line"] = [
+                    'qty' => $qty,
+                    'price' => (float) ($it['price'] ?? 0),
+                    'created_at' => $createdAt,
+                ];
+            }
+        }
+        foreach ($events as [, $kind, , , , $it]) {
+            if ($kind === 1 && is_array($it['fifo'] ?? null)) {
                 foreach ($it['fifo'] as $part) {
                     $key = $part['layer'] ?? null;
                     if ($key !== null && isset($layers[$key])) {
                         $layers[$key]['qty'] = max(0, $layers[$key]['qty'] - (int) ($part['qty'] ?? 0));
                     }
                 }
-            } else {
-                self::fifoIssue($layers, $qty, 0.0);
             }
         }
 
-        return array_filter($layers, fn ($l) => $l['qty'] > 0);
+        // Pass 2: replay legacy stock-outs without stored 'fifo' allocations chronologically
+        // against remaining layers that already existed at or before the stock-out timestamp.
+        foreach ($events as [$outCreatedAt, $kind, , , $qty, $it]) {
+            if ($kind === 1 && ! is_array($it['fifo'] ?? null)) {
+                $remaining = $qty;
+                foreach ($layers as $key => $layer) {
+                    if ($remaining <= 0) {
+                        break;
+                    }
+                    if ($layer['created_at'] > $outCreatedAt || $layer['qty'] <= 0) {
+                        continue;
+                    }
+                    $take = min($layer['qty'], $remaining);
+                    $layers[$key]['qty'] -= $take;
+                    $remaining -= $take;
+                }
+            }
+        }
+
+        $out = [];
+        foreach ($layers as $key => $layer) {
+            if ($layer['qty'] > 0) {
+                $out[$key] = ['qty' => $layer['qty'], 'price' => $layer['price']];
+            }
+        }
+
+        return $out;
     }
 
     /**
-     * Voucher lines of completed vouchers in a warehouse, grouped by item id, in creation
+     * Voucher lines of non-cancelled vouchers in a warehouse, grouped by item id, in creation
      * order (on a tie a stock-in comes before a stock-out). Each line:
      * [created_at, kind (0 = in, 1 = out), voucher id, line index, quantity, line].
      * Read once per stock-out voucher and shared by all of its lines.
@@ -180,8 +301,10 @@ class InventoryService
     {
         $events = [];
         foreach (['stock_in_records' => 0, 'stock_out_records' => 1] as $table => $kind) {
-            $records = DB::table($table)->where('warehouse_code', $warehouseCode)
-                ->where('status', 'completed')->get(['id', 'created_at', 'items']);
+            $records = DB::table($table)
+                ->where('warehouse_code', $warehouseCode)
+                ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+                ->get(['id', 'created_at', 'items']);
             foreach ($records as $record) {
                 foreach (Legacy::json($record->items) ?: [] as $line => $it) {
                     $qty = (int) ($it['quantity'] ?? 0);
@@ -234,10 +357,12 @@ class InventoryService
 
     // ---------- create ----------
 
-    public static function createStockIn(array $data, string $recordId, array $user): object
+    public static function createStockIn(array $data, array $user): object
     {
         $now = Legacy::now();
-        $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
+        $record = DB::transaction(function () use ($data, $user, $now) {
+            self::ensureWarehouseExists($data['warehouse_code']);
+            $recordId = self::nextId('stock_in_records', 'PN', $data['warehouse_code'], $data['date']);
             $payload = [];
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
@@ -275,40 +400,48 @@ class InventoryService
 
             return DB::table('stock_in_records')->find($recordId);
         });
-        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_in', 'record_id' => $recordId]);
+        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_in', 'record_id' => $record->id]);
 
         return $record;
     }
 
-    public static function createStockOut(array $data, string $recordId, array $user): object
+    public static function createStockOut(array $data, array $user): object
     {
         $now = Legacy::now();
-        $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
+        $record = DB::transaction(function () use ($data, $user, $now) {
+            self::ensureWarehouseExists($data['warehouse_code']);
+            $recordId = self::nextId('stock_out_records', 'PX', $data['warehouse_code'], $data['date']);
             $payload = [];
             $audit = [];
-            $lines = null; // voucher lines of this warehouse, read once for the whole voucher
-            $layers = []; // FIFO layers per item, shared by the lines of this voucher
+            $linesByWarehouse = []; // cached voucher lines per warehouse for this tx
+            $layers = []; // FIFO layers per item in target warehouse, shared by the lines of this voucher
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
-                $available = (int) ($item->quantity ?: 0);
+                $itemId = (int) $item->id;
+                $qGlobal = (int) ($item->quantity ?: 0);
+                if (! array_key_exists($data['warehouse_code'], $linesByWarehouse)) {
+                    $linesByWarehouse[$data['warehouse_code']] = self::fifoLines($data['warehouse_code']);
+                }
+                if (! array_key_exists($itemId, $layers)) {
+                    $layers[$itemId] = self::fifoLayers($itemId, $data['warehouse_code'], $linesByWarehouse[$data['warehouse_code']]);
+                }
+                $available = self::availableStockInWarehouse($itemId, $data['warehouse_code'], $qGlobal, $layers[$itemId], $linesByWarehouse);
                 if (! ($available >= $it['quantity'])) {
                     Http::fail(400, "Không đủ tồn kho cho hàng hoá {$item->name} (có $available, cần {$it['quantity']})");
                 }
-                DB::table('items')->where('id', $item->id)->update([
-                    'quantity' => $available - $it['quantity'], 'updated_at' => $now,
+                DB::table('items')->where('id', $itemId)->update([
+                    'quantity' => $qGlobal - $it['quantity'], 'updated_at' => $now,
                 ]);
                 [$price, $note] = self::validateSellPrice($item, $it['sell_price']);
                 if ($note) {
                     $audit[] = $note;
                 }
-                $lines ??= self::fifoLines($data['warehouse_code']);
-                $layers[$item->id] ??= self::fifoLayers((int) $item->id, $data['warehouse_code'], $lines);
-                [$fifo, $allocation] = self::fifoIssue($layers[$item->id], $it['quantity'], (float) ($item->price ?: 0));
+                [$fifo, $allocation] = self::fifoIssue($layers[$itemId], $it['quantity'], (float) ($item->price ?: 0));
                 $avg = $it['quantity'] > 0 ? $fifo / $it['quantity'] : 0;
                 // 'fifo' is stored only (Serializers::stockOut does not return it)
                 $payload[] = self::payload($item, $it['quantity'], $it['unit'], $price, $avg) + ['fifo' => $allocation];
                 DB::table('stock_transactions')->insert([
-                    'type' => 'out', 'item_id' => $item->id, 'quantity' => $it['quantity'], 'note' => $data['note'] ?: '',
+                    'type' => 'out', 'item_id' => $itemId, 'quantity' => $it['quantity'], 'note' => $data['note'] ?: '',
                     'timestamp' => $now, 'warehouse_code' => $data['warehouse_code'], 'voucher_id' => $recordId,
                     'actor_user_id' => $user['id'],
                 ]);
@@ -345,7 +478,7 @@ class InventoryService
 
             return DB::table('stock_out_records')->find($recordId);
         });
-        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_out', 'record_id' => $recordId]);
+        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_out', 'record_id' => $record->id]);
 
         return $record;
     }
@@ -359,96 +492,403 @@ class InventoryService
         return trim(trim((string) ($record->note ?: ''))."\n".$entry);
     }
 
-    public static function cancelStockIn(object $record, ?string $actor): object
+    public static function cancelStockIn(string $recordId, ?string $actor): object
     {
-        if ((string) ($record->status ?? '') === 'cancelled') {
-            return $record;
-        }
         $nowDt = Legacy::nowDt();
         $now = Legacy::toDb($nowDt);
         $count = 0;
-        $result = DB::transaction(function () use ($record, $actor, $nowDt, $now, &$count) {
-            $removals = [];
-            foreach (self::sortItems(Legacy::json($record->items) ?: []) as $it) {
+        $didCancel = false;
+        $result = DB::transaction(function () use ($recordId, $actor, $nowDt, $now, &$count, &$didCancel) {
+            $record = DB::table('stock_in_records')->find($recordId);
+            if (! $record) {
+                Http::fail(404, 'Không tìm thấy phiếu nhập kho');
+            }
+            if ((string) ($record->status ?? '') === 'cancelled') {
+                return $record;
+            }
+
+            $rawItems = Legacy::json($record->items) ?: [];
+            $whCode = (string) $record->warehouse_code;
+            $linesByWarehouse = [$whCode => self::fifoLines($whCode)];
+            $layersCache = [];
+
+            // Check FIFO consumption using raw JSON line indices BEFORE sorting/dedup.
+            $aggregated = [];
+            foreach ($rawItems as $rawIdx => $it) {
                 $qty = (int) ($it['quantity'] ?? 0);
-                $name = $it['item_name'] ?? 'Unknown';
-                $item = self::resolveItem($it['item_id'] ?? null, $it['item_code'] ?? null);
-                $available = (int) ($item->quantity ?: 0);
-                if (! ($available >= $qty)) {
-                    Http::fail(400, "Không đủ tồn kho để hủy phiếu nhập {$record->id} cho hàng '$name': "
-                        ."hiện có $available, cần trừ $qty. Tồn kho có thể đã bị thay đổi bởi phiếu khác.");
+                if ($qty <= 0) {
+                    continue;
                 }
-                $removals[] = [$item->id, $qty, (float) ($it['price'] ?? 0)];
+                $name = (string) ($it['item_name'] ?? 'Unknown');
+                $item = self::resolveItem($it['item_id'] ?? null, $it['item_code'] ?? null);
+                $itemId = (int) $item->id;
+
+                if (! array_key_exists($itemId, $layersCache)) {
+                    $layersCache[$itemId] = self::fifoLayers($itemId, $whCode, $linesByWarehouse[$whCode]);
+                }
+                $layerKey = "{$record->id}#$rawIdx";
+                $remaining = (int) ($layersCache[$itemId][$layerKey]['qty'] ?? 0);
+                if ($remaining < $qty) {
+                    Http::fail(409, "Không thể hủy phiếu nhập {$record->id}: lô hàng '$name' đã được tiêu thụ FIFO (còn $remaining/$qty)");
+                }
+
+                if (! isset($aggregated[$itemId])) {
+                    $aggregated[$itemId] = ['item' => $item, 'name' => $name, 'total_qty' => 0, 'lines' => []];
+                }
+                $aggregated[$itemId]['total_qty'] += $qty;
+                $aggregated[$itemId]['lines'][] = [$qty, (float) ($it['price'] ?? 0)];
             }
-            foreach ($removals as [$itemId, $qty, $price]) {
-                $current = (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
-                DB::table('items')->where('id', $itemId)->update(['quantity' => $current - $qty, 'updated_at' => $now]);
-                DB::table('stock_transactions')->insert([
-                    'type' => 'out', 'item_id' => $itemId, 'quantity' => $qty,
-                    'note' => "Cancel stock-in {$record->id} | Original cost: ".Legacy::f2($price)."/unit × $qty = ".Legacy::f2($price * $qty),
-                    'timestamp' => $now, 'warehouse_code' => $record->warehouse_code, 'voucher_id' => $record->id,
-                    'actor_user_id' => $actor,
+
+            ksort($aggregated, SORT_NUMERIC);
+            foreach ($aggregated as $itemId => $entry) {
+                $qGlobal = (int) ($entry['item']->quantity ?: 0);
+                $available = self::availableStockInWarehouse($itemId, $whCode, $qGlobal, $layersCache[$itemId] ?? null, $linesByWarehouse);
+                if ($available < $entry['total_qty']) {
+                    Http::fail(400, "Không đủ tồn kho để hủy phiếu nhập {$record->id} cho hàng '{$entry['name']}': "
+                        ."hiện có $available, cần trừ {$entry['total_qty']}. Tồn kho có thể đã bị thay đổi bởi phiếu khác.");
+                }
+            }
+
+            // Acquire atomic cancel lock before mutating inventory or ledger rows.
+            $affected = DB::table('stock_in_records')
+                ->where('id', $record->id)
+                ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+                ->update([
+                    'status' => 'cancelled',
+                    'note' => self::cancelNote($record, $actor, $nowDt),
                 ]);
+            if ($affected !== 1) {
+                return DB::table('stock_in_records')->find($record->id);
             }
-            $count = count($removals);
-            DB::table('stock_in_records')->where('id', $record->id)->update([
-                'status' => 'cancelled', 'note' => self::cancelNote($record, $actor, $nowDt),
-            ]);
+
+            $txCount = 0;
+            foreach ($aggregated as $itemId => $entry) {
+                $current = (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
+                DB::table('items')->where('id', $itemId)->update([
+                    'quantity' => $current - $entry['total_qty'],
+                    'updated_at' => $now,
+                ]);
+                foreach ($entry['lines'] as [$qty, $price]) {
+                    DB::table('stock_transactions')->insert([
+                        'type' => 'out', 'item_id' => $itemId, 'quantity' => $qty,
+                        'note' => "Cancel stock-in {$record->id} | Original cost: ".Legacy::f2($price)."/unit × $qty = ".Legacy::f2($price * $qty),
+                        'timestamp' => $now, 'warehouse_code' => $record->warehouse_code, 'voucher_id' => $record->id,
+                        'actor_user_id' => $actor,
+                    ]);
+                    $txCount++;
+                }
+            }
+            $count = $txCount;
+            $didCancel = true;
 
             return DB::table('stock_in_records')->find($record->id);
         });
-        Realtime::broadcastSystemEvent('inventory:updated', [
-            'type' => 'cancel_stock_in', 'record_id' => $record->id, 'total_items_removed' => $count,
-        ]);
+        if ($didCancel) {
+            Realtime::broadcastSystemEvent('inventory:updated', [
+                'type' => 'cancel_stock_in', 'record_id' => $recordId, 'total_items_removed' => $count,
+            ]);
+        }
 
         return $result;
     }
 
-    public static function cancelStockOut(object $record, ?string $actor): object
+    public static function cancelStockOut(string $recordId, ?string $actor): object
     {
-        if ((string) ($record->status ?? '') === 'cancelled') {
-            return $record;
-        }
         $nowDt = Legacy::nowDt();
         $now = Legacy::toDb($nowDt);
         $count = 0;
-        $result = DB::transaction(function () use ($record, $actor, $nowDt, $now, &$count) {
-            $restock = [];
+        $didCancel = false;
+        $result = DB::transaction(function () use ($recordId, $actor, $nowDt, $now, &$count, &$didCancel) {
+            $record = DB::table('stock_out_records')->find($recordId);
+            if (! $record) {
+                Http::fail(404, 'Không tìm thấy phiếu xuất kho');
+            }
+            if ((string) ($record->status ?? '') === 'cancelled') {
+                return $record;
+            }
+
+            $aggregated = [];
             foreach (self::sortItems(Legacy::json($record->items) ?: []) as $it) {
                 $qty = (int) ($it['quantity'] ?? 0);
-                $cost = (float) ($it['cost'] ?? 0);
-                $name = $it['item_name'] ?? 'Unknown';
-                $item = self::resolveItem($it['item_id'] ?? null, $it['item_code'] ?? null);
-                $current = (int) ($item->quantity ?: 0);
-                $proposed = $current + $qty;
-                $max = 10000;
-                if ($proposed > $max) {
-                    Http::fail(400, "Dung lượng kho vượt giới hạn cho '$name': hiện có $current, "
-                        ."hoàn lại $qty → tổng $proposed (tối đa $max). Vui lòng liên hệ quản lý kho.");
+                if ($qty <= 0) {
+                    continue;
                 }
-                $restock[] = [$item->id, $qty, $cost];
+                $cost = (float) ($it['cost'] ?? 0);
+                $name = (string) ($it['item_name'] ?? 'Unknown');
+                $item = self::resolveItem($it['item_id'] ?? null, $it['item_code'] ?? null);
+                $itemId = (int) $item->id;
+                if (! isset($aggregated[$itemId])) {
+                    $aggregated[$itemId] = ['item' => $item, 'name' => $name, 'total_qty' => 0, 'lines' => []];
+                }
+                $aggregated[$itemId]['total_qty'] += $qty;
+                $aggregated[$itemId]['lines'][] = [$qty, $cost];
             }
-            foreach ($restock as [$itemId, $qty, $cost]) {
-                $current = (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
-                DB::table('items')->where('id', $itemId)->update(['quantity' => $current + $qty, 'updated_at' => $now]);
-                DB::table('stock_transactions')->insert([
-                    'type' => 'in', 'item_id' => $itemId, 'quantity' => $qty,
-                    'note' => "Restock from cancelled stock-out {$record->id} | Original COGS: ".Legacy::f2($cost)."/unit × $qty = ".Legacy::f2($cost * $qty),
-                    'timestamp' => $now, 'warehouse_code' => $record->warehouse_code, 'voucher_id' => $record->id,
-                    'actor_user_id' => $actor,
+
+            ksort($aggregated, SORT_NUMERIC);
+            $max = 10000;
+            foreach ($aggregated as $entry) {
+                $current = (int) ($entry['item']->quantity ?: 0);
+                $proposed = $current + $entry['total_qty'];
+                if ($proposed > $max) {
+                    Http::fail(400, "Dung lượng kho vượt giới hạn cho '{$entry['name']}': hiện có $current, "
+                        ."hoàn lại {$entry['total_qty']} → tổng $proposed (tối đa $max). Vui lòng liên hệ quản lý kho.");
+                }
+            }
+
+            // Acquire atomic cancel lock before restocking items or writing ledger rows.
+            $affected = DB::table('stock_out_records')
+                ->where('id', $record->id)
+                ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+                ->update([
+                    'status' => 'cancelled',
+                    'note' => self::cancelNote($record, $actor, $nowDt),
                 ]);
+            if ($affected !== 1) {
+                return DB::table('stock_out_records')->find($record->id);
             }
-            $count = count($restock);
-            DB::table('stock_out_records')->where('id', $record->id)->update([
-                'status' => 'cancelled', 'note' => self::cancelNote($record, $actor, $nowDt),
-            ]);
+
+            $txCount = 0;
+            foreach ($aggregated as $itemId => $entry) {
+                $current = (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
+                DB::table('items')->where('id', $itemId)->update([
+                    'quantity' => $current + $entry['total_qty'],
+                    'updated_at' => $now,
+                ]);
+                foreach ($entry['lines'] as [$qty, $cost]) {
+                    DB::table('stock_transactions')->insert([
+                        'type' => 'in', 'item_id' => $itemId, 'quantity' => $qty,
+                        'note' => "Restock from cancelled stock-out {$record->id} | Original COGS: ".Legacy::f2($cost)."/unit × $qty = ".Legacy::f2($cost * $qty),
+                        'timestamp' => $now, 'warehouse_code' => $record->warehouse_code, 'voucher_id' => $record->id,
+                        'actor_user_id' => $actor,
+                    ]);
+                    $txCount++;
+                }
+            }
+            $count = $txCount;
+            $didCancel = true;
 
             return DB::table('stock_out_records')->find($record->id);
         });
-        Realtime::broadcastSystemEvent('inventory:updated', [
-            'type' => 'cancel_stock_out', 'record_id' => $record->id, 'total_items_restored' => $count,
-        ]);
+        if ($didCancel) {
+            Realtime::broadcastSystemEvent('inventory:updated', [
+                'type' => 'cancel_stock_out', 'record_id' => $recordId, 'total_items_restored' => $count,
+            ]);
+        }
 
         return $result;
+    }
+
+    // ---------- FIFO profit & valuation report ----------
+
+    /**
+     * Compute FIFO revenue, COGS, gross profit, margin, and live FIFO inventory valuation
+     * across all warehouses (never filtering warehouses.is_active).
+     */
+    public static function profitAnalysis(?string $warehouseCode = null, ?string $dateFrom = null, ?string $dateTo = null): array
+    {
+        $whFilter = ($warehouseCode !== null && trim($warehouseCode) !== '') ? trim($warehouseCode) : null;
+
+        $salesQuery = DB::table('stock_out_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->where('purpose', 'Bán hàng');
+        if ($whFilter !== null) {
+            $salesQuery->where('warehouse_code', $whFilter);
+        }
+        if ($dateFrom !== null && $dateFrom !== '') {
+            $salesQuery->where('date', '>=', $dateFrom);
+        }
+        if ($dateTo !== null && $dateTo !== '') {
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
+                $dtTo = Legacy::fromIso($dateTo);
+                if ($dtTo) {
+                    $salesQuery->where('date', '<', $dtTo->modify('+1 day')->format('Y-m-d'));
+                } else {
+                    $salesQuery->where('date', '<=', $dateTo);
+                }
+            } else {
+                $salesQuery->where('date', '<=', $dateTo);
+            }
+        }
+
+        $warehousesQuery = DB::table('warehouses')->orderBy('id');
+        if ($whFilter !== null) {
+            $warehousesQuery->where('code', $whFilter);
+        }
+        $warehouses = $warehousesQuery->get(['code', 'name']);
+        $warehouseNames = [];
+        $byWarehouse = [];
+        foreach ($warehouses as $w) {
+            $code = (string) $w->code;
+            $warehouseNames[$code] = (string) $w->name;
+            $byWarehouse[$code] = [
+                'warehouse_code' => $code,
+                'warehouse_name' => (string) $w->name,
+                'revenue' => 0.0,
+                'cogs' => 0.0,
+                'profit' => 0.0,
+                'margin_percent' => 0.0,
+                'fifo_inventory_value' => 0.0,
+            ];
+        }
+
+        $totalRevenue = 0.0;
+        $totalCogs = 0.0;
+        $byItem = [];
+        $monthly = [];
+
+        foreach ($salesQuery->get(['warehouse_code', 'date', 'created_at', 'items']) as $rec) {
+            $wh = (string) $rec->warehouse_code;
+            if (! isset($byWarehouse[$wh])) {
+                $byWarehouse[$wh] = [
+                    'warehouse_code' => $wh,
+                    'warehouse_name' => $warehouseNames[$wh] ?? $wh,
+                    'revenue' => 0.0,
+                    'cogs' => 0.0,
+                    'profit' => 0.0,
+                    'margin_percent' => 0.0,
+                    'fifo_inventory_value' => 0.0,
+                ];
+            }
+            $dt = Legacy::fromIso((string) $rec->date) ?? Legacy::parse($rec->created_at);
+            $ym = $dt ? $dt->format('Y-m') : null;
+            if ($ym !== null && ! isset($monthly[$ym])) {
+                $monthly[$ym] = ['revenue' => 0.0, 'cogs' => 0.0, 'profit' => 0.0];
+            }
+
+            foreach (Legacy::json($rec->items) ?: [] as $it) {
+                $qty = (int) ($it['quantity'] ?? 0);
+                if ($qty <= 0) {
+                    continue;
+                }
+                $sellPrice = isset($it['sell_price'])
+                    ? (float) $it['sell_price']
+                    : (float) ($it['price'] ?? 0.0);
+                $unitCost = (float) ($it['cost'] ?? 0.0);
+                $rev = $qty * $sellPrice;
+                $cogs = $qty * $unitCost;
+                $profit = $rev - $cogs;
+
+                $totalRevenue += $rev;
+                $totalCogs += $cogs;
+
+                $byWarehouse[$wh]['revenue'] += $rev;
+                $byWarehouse[$wh]['cogs'] += $cogs;
+                $byWarehouse[$wh]['profit'] += $profit;
+
+                if ($ym !== null) {
+                    $monthly[$ym]['revenue'] += $rev;
+                    $monthly[$ym]['cogs'] += $cogs;
+                    $monthly[$ym]['profit'] += $profit;
+                }
+
+                $itemKey = (string) ($it['item_id'] ?? $it['item_code'] ?? '');
+                if (! isset($byItem[$itemKey])) {
+                    $byItem[$itemKey] = [
+                        'item_id' => (string) ($it['item_id'] ?? ''),
+                        'sku' => (string) ($it['item_code'] ?? ''),
+                        'name' => (string) ($it['item_name'] ?? ''),
+                        'unit' => (string) ($it['unit'] ?? ''),
+                        'quantity_sold' => 0,
+                        'revenue' => 0.0,
+                        'cogs' => 0.0,
+                        'profit' => 0.0,
+                        'margin_percent' => 0.0,
+                    ];
+                }
+                $byItem[$itemKey]['quantity_sold'] += $qty;
+                $byItem[$itemKey]['revenue'] += $rev;
+                $byItem[$itemKey]['cogs'] += $cogs;
+                $byItem[$itemKey]['profit'] += $profit;
+            }
+        }
+
+        // Compute remaining FIFO inventory valuation across every warehouse in scope.
+        $totalFifoValue = 0.0;
+        foreach (array_keys($byWarehouse) as $wh) {
+            $whLines = self::fifoLines($wh);
+            $whValue = 0.0;
+            foreach (array_keys($whLines) as $itemIdKey) {
+                if ($itemIdKey === '' || ! ctype_digit((string) $itemIdKey)) {
+                    continue;
+                }
+                $layers = self::fifoLayers((int) $itemIdKey, $wh, $whLines);
+                foreach ($layers as $layer) {
+                    $whValue += ((int) $layer['qty']) * ((float) $layer['price']);
+                }
+            }
+            $byWarehouse[$wh]['fifo_inventory_value'] = round($whValue, 2);
+            $totalFifoValue += $whValue;
+        }
+
+        $margin = static fn (float $profit, float $rev): float => $rev > 0.0 ? round(($profit / $rev) * 100.0, 2) : 0.0;
+
+        $itemRows = [];
+        foreach ($byItem as $row) {
+            $rev = round($row['revenue'], 2);
+            $cogs = round($row['cogs'], 2);
+            $profit = round($rev - $cogs, 2);
+            $itemRows[] = [
+                'item_id' => $row['item_id'],
+                'sku' => $row['sku'],
+                'name' => $row['name'],
+                'unit' => $row['unit'],
+                'quantity_sold' => (int) $row['quantity_sold'],
+                'revenue' => $rev,
+                'cogs' => $cogs,
+                'profit' => $profit,
+                'margin_percent' => $margin($profit, $rev),
+            ];
+        }
+        usort($itemRows, static fn ($a, $b) => [$b['profit'], $b['revenue'], $a['sku']] <=> [$a['profit'], $a['revenue'], $b['sku']]);
+
+        $warehouseRows = [];
+        foreach ($byWarehouse as $row) {
+            $rev = round($row['revenue'], 2);
+            $cogs = round($row['cogs'], 2);
+            $profit = round($rev - $cogs, 2);
+            $warehouseRows[] = [
+                'warehouse_code' => $row['warehouse_code'],
+                'warehouse_name' => $row['warehouse_name'],
+                'revenue' => $rev,
+                'cogs' => $cogs,
+                'profit' => $profit,
+                'margin_percent' => $margin($profit, $rev),
+                'fifo_inventory_value' => round((float) $row['fifo_inventory_value'], 2),
+            ];
+        }
+        usort($warehouseRows, static fn ($a, $b) => [$b['profit'], $a['warehouse_code']] <=> [$a['profit'], $b['warehouse_code']]);
+
+        ksort($monthly, SORT_STRING);
+        $names = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12'];
+        $monthlyRows = [];
+        foreach ($monthly as $ym => $vals) {
+            [$y, $mo] = explode('-', $ym);
+            $rev = round($vals['revenue'], 2);
+            $cogs = round($vals['cogs'], 2);
+            $monthlyRows[] = [
+                'month' => $names[(int) $mo - 1].' '.$y,
+                'revenue' => $rev,
+                'cogs' => $cogs,
+                'profit' => round($rev - $cogs, 2),
+            ];
+        }
+        $monthlyRows = array_slice($monthlyRows, -12);
+
+        $sumRev = round($totalRevenue, 2);
+        $sumCogs = round($totalCogs, 2);
+        $sumProfit = round($sumRev - $sumCogs, 2);
+
+        return [
+            'summary' => [
+                'total_revenue' => $sumRev,
+                'total_cogs' => $sumCogs,
+                'gross_profit' => $sumProfit,
+                'margin_percent' => $margin($sumProfit, $sumRev),
+                'fifo_inventory_value' => round($totalFifoValue, 2),
+            ],
+            'by_item' => $itemRows,
+            'by_warehouse' => $warehouseRows,
+            'monthly' => $monthlyRows,
+        ];
     }
 }

@@ -2,11 +2,15 @@
 
 namespace Tests\Feature;
 
+use App\Services\InventoryService;
+use App\Services\NumberToWordsVi;
 use App\Support\Jwt;
 use App\Support\Legacy;
 use App\Support\Passwords;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Tests\TestCase;
 
 class InventoryAndFixesTest extends TestCase
@@ -25,6 +29,8 @@ class InventoryAndFixesTest extends TestCase
             ['id' => 'u2', 'username' => 'other', 'email' => 'other@example.com', 'password_hash' => Passwords::hash('secret1'),
                 'passkey_hash' => null, 'role' => 'staff', 'is_verified' => 1, 'created_at' => $now, 'updated_at' => $now],
         ]);
+        DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1,
+            'created_at' => $now, 'updated_at' => $now]);
         DB::table('items')->insert(['id' => 1, 'name' => 'Giấy', 'sku' => 'A4', 'unit' => 'ram', 'price' => 999.0,
             'category' => 'VPP', 'min_stock' => 5, 'quantity' => 0, 'created_at' => $now, 'updated_at' => $now]);
         $this->h = ['Authorization' => 'Bearer '.Jwt::encode(['sub' => 'u1', 'username' => 'admin'])];
@@ -113,7 +119,7 @@ class InventoryAndFixesTest extends TestCase
     public function test_items_include_quantity(): void
     {
         $this->stockIn(7, 100);
-        $this->getJson('/items')->assertOk()->assertJsonPath('0.quantity', 7);
+        $this->getJson('/items', $this->h)->assertOk()->assertJsonPath('0.quantity', 7);
     }
 
     public function test_bot_chat_is_isolated_per_user(): void
@@ -128,9 +134,21 @@ class InventoryAndFixesTest extends TestCase
 
     public function test_inventory_uses_each_items_min_stock(): void
     {
-        DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1]);
-        $this->stockIn(3, 100);   // item 1 has min_stock 5
-        $this->getJson('/warehouses/1/inventory')->assertOk()
+        $now = Legacy::now();
+        DB::table('warehouses')->insert([
+            'id' => 2, 'name' => 'Kho Phụ', 'code' => 'K2', 'managers' => '[]', 'is_active' => 0,
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        // warehouse_id = 2 intentionally differs from item_id = 1
+        $this->postJson('/stock/in', [
+            'warehouse_code' => 'K2', 'supplier' => 'NCC', 'date' => '2026-03-01',
+            'items' => [['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 3, 'unit' => 'ram', 'price' => 100]],
+        ], $this->h)->assertCreated();
+
+        $this->getJson('/warehouses/2/inventory', $this->h)->assertOk()
+            ->assertJsonPath('warehouse_id', 2)
+            ->assertJsonPath('warehouse_code', 'K2')
+            ->assertJsonPath('items.0.item_id', '1')
             ->assertJsonPath('items.0.min_stock', 5)
             ->assertJsonPath('items.0.status', 'low_stock')
             ->assertJsonPath('items.0.missing', 2);
@@ -138,11 +156,10 @@ class InventoryAndFixesTest extends TestCase
 
     public function test_inventory_ignores_cancelled_vouchers(): void
     {
-        DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1]);
         $keep = $this->stockIn(3, 100);
         $drop = $this->stockIn(5, 100);
         $this->deleteJson("/stock/in/$drop", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
-        $this->getJson('/warehouses/1/inventory')->assertOk()->assertJsonPath('items.0.total_in', 3);
+        $this->getJson('/warehouses/1/inventory', $this->h)->assertOk()->assertJsonPath('items.0.total_in', 3);
         $this->assertNotSame($keep, $drop);
     }
 
@@ -175,9 +192,11 @@ class InventoryAndFixesTest extends TestCase
         $this->postJson('/auth/login', ['username_or_email' => 'admin', 'password' => 'newpass1'])->assertOk();
     }
 
-    public function test_logout_is_a_no_op(): void
+    public function test_logout_allows_anonymous_and_revokes_authenticated_token(): void
     {
         $this->postJson('/auth/logout')->assertOk()->assertExactJson(['message' => 'Logged out']);
+        $this->postJson('/auth/logout', [], $this->h)->assertOk()->assertExactJson(['message' => 'Logged out']);
+        $this->getJson('/auth/me', $this->h)->assertUnauthorized();
     }
 
     public function test_register_can_be_retried_after_mail_failure(): void
@@ -195,5 +214,265 @@ class InventoryAndFixesTest extends TestCase
         $this->assertSame('newbie', $pending->username);   // the retry's details replace the stale attempt
         $this->assertSame(0, (int) $pending->is_verified);
         $this->assertSame(1, DB::table('users')->where('email', 'new@example.com')->count());
+    }
+
+    public function test_cancel_stock_in_after_fifo_consumption_returns_409_even_with_unsorted_multi_line_voucher(): void
+    {
+        // Single-line receipt consumed by stock-out cannot be cancelled
+        $singleIn = $this->stockIn(10, 100);
+        $this->stockOut([4]);
+        $this->deleteJson("/stock/in/{$singleIn}", [], $this->h + ['X-Passkey' => '246810'])
+            ->assertStatus(409);
+        $this->assertSame('completed', DB::table('stock_in_records')->where('id', $singleIn)->value('status'));
+        $this->assertSame(6, (int) DB::table('items')->where('id', 1)->value('quantity'));
+
+        // Multi-line voucher whose raw JSON order ('2' before '10') differs from lexicographic sort ('10' < '2')
+        $now = Legacy::now();
+        DB::table('items')->insert([
+            ['id' => 2, 'name' => 'Bút', 'sku' => 'PEN', 'unit' => 'cây', 'price' => 5000.0, 'category' => 'VPP', 'min_stock' => 2, 'quantity' => 5, 'created_at' => $now, 'updated_at' => $now],
+            ['id' => 10, 'name' => 'Sổ', 'sku' => 'NB10', 'unit' => 'quyển', 'price' => 20000.0, 'category' => 'VPP', 'min_stock' => 2, 'quantity' => 5, 'created_at' => $now, 'updated_at' => $now],
+        ]);
+        $multiId = 'K1_PN_0326_0500';
+        DB::table('stock_in_records')->insert([
+            'id' => $multiId,
+            'warehouse_code' => 'K1',
+            'supplier' => 'NCC',
+            'date' => '2026-03-01',
+            'note' => '',
+            'tax_rate' => 0.0,
+            'payment_method' => 'tiền_mặt',
+            'payment_bank_account' => '',
+            'payment_bank_name' => '',
+            'items' => Legacy::toJson([
+                ['item_id' => '2', 'item_code' => 'PEN', 'item_name' => 'Bút', 'quantity' => 5, 'unit' => 'cây', 'price' => 3000, 'cost' => 0],
+                ['item_id' => '10', 'item_code' => 'NB10', 'item_name' => 'Sổ', 'quantity' => 5, 'unit' => 'quyển', 'price' => 15000, 'cost' => 0],
+            ]),
+            'total_quantity' => 10,
+            'total_amount' => 90000.0,
+            'status' => 'completed',
+            'created_at' => '2026-03-01 01:00:00.000000',
+        ]);
+
+        // Consume 1 unit of item 2 from raw index #0 (K1_PN_0326_0500#0)
+        $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1', 'recipient' => 'KH', 'purpose' => 'Bán hàng', 'date' => '2026-03-03',
+            'items' => [['item_id' => '2', 'item_code' => 'PEN', 'item_name' => 'Bút', 'quantity' => 1, 'unit' => 'cây']],
+        ], $this->h)->assertCreated();
+
+        $this->deleteJson("/stock/in/{$multiId}", [], $this->h + ['X-Passkey' => '246810'])
+            ->assertStatus(409);
+        $this->assertSame('completed', DB::table('stock_in_records')->where('id', $multiId)->value('status'));
+    }
+
+    public function test_double_cancel_is_idempotent_and_does_not_double_adjust_stock(): void
+    {
+        $inId = $this->stockIn(10, 100);
+        $this->deleteJson("/stock/in/{$inId}", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        $this->assertSame(0, (int) DB::table('items')->where('id', 1)->value('quantity'));
+        $txCountAfterFirst = DB::table('stock_transactions')->where('voucher_id', $inId)->count();
+
+        // Second cancel must be a no-op
+        $this->deleteJson("/stock/in/{$inId}", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        $this->assertSame(0, (int) DB::table('items')->where('id', 1)->value('quantity'));
+        $this->assertSame($txCountAfterFirst, DB::table('stock_transactions')->where('voucher_id', $inId)->count());
+
+        // Same idempotency for stock-out cancel
+        $this->stockIn(10, 100);
+        $outId = (string) $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1', 'recipient' => 'KH', 'purpose' => 'Nội bộ', 'date' => '2026-03-02',
+            'items' => [['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 4, 'unit' => 'ram']],
+        ], $this->h)->assertCreated()->json('id');
+
+        $this->deleteJson("/stock/out/{$outId}", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        $this->assertSame(10, (int) DB::table('items')->where('id', 1)->value('quantity'));
+        $outTxAfterFirst = DB::table('stock_transactions')->where('voucher_id', $outId)->count();
+
+        $this->deleteJson("/stock/out/{$outId}", [], $this->h + ['X-Passkey' => '246810'])->assertOk();
+        $this->assertSame(10, (int) DB::table('items')->where('id', 1)->value('quantity'));
+        $this->assertSame($outTxAfterFirst, DB::table('stock_transactions')->where('voucher_id', $outId)->count());
+    }
+
+    public function test_duplicate_item_lines_in_stock_out_cannot_drive_negative_stock(): void
+    {
+        $this->stockIn(5, 100);
+        $this->postJson('/stock/out', [
+            'warehouse_code' => 'K1', 'recipient' => 'KH', 'purpose' => 'Nội bộ', 'date' => '2026-03-02',
+            'items' => [
+                ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 3, 'unit' => 'ram'],
+                ['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 3, 'unit' => 'ram'],
+            ],
+        ], $this->h)->assertStatus(400);
+
+        $this->assertSame(5, (int) DB::table('items')->where('id', 1)->value('quantity'));
+        $this->assertSame(0, DB::table('stock_out_records')->count());
+    }
+
+    public function test_negative_and_zero_quantities_return_422(): void
+    {
+        foreach ([-5, 0] as $badQty) {
+            $this->postJson('/stock/in', [
+                'warehouse_code' => 'K1', 'supplier' => 'NCC', 'date' => '2026-03-01',
+                'items' => [['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => $badQty, 'unit' => 'ram', 'price' => 100]],
+            ], $this->h)->assertStatus(422);
+
+            $this->postJson('/stock/out', [
+                'warehouse_code' => 'K1', 'recipient' => 'KH', 'purpose' => 'Nội bộ', 'date' => '2026-03-02',
+                'items' => [['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => $badQty, 'unit' => 'ram']],
+            ], $this->h)->assertStatus(422);
+
+            $this->postJson('/stock/transactions', [
+                'type' => 'in', 'item_id' => 1, 'quantity' => $badQty,
+            ], $this->h)->assertStatus(422);
+        }
+    }
+
+    public function test_opening_stock_out_and_receipt_in_k1_does_not_leak_availability_to_k2(): void
+    {
+        $now = Legacy::now();
+        DB::table('warehouses')->insert([
+            'id' => 2, 'name' => 'Kho 2', 'code' => 'K2', 'managers' => '[]', 'is_active' => 0,
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+
+        // Unallocated opening stock = 10, consumed from K1, then 10 received into K1
+        DB::table('items')->where('id', 1)->update(['quantity' => 10]);
+        $this->stockOut([10]);
+        $this->stockIn(10, 120);
+
+        $this->assertSame(10, InventoryService::availableStockInWarehouse(1, 'K1'));
+        $this->assertSame(0, InventoryService::availableStockInWarehouse(1, 'K2'));
+
+        // K2 must not be able to issue stock belonging to K1
+        $this->postJson('/stock/out', [
+            'warehouse_code' => 'K2', 'recipient' => 'KH', 'purpose' => 'Nội bộ', 'date' => '2026-03-03',
+            'items' => [['item_id' => '1', 'item_code' => 'A4', 'item_name' => 'Giấy', 'quantity' => 1, 'unit' => 'ram']],
+        ], $this->h)->assertStatus(400);
+        $this->assertSame(10, (int) DB::table('items')->where('id', 1)->value('quantity'));
+    }
+
+    public function test_validate_sell_price_handles_zero_database_price_without_division_by_zero(): void
+    {
+        $item = (object) ['name' => 'Hàng mẫu', 'price' => 0.0];
+
+        [$price, $note] = InventoryService::validateSellPrice($item, 25000.0);
+        $this->assertSame(25000.0, $price);
+        $this->assertNotNull($note);
+        $this->assertStringContainsString('[AUDIT]', $note);
+
+        [$fallbackPrice, $fallbackNote] = InventoryService::validateSellPrice($item, null);
+        $this->assertSame(0.0, $fallbackPrice);
+        $this->assertNotNull($fallbackNote);
+        $this->assertStringContainsString('[SECURITY]', $fallbackNote);
+    }
+
+    public function test_next_id_handles_sequences_past_9999(): void
+    {
+        $now = Legacy::now();
+        DB::table('stock_in_records')->insert([
+            [
+                'id' => 'K1_PN_0326_0010', 'warehouse_code' => 'K1', 'supplier' => 'NCC', 'date' => '2026-03-01',
+                'note' => '', 'tax_rate' => 0.0, 'payment_method' => 'tiền_mặt', 'payment_bank_account' => '',
+                'payment_bank_name' => '', 'items' => '[]', 'total_quantity' => 0, 'total_amount' => 0.0,
+                'status' => 'completed', 'created_at' => $now,
+            ],
+            [
+                'id' => 'K1_PN_0326_9999', 'warehouse_code' => 'K1', 'supplier' => 'NCC', 'date' => '2026-03-01',
+                'note' => '', 'tax_rate' => 0.0, 'payment_method' => 'tiền_mặt', 'payment_bank_account' => '',
+                'payment_bank_name' => '', 'items' => '[]', 'total_quantity' => 0, 'total_amount' => 0.0,
+                'status' => 'completed', 'created_at' => $now,
+            ],
+        ]);
+
+        $next = InventoryService::nextId('stock_in_records', 'PN', 'K1', '2026-03-15');
+        $this->assertSame('K1_PN_0326_10000', $next);
+
+        DB::table('stock_in_records')->insert([
+            'id' => 'K1_PN_0326_10000', 'warehouse_code' => 'K1', 'supplier' => 'NCC', 'date' => '2026-03-15',
+            'note' => '', 'tax_rate' => 0.0, 'payment_method' => 'tiền_mặt', 'payment_bank_account' => '',
+            'payment_bank_name' => '', 'items' => '[]', 'total_quantity' => 0, 'total_amount' => 0.0,
+            'status' => 'completed', 'created_at' => $now,
+        ]);
+
+        $after10000 = InventoryService::nextId('stock_in_records', 'PN', 'K1', '2026-03-15');
+        $this->assertSame('K1_PN_0326_10001', $after10000);
+    }
+
+    public function test_item_expiry_date_stores_utc_format_and_serializes_as_ymd(): void
+    {
+        $res = $this->postJson('/items', [
+            'name' => 'Sữa hộp', 'sku' => 'MILK-01', 'unit' => 'hộp',
+            'price' => 15000, 'category' => 'Thực phẩm', 'expiry_date' => '2027-06-30',
+        ], $this->h)->assertOk();
+        $res->assertJsonPath('expiry_date', '2027-06-30');
+        $id = (int) $res->json('id');
+        $this->assertSame('2027-06-30 00:00:00.000000', DB::table('items')->where('id', $id)->value('expiry_date'));
+
+        // Timezone-aware ISO input is normalized to UTC in SQLite and YYYY-MM-DD in JSON
+        $res2 = $this->putJson("/items/{$id}", [
+            'expiry_date' => '2027-07-01T02:00:00+07:00',
+        ], $this->h)->assertOk();
+        $this->assertSame('2027-06-30 19:00:00.000000', DB::table('items')->where('id', $id)->value('expiry_date'));
+        $res2->assertJsonPath('expiry_date', '2027-06-30');
+
+        $this->putJson("/items/{$id}", ['expiry_date' => 'invalid-date'], $this->h)->assertStatus(400);
+    }
+
+    public function test_excel_export_neutralizes_formula_cells_as_text(): void
+    {
+        $res = $this->postJson('/export/excel', [
+            'voucher_type' => 'PN',
+            'voucher_no' => 'K1_PN_0326_0001',
+            'voucher_date' => '2026-03-01',
+            'partner_name' => '=1+1',
+            'warehouse_code' => 'K1',
+            'prepared_by' => '@evil',
+            'items' => [[
+                'sku' => '+CMD',
+                'name' => '=SUM(A1:A2)',
+                'unit' => '-kg',
+                'qty_doc' => 2,
+                'qty_actual' => 2,
+                'unit_price' => 1000,
+            ]],
+        ], $this->h)->assertOk();
+
+        $bytes = (string) $res->getContent();
+        $this->assertStringStartsWith("PK\x03\x04", $bytes);
+
+        $tmp = tempnam(sys_get_temp_dir(), 'kh_xlsx_');
+        $this->assertIsString($tmp);
+        file_put_contents($tmp, $bytes);
+        try {
+            $book = IOFactory::load($tmp);
+            $ws = $book->getActiveSheet();
+
+            $this->assertSame(DataType::TYPE_STRING, $ws->getCell('C9')->getDataType());
+            $this->assertSame("'=1+1", $ws->getCell('C9')->getValue());
+
+            $this->assertSame(DataType::TYPE_STRING, $ws->getCell('B16')->getDataType());
+            $this->assertSame("'=SUM(A1:A2)", $ws->getCell('B16')->getValue());
+
+            $this->assertSame(DataType::TYPE_STRING, $ws->getCell('D16')->getDataType());
+            $this->assertSame("'+CMD", $ws->getCell('D16')->getValue());
+
+            $this->assertSame(DataType::TYPE_STRING, $ws->getCell('E16')->getDataType());
+            $this->assertSame("'-kg", $ws->getCell('E16')->getValue());
+
+            $this->assertSame(DataType::TYPE_STRING, $ws->getCell('B43')->getDataType());
+            $this->assertSame("'@evil", $ws->getCell('B43')->getValue());
+        } finally {
+            @unlink($tmp);
+        }
+    }
+
+    public function test_number_to_words_vi_handles_zero_hundreds_and_bounds(): void
+    {
+        $this->assertSame('Một nghìn không trăm lẻ năm đồng', NumberToWordsVi::amount(1005));
+        $this->assertSame('Một nghìn đồng chẵn', NumberToWordsVi::amount(1000));
+        $this->assertSame('Không đồng', NumberToWordsVi::amount(0));
+        $this->assertSame('Một triệu không trăm lẻ năm đồng', NumberToWordsVi::amount(1000005));
+
+        $this->expectException(\InvalidArgumentException::class);
+        NumberToWordsVi::amount(NAN);
     }
 }

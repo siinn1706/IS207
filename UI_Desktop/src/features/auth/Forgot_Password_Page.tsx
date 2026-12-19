@@ -120,13 +120,7 @@ export default function Forgot_Password_Page() {
     setLoading(true);
     
     try {
-      // Extract email from usernameOrEmail if it contains @
-      const email = usernameOrEmail.includes('@') ? usernameOrEmail : '';
-      if (!email) {
-        throw new Error('Vui lòng sử dụng email để đặt lại mật khẩu');
-      }
-      
-      await authService.passwordResetConfirm(email, otpCode, newPassword);
+      await authService.passwordResetConfirm(usernameOrEmail.trim(), otpCode, newPassword);
       showToast.success('Đặt lại mật khẩu thành công!');
       navigate('/login');
     } catch (err: any) {
@@ -137,15 +131,19 @@ export default function Forgot_Password_Page() {
   };
 
   const handleResendOtp = async () => {
-    if (resendCountdown > 0) return;
+    if (resendCountdown > 0 || loading) return;
+    setLoading(true);
+    setError('');
     
     try {
-      await authService.passwordResetRequestOTP(usernameOrEmail);
+      await authService.passwordResetRequestOTP(usernameOrEmail.trim());
       showToast.success('Mã OTP mới đã được gửi');
       setResendCountdown(60);
       setOtp(['', '', '', '', '', '']);
     } catch (err: any) {
       setError(err.message || 'Không thể gửi lại OTP. Vui lòng thử lại.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -281,7 +279,8 @@ export default function Forgot_Password_Page() {
                     <button
                       type="button"
                       onClick={handleResendOtp}
-                      className="text-[#007AFF] hover:text-[#4da3ff] font-semibold transition-colors"
+                      disabled={loading}
+                      className="text-[#007AFF] hover:text-[#4da3ff] font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Gửi lại mã OTP
                     </button>

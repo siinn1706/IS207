@@ -22,6 +22,7 @@ import {
   StockOutRecord,
 } from '../app/api_client';
 import { useCompanyStore } from '../state/company_store';
+import { getSessionGeneration } from '../state/auth_store';
 
 // ==================== CACHE ====================
 interface CacheEntry<T> {
@@ -30,6 +31,7 @@ interface CacheEntry<T> {
 }
 
 const cache: Record<string, CacheEntry<any>> = {};
+const inFlight = new Map<string, { gen: number; promise: Promise<any> }>();
 
 async function cachedFetch<T>(
   key: string,
@@ -42,19 +44,36 @@ async function cachedFetch<T>(
   if (entry && now - entry.timestamp < ttl) {
     return entry.data;
   }
-  
-  try {
-    const data = await fetcher();
-    cache[key] = { data, timestamp: now };
-    return data;
-  } catch (error) {
-    // If fetch fails and we have stale cache, use it
-    if (entry) {
-      console.warn(`[NotificationEngine] Using stale cache for ${key}:`, error);
-      return entry.data;
-    }
-    throw error;
+
+  const gen = getSessionGeneration();
+  const existingInFlight = inFlight.get(key);
+  if (existingInFlight && existingInFlight.gen === gen) {
+    return existingInFlight.promise as Promise<T>;
   }
+
+  const promise = fetcher()
+    .then((data) => {
+      if (gen === getSessionGeneration()) {
+        cache[key] = { data, timestamp: Date.now() };
+      }
+      if (inFlight.get(key)?.promise === promise) {
+        inFlight.delete(key);
+      }
+      return data;
+    })
+    .catch((error) => {
+      if (inFlight.get(key)?.promise === promise) {
+        inFlight.delete(key);
+      }
+      if (gen === getSessionGeneration() && entry) {
+        console.warn(`[NotificationEngine] Using stale cache for ${key}:`, error);
+        return entry.data;
+      }
+      throw error;
+    });
+
+  inFlight.set(key, { gen, promise });
+  return promise;
 }
 
 // ==================== ITEMS NOTIFICATIONS ====================
@@ -192,6 +211,12 @@ function buildItemNotifications(items: Item[], config: NotificationConfig): Noti
   return notifications;
 }
 
+function parseTimestamp(value?: string | null): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 // ==================== STOCK NOTIFICATIONS ====================
 function buildStockNotifications(
   stockInRecords: StockInRecord[],
@@ -200,15 +225,16 @@ function buildStockNotifications(
 ): Notification[] {
   const notifications: Notification[] = [];
   const now = new Date();
-  const lastSeenStockIn = lastSeenMap['stock_in'] || new Date(0).toISOString();
-  const lastSeenStockOut = lastSeenMap['stock_out'] || new Date(0).toISOString();
-  
+  const lastSeenStockGeneral = parseTimestamp(lastSeenMap['stock']);
+  const lastSeenStockInMs = Math.max(parseTimestamp(lastSeenMap['stock_in']), lastSeenStockGeneral);
+  const lastSeenStockOutMs = Math.max(parseTimestamp(lastSeenMap['stock_out']), lastSeenStockGeneral);
+
   // Stock In events
   stockInRecords.forEach((record) => {
-    const createdAt = new Date(record.created_at);
-    
+    const createdAtMs = parseTimestamp(record.created_at);
+
     // New record created after last seen
-    if (record.created_at > lastSeenStockIn) {
+    if (createdAtMs > lastSeenStockInMs) {
       notifications.push({
         id: `stock_in_created_${record.id}`,
         module: 'stock',
@@ -225,9 +251,9 @@ function buildStockNotifications(
         metadata: { recordId: record.id, warehouseCode: record.warehouse_code },
       });
     }
-    
+
     // Cancelled record
-    if (record.status === 'cancelled' && record.created_at > lastSeenStockIn) {
+    if (record.status === 'cancelled' && createdAtMs > lastSeenStockInMs) {
       notifications.push({
         id: `stock_in_cancelled_${record.id}`,
         module: 'stock',
@@ -244,7 +270,7 @@ function buildStockNotifications(
         metadata: { recordId: record.id, warehouseCode: record.warehouse_code },
       });
     }
-    
+
     // Invalid record (derived)
     if (!record.items || record.items.length === 0 || !record.warehouse_code) {
       notifications.push({
@@ -264,13 +290,13 @@ function buildStockNotifications(
       });
     }
   });
-  
+
   // Stock Out events
   stockOutRecords.forEach((record) => {
-    const createdAt = new Date(record.created_at);
-    
+    const createdAtMs = parseTimestamp(record.created_at);
+
     // New record created after last seen
-    if (record.created_at > lastSeenStockOut) {
+    if (createdAtMs > lastSeenStockOutMs) {
       notifications.push({
         id: `stock_out_created_${record.id}`,
         module: 'stock',
@@ -287,9 +313,9 @@ function buildStockNotifications(
         metadata: { recordId: record.id, warehouseCode: record.warehouse_code },
       });
     }
-    
+
     // Cancelled record
-    if (record.status === 'cancelled' && record.created_at > lastSeenStockOut) {
+    if (record.status === 'cancelled' && createdAtMs > lastSeenStockOutMs) {
       notifications.push({
         id: `stock_out_cancelled_${record.id}`,
         module: 'stock',
@@ -417,7 +443,8 @@ function buildSupplierNotifications(
     }
     
     // Duplicate name
-    const sameName = nameMap.get(supplier.name.toLowerCase()) || [];
+    const normalizedName = supplier.name?.toLowerCase();
+    const sameName = normalizedName ? (nameMap.get(normalizedName) || []) : [];
     if (sameName.length > 1) {
       const otherIds = sameName.filter(s => s.id !== supplier.id).map(s => s.id);
       notifications.push({
@@ -476,7 +503,7 @@ function buildWarehouseNotifications(
 ): Notification[] {
   const notifications: Notification[] = [];
   const now = new Date();
-  const lastSeenWarehouses = lastSeenMap['warehouses'] || new Date(0).toISOString();
+  const lastSeenWarehousesMs = parseTimestamp(lastSeenMap['warehouses']);
   
   // Check for duplicate codes
   const codeMap = new Map<string, Warehouse[]>();
@@ -570,7 +597,7 @@ function buildWarehouseNotifications(
     }
     
     // New/updated warehouse (event)
-    if (wh.created_at && wh.created_at > lastSeenWarehouses) {
+    if (wh.created_at && parseTimestamp(wh.created_at) > lastSeenWarehousesMs) {
       notifications.push({
         id: `warehouse_created_${wh.id}`,
         module: 'warehouses',
@@ -634,4 +661,5 @@ export async function buildAllNotifications(config: NotificationConfig): Promise
 // ==================== CLEAR CACHE ====================
 export function clearNotificationCache() {
   Object.keys(cache).forEach(key => delete cache[key]);
+  inFlight.clear();
 }

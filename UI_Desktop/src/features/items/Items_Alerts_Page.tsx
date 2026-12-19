@@ -1,6 +1,7 @@
 /** Items_Alerts_Page.tsx - Cảnh báo tồn kho */
 
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { apiGetItemsAlerts } from '../../app/api_client';
 import Icon from '../../components/ui/Icon';
 
@@ -17,6 +18,7 @@ interface AlertItem {
 }
 
 export default function Items_Alerts_Page() {
+  const navigate = useNavigate();
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'all' | 'critical' | 'overstock'>('all');
@@ -93,9 +95,9 @@ export default function Items_Alerts_Page() {
 
   const getStockPercentage = (current: number, min: number, max: number, status: AlertItem['status']) => {
     if (status === 'overstock') {
-      return Math.min((current / max) * 100, 100);
+      return max > 0 ? Math.min(Math.max((current / max) * 100, 0), 100) : 100;
     }
-    return (current / min) * 100;
+    return min > 0 ? Math.min(Math.max((current / min) * 100, 0), 100) : 0;
   };
 
   const filteredAlerts = filter === 'all' 
@@ -230,11 +232,19 @@ export default function Items_Alerts_Page() {
                     </div>
                   </div>
                   {alert.status === 'overstock' ? (
-                    <button className="px-4 py-2 rounded-[var(--radius-lg)] bg-purple-500 text-white font-medium transition-all duration-150 hover:bg-purple-600 border border-purple-500">
+                    <button
+                      type="button"
+                      onClick={() => navigate('/stock/out')}
+                      className="px-4 py-2 rounded-[var(--radius-lg)] bg-purple-500 text-white font-medium transition-all duration-150 hover:bg-purple-600 border border-purple-500"
+                    >
                       Xuất kho
                     </button>
                   ) : (
-                    <button className="px-4 py-2 rounded-[var(--radius-lg)] bg-[var(--success)] text-white font-medium transition-all duration-150 hover:opacity-90 border border-[var(--success)]">
+                    <button
+                      type="button"
+                      onClick={() => navigate('/stock/in')}
+                      className="px-4 py-2 rounded-[var(--radius-lg)] bg-[var(--success)] text-white font-medium transition-all duration-150 hover:opacity-90 border border-[var(--success)]"
+                    >
                       Nhập kho ngay
                     </button>
                   )}

@@ -48,11 +48,18 @@ export default function ProductCodeInput({
   const inputRef = useRef<HTMLInputElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const searchTimeoutRef = useRef<number | null>(null);
+  const isUserTypingRef = useRef(false);
 
-  // Tìm kiếm gợi ý khi nhập (debounced, async)
+  // Tìm kiếm gợi ý khi người dùng chủ động nhập (debounced, async)
   useEffect(() => {
     if (!showSuggestions || !value || value.length < 1) {
       setSuggestions([]);
+      setShowDropdown(false);
+      return;
+    }
+
+    // Bỏ qua cập nhật value theo lập trình (chọn từ dropdown hoặc tự điền từ ô ghép cặp)
+    if (!isUserTypingRef.current) {
       setShowDropdown(false);
       return;
     }
@@ -63,14 +70,17 @@ export default function ProductCodeInput({
     }
 
     // Debounce search
-    searchTimeoutRef.current = setTimeout(async () => {
+    let cancelled = false;
+    searchTimeoutRef.current = window.setTimeout(async () => {
       try {
         // Pass searchMode to filter results appropriately
         const results = await searchProducts(value, 8, searchMode);
+        if (cancelled || !isUserTypingRef.current) return;
         setSuggestions(results);
         setShowDropdown(results.length > 0);
         setHighlightIndex(-1);
       } catch (error) {
+        if (cancelled) return;
         console.error('Error searching products:', error);
         setSuggestions([]);
         setShowDropdown(false);
@@ -78,6 +88,7 @@ export default function ProductCodeInput({
     }, 300);
 
     return () => {
+      cancelled = true;
       if (searchTimeoutRef.current) {
         clearTimeout(searchTimeoutRef.current);
       }
@@ -100,16 +111,48 @@ export default function ProductCodeInput({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Tra cứu sản phẩm theo mã
+  // Tra cứu sản phẩm theo mã hoặc tên (tùy searchMode)
   const handleSearch = async () => {
-    if (!value.trim()) return;
-    
+    const trimmed = value.trim();
+    if (!trimmed) return;
+
+    isUserTypingRef.current = false;
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+      searchTimeoutRef.current = null;
+    }
     setIsSearching(true);
     setShowDropdown(false);
-    
+    setSuggestions([]);
+
     try {
-      const product = await lookupProductByCode(value.trim());
-      
+      let product: ProductLookupResult | null = null;
+
+      if (searchMode === 'sku') {
+        product = await lookupProductByCode(trimmed);
+      } else if (searchMode === 'name') {
+        const matches = await searchProducts(trimmed, 10, 'name');
+        const normalized = trimmed.toLowerCase();
+        product =
+          matches.find((p) => p.name.toLowerCase() === normalized) ||
+          matches[0] ||
+          null;
+      } else {
+        product = await lookupProductByCode(trimmed);
+        if (!product) {
+          const matches = await searchProducts(trimmed, 10, 'both');
+          const normalized = trimmed.toLowerCase();
+          product =
+            matches.find(
+              (p) =>
+                p.sku.toLowerCase() === normalized ||
+                p.name.toLowerCase() === normalized
+            ) ||
+            matches[0] ||
+            null;
+        }
+      }
+
       if (product) {
         onProductFound(product);
       } else {
@@ -125,6 +168,14 @@ export default function ProductCodeInput({
 
   // Xử lý chọn từ dropdown
   const handleSelectProduct = (product: ProductLookupResult) => {
+    isUserTypingRef.current = false;
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+      searchTimeoutRef.current = null;
+    }
+    setSuggestions([]);
+    setShowDropdown(false);
+    setHighlightIndex(-1);
     // Set value theo searchMode để giữ nguyên context của input
     if (searchMode === 'name') {
       onChange(product.name);
@@ -132,7 +183,6 @@ export default function ProductCodeInput({
       onChange(product.sku);
     }
     onProductFound(product);
-    setShowDropdown(false);
   };
 
   // Xử lý phím tắt
@@ -166,10 +216,13 @@ export default function ProductCodeInput({
           ref={inputRef}
           type="text"
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            isUserTypingRef.current = true;
+            onChange(e.target.value);
+          }}
           onKeyDown={handleKeyDown}
           onFocus={() => {
-            if (suggestions.length > 0) setShowDropdown(true);
+            if (isUserTypingRef.current && suggestions.length > 0) setShowDropdown(true);
           }}
           placeholder={placeholder}
           disabled={disabled}

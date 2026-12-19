@@ -7,11 +7,51 @@ import ReactMarkdown from "react-markdown";
 import Icon from "../ui/Icon";
 import Popover, { PopoverItem, PopoverDivider } from "../ui/Popover";
 import ForwardMessageModal from "./ForwardMessageModal";
+import AuthenticatedMedia from "./AuthenticatedMedia";
 import type { ContentType, Attachment } from "../../types/attachment";
-import { formatFileSize, isImageMimeType } from "../../types/attachment";
-import { resolveMediaUrl } from "../../utils/mediaUrl";
+import { formatFileSize } from "../../types/attachment";
+import { resolveMediaUrl, resolveDownloadUrl, sanitizeExternalUrl } from "../../utils/mediaUrl";
 import { showToast } from "../../utils/toast";
-import { BASE_URL } from "../../app/api_client";
+import { apiFetchRaw, BASE_URL, throwApiError } from "../../app/api_client";
+
+async function downloadAttachmentWithAuth(attachment: Attachment): Promise<void> {
+  const fileName = attachment.name || 'download';
+  const parsedUrl = new URL(attachment.url, BASE_URL);
+  const pathSegments = parsedUrl.pathname.split('/').filter(Boolean);
+  const uploadsIdx = pathSegments.indexOf('uploads');
+  const folder =
+    uploadsIdx >= 0 ? pathSegments[uploadsIdx + 1] : pathSegments[pathSegments.length - 2];
+  const file =
+    uploadsIdx >= 0 ? pathSegments[uploadsIdx + 2] : pathSegments[pathSegments.length - 1];
+
+  const downloadUrl =
+    folder && file
+      ? `${BASE_URL}/download/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`
+      : resolveDownloadUrl(attachment.url);
+
+  if (!downloadUrl) {
+    throw new Error(`URL tải xuống không hợp lệ cho ${fileName}`);
+  }
+
+  const res = await apiFetchRaw(downloadUrl);
+  if (!res.ok) {
+    await throwApiError(res, `Không thể tải xuống ${fileName}`);
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = fileName;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
 
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "😡"];
 
@@ -134,7 +174,6 @@ export default function MessageBubble({
   const handleOpenActionsMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    console.log('[MessageBubble] Opening actions menu for message', messageId);
     const rect = e.currentTarget.getBoundingClientRect();
     // Position menu below and to the left of the button
     const anchorPos = { x: rect.left, y: rect.bottom };
@@ -149,7 +188,6 @@ export default function MessageBubble({
     // Small delay to ensure button click event completes before Popover listens
     setTimeout(() => {
       setShowActionsMenu(true);
-      console.log('[MessageBubble] Menu opened with anchor:', anchorPos);
       // Clear opening guard after menu is stable
       setTimeout(() => {
         isOpeningRef.current = false;
@@ -223,30 +261,13 @@ export default function MessageBubble({
         : `Đang tải xuống ${attachments.length} files...`
     );
     
-    // Download each attachment using dedicated download endpoint
+    // Download each attachment with authenticated Bearer header -> Blob
     for (let i = 0; i < attachments.length; i++) {
       const attachment = attachments[i];
       const fileName = attachment.name;
       
       try {
-        // Parse URL to get folder and filename
-        // attachment.url format: "/uploads/rt_files/filename.ext" or "/uploads/chat_files/filename.ext"
-        const urlParts = attachment.url.split('/');
-        const folder = urlParts[2]; // rt_files or chat_files
-        const file = urlParts[3]; // filename
-        
-        // Use dedicated download endpoint that forces Content-Disposition
-        const downloadUrl = `${BASE_URL}/download/${folder}/${file}`;
-        
-        // Create link to trigger download
-        const link = document.createElement('a');
-        link.href = downloadUrl;
-        link.download = fileName;
-        link.style.display = 'none';
-        
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        await downloadAttachmentWithAuth(attachment);
         
         // Small delay between downloads if multiple files
         if (i < attachments.length - 1) {
@@ -254,7 +275,7 @@ export default function MessageBubble({
         }
       } catch (error) {
         console.error('Download error for', fileName, ':', error);
-        showToast.error(`Lỗi tải xuống ${fileName}`);
+        showToast.error(error instanceof Error ? error.message : `Lỗi tải xuống ${fileName}`);
       }
     }
   };
@@ -436,6 +457,22 @@ export default function MessageBubble({
                       ),
                       strong: ({ children }) => <strong className="font-bold">{children}</strong>,
                       em: ({ children }) => <em className="italic">{children}</em>,
+                      a: ({ href, children }) => {
+                        const safeHref = sanitizeExternalUrl(href);
+                        if (!safeHref) {
+                          return <span className="underline opacity-80">{children}</span>;
+                        }
+                        return (
+                          <a
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline hover:opacity-80 break-all"
+                          >
+                            {children}
+                          </a>
+                        );
+                      },
                     }}
                   >
                     {text}
@@ -531,7 +568,7 @@ export default function MessageBubble({
           placement={mine ? 'bottom-right' : 'bottom-left'}
           isDarkMode={isDarkMode}
         >
-          {mine && (
+          {mine && conversationId && (
             <>
               <PopoverItem
                 label="Chỉnh sửa"
@@ -665,14 +702,15 @@ const ImageAttachments: React.FC<ImageAttachmentsProps> = ({ attachments, onImag
       'grid-cols-2'
     }`}>
       {attachments.map((attachment, idx) => {
-        const imageUrl = resolveMediaUrl(attachment.url) || attachment.url;
+        const safeUrl = resolveMediaUrl(attachment.url);
+        if (!safeUrl) return null;
         return (
-          <img
+          <AuthenticatedMedia
             key={attachment.file_id || idx}
-            src={imageUrl}
+            src={attachment.url}
             alt={attachment.name}
             className="w-full h-auto rounded-lg cursor-pointer hover:opacity-90 transition-opacity"
-            onClick={() => onImageClick?.(imageUrl)}
+            onClick={() => onImageClick?.(attachment.url)}
           />
         );
       })}
@@ -690,14 +728,22 @@ const FileAttachments: React.FC<FileAttachmentsProps> = ({ attachments, mine, is
   return (
     <div className="flex flex-col gap-2">
       {attachments.map((attachment, idx) => {
-        const fileUrl = resolveMediaUrl(attachment.url) || attachment.url;
+        const fileUrl = resolveDownloadUrl(attachment.url);
+        if (!fileUrl) return null;
         return (
-          <a
+          <button
             key={attachment.file_id || idx}
-            href={fileUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`flex items-center gap-2 p-2 rounded-lg transition-colors ${
+            type="button"
+            onClick={async () => {
+              try {
+                await downloadAttachmentWithAuth(attachment);
+              } catch (error) {
+                showToast.error(
+                  error instanceof Error ? error.message : `Lỗi tải xuống ${attachment.name}`
+                );
+              }
+            }}
+            className={`w-full text-left flex items-center gap-2 p-2 rounded-lg transition-colors ${
               mine 
                 ? "bg-white/10 hover:bg-white/20" 
                 : isDarkMode
@@ -717,7 +763,7 @@ const FileAttachments: React.FC<FileAttachmentsProps> = ({ attachments, mine, is
             <svg className={`w-4 h-4 flex-shrink-0 ${mine ? "text-white/70" : isDarkMode ? "text-zinc-400" : "text-gray-500"}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
             </svg>
-          </a>
+          </button>
         );
       })}
     </div>

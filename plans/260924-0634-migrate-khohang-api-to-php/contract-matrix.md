@@ -1,87 +1,87 @@
-# Ma trận hợp đồng FastAPI → PHP
+# Ma trận hợp đồng FastAPI ↔ PHP
 
-Nguồn chuẩn: `KhoHang_API/app/*.py` tại commit hiện tại của repo. Bản PHP: `KhoHang_API/php/routes/api.php`.
-Bằng chứng: `KhoHang_API/php/tests/contract/run.sh` chạy cùng một kịch bản (227 bước HTTP + WebSocket) trên FastAPI gốc và PHP, mỗi bên một bản sao của cùng fixture tổng hợp, rồi so status, header (`content-type`, `content-disposition`, `retry-after`), JSON (đã chuẩn hoá UUID/thời gian theo **dạng** chứ không bỏ qua) và nội dung 18 bảng sau khi chạy.
+Nguồn chuẩn: `KhoHang_API/php/routes/api.php` (backend mặc định) và `KhoHang_API/app/*.py` (backend FastAPI rollback đã đồng bộ 1:1).
+Bằng chứng kiểm thử: `KhoHang_API/php/tests/contract/run.sh` chạy kịch bản HTTP + WebSocket (có đủ 3 vai trò `admin`/`manager`/`staff`) trên cả hai backend với hai bản sao của cùng fixture tổng hợp, so sánh status, header (`content-type`, `content-disposition`, `retry-after`), magic bytes XLSX (`PK\x03\x04`) / PDF (`%PDF-`), JSON đã chuẩn hóa, nội dung **19 bảng** (`uploaded_files` + chuẩn hóa cấu trúc `fifo`), và kiểm chứng rollback bằng cách chạy FastAPI trực tiếp trên `$WORK/php/data.db`.
 
-Kết quả lần chạy gần nhất: **232 bước — 216 giống hệt, 16 khác biệt đã duyệt (bảng dưới), 0 khác biệt ngoài dự kiến; 18/18 bảng giống nhau** (trừ bản ghi do lần đăng ký lỗi mail để lại ở FastAPI, xem #13); JWT do FastAPI cấp được PHP chấp nhận; hash bcrypt do PHP tạo được passlib xác minh. Ngoài ra `tests/e2e/run.sh` (Playwright) chạy UI thật: 7/7 luồng đạt.
+Lịch sử chạy thực thi trên PHP 8.3.37 NTS (2026-11-24, trước đợt bổ sung RBAC/tính năng mới): PHPUnit 20/20; contract 232 bước (216 giống hệt, 16 khác biệt đã duyệt, 18/18 bảng khớp); Playwright E2E đạt 7/7 cả bản web (Vite) lẫn bản desktop Tauri (WebView2 debug port 9222). Trên bản cập nhật hiện tại (2026-12-19), toàn bộ kiểm tra tĩnh (`php -l`, `python -B` AST, `node --check`), build (`tsc --noEmit`, `vite build`) và `npm audit --omit=dev` đã đạt; việc chạy thực thi động 64 test PHPUnit, contract suite mới và E2E 8 luồng/20 kiểm tra chờ môi trường **PHP 8.3+ & Composer**.
 
-Giới hạn của bằng chứng: fixture tổng hợp, không phải dữ liệu vận hành; SMTP và Gemini **chưa** được gọi thật (chỉ kiểm nhánh "chưa cấu hình"). Client đã chạy end-to-end ở chế độ web (Vite + Playwright, `tests/e2e/run.sh`), chưa chạy bản desktop Tauri.
+Giới hạn của bằng chứng: fixture tổng hợp, không phải dữ liệu vận hành; SMTP và Gemini **chưa** được gọi thật (chỉ kiểm nhánh "chưa cấu hình").
 
-## Route HTTP (83 của FastAPI + 2 route mới + static `/uploads`)
+## Route HTTP (90 route đồng bộ giữa PHP và FastAPI)
 
-Auth: `—` công khai · `JWT` Bearer bắt buộc · `JWT+PK` thêm passkey (`X-Passkey`, hoặc `?passkey=` kiểu cũ) · `JWT+PK*` chỉ header `X-Passkey` · `admin` JWT và role admin.
+Auth & RBAC (`admin > manager > staff`):
+- `—`: công khai (chỉ các route sức khỏe, đăng ký/đăng nhập/đặt lại mật khẩu, cấu hình hiển thị chatbot, và ảnh công khai trong `/uploads/{logos,chatbot,avatars,items}/*`).
+- `JWT`: yêu cầu Bearer JWT hợp lệ (`HS256`, `exp > now`, `tv === users.token_version`, tài khoản đã xác minh) — mọi vai trò (`staff`, `manager`, `admin`).
+- `manager`: yêu cầu `JWT` với vai trò `manager` hoặc `admin`.
+- `admin`: yêu cầu `JWT` với vai trò `admin`.
+- `+PK`: yêu cầu thêm header **`X-Passkey`** khớp `passkey_hash` bcrypt của người gọi (**không còn nhận `?passkey=` trên query string**; sai 5 lần liên tiếp trả `429` + `Retry-After` trong 5 phút).
 
 | Nhóm | Method & path | Auth | Ghi chú |
 |---|---|---|---|
-| Gốc | `GET /`, `GET /debug/paths` | — | |
-| File | `GET /download/{folder}/{filename}`, `GET /uploads/{path}` | — | Chặn path traversal; folder whitelist như cũ |
-| Auth | `POST /auth/register/request-otp`, `/auth/register/confirm`, `/auth/login`, `/auth/password/request-otp`, `/auth/password/confirm` | — | Thêm rate limit: login 10 lần/phút/IP+tên, OTP 10 lần/10 phút/IP |
-| Auth | `GET /auth/me`, `POST /auth/passkey/request-otp`, `/auth/passkey/confirm` | JWT | |
-| Auth (mới) | `POST /auth/change-password` | JWT | Khác biệt #15; rate limit 5 lần/5 phút |
-| Auth (mới) | `POST /auth/logout` | — | Khác biệt #16 |
-| Users | `GET /users`, `GET/PATCH /users/me`, `POST/DELETE /users/me/avatar` | JWT | Avatar → WebP 800px (GD thay Pillow) |
+| Gốc | `GET /` | — | Kiểm tra sức khỏe dịch vụ |
+| Gốc | `GET /debug/paths` | admin | Chỉ hoạt động khi `APP_DEBUG=true` (mặc định trả `404`) |
+| File | `GET /download/{folder}/{filename}` | JWT | Chặn path traversal (kể cả `\`/`%5C`/`..`/symlink); hỗ trợ `rt_files`, `chat_files`, `chatbot`, `logos`, `avatars`, `items`; kiểm quyền sở hữu/thành viên cho `rt_files`/`chat_files`; gắn `nosniff` + CSP sandbox |
+| File | `GET /uploads/{path}` | — / JWT | Công khai cho `logos`, `chatbot`, `avatars`, `items`; **bắt buộc JWT + kiểm tra bảng `uploaded_files`/thành viên phòng** cho `chat_files`, `rt_files`; luôn gắn `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox` |
+| Auth | `POST /auth/register/request-otp`, `/auth/register/confirm`, `/auth/login`, `/auth/password/request-otp`, `/auth/password/confirm` | — | Rate limit login & OTP; OTP băm HMAC-SHA256 tách miền (`otp-v1`); `password/request-otp` không lộ `"email"`; `password/confirm` nhận `username_or_email` và tăng `token_version` |
+| Auth | `GET /auth/me`, `POST /auth/passkey/request-otp`, `/auth/passkey/confirm`, `POST /auth/change-password` | JWT | `change-password` tăng `token_version` & thu hồi WS `4401`; `passkey/request-otp` rate limit 5 lần/5 phút |
+| Auth | `POST /auth/logout` | — / JWT | Khi có Bearer token hợp lệ: tăng `users.token_version` và ngắt phiên WS (`4401`) |
+| Users | `GET /users`, `GET/PATCH /users/me`, `POST/DELETE /users/me/avatar` | JWT | Escape `%`/`_`/`\` trong LIKE + rate limit tìm kiếm; `GET /users?all=true` yêu cầu `admin`; `PATCH /users/me` chỉ nhận `avatar_url` `http(s)://`; avatar nén WebP 800px và chỉ xóa file cũ khi `ref_count == 0` |
+| Users | `PATCH /users/{userId}/role` | admin+PK | Đổi vai trò `staff`/`manager`/`admin`; chặn hạ admin cuối cùng; hạ quyền tự động tăng `token_version` & ngắt WS `4401` |
 | Chatbot | `GET /api/chatbot/config` | — | Prefix `/api` giữ nguyên (Laravel cấu hình `apiPrefix: ''`) |
-| Chatbot | `PUT /api/chatbot/config` (query `bot_name`, `bot_description`), `POST /api/chatbot/avatar` | admin | |
-| Chatbot | `POST /api/chatbot/files` | JWT | |
-| RT REST | `GET /rt/conversations`, `/rt/conversations/pending`, `POST /rt/conversations/direct`, `GET /rt/conversations/{id}/messages`, `POST …/accept`, `POST …/reject`, `GET …/pinned`, `POST/DELETE …/pin/{mid}`, `POST /rt/files`, `GET /rt/users/lookup`, `GET/POST /rt/messages/{mid}/reactions`, `DELETE /rt/messages/{mid}/reactions/{emoji}` | JWT | lookup 10 req/phút/user |
-| NCC | `GET /suppliers`, `GET /suppliers/{id}/transactions` | — | |
-| NCC | `POST /suppliers`, `PUT /suppliers/{id}` | JWT | |
-| NCC | `DELETE /suppliers/{id}` | JWT+PK | Hàng thuộc NCC bị gỡ `supplier_id` như backref SQLAlchemy |
-| Hàng | `GET /items`, `/items/alerts`, `/items/top-items`, `/items/monthly-trend`, `/items/category-distribution` | — | Response `Item` **không** có `quantity` (pydantic đã loại) — giữ nguyên |
-| Hàng | `POST /items`, `PUT /items/{id}` | JWT | |
-| Hàng | `DELETE /items/{id}` | JWT+PK | Xem khác biệt #4 |
-| Khác | `GET /search/global`, `GET /stock/transactions`, `GET /dashboard/stats` | — | |
-| Khác | `POST /stock/transactions` | JWT | |
-| AI | `POST /ai/chat`, `POST /ai/chat-md` | — | Gemini REST thay SDK; 501 khi thiếu key |
-| Phiếu | `GET /stock/in`, `GET /stock/in/{id}`, `GET /stock/out`, `GET /stock/out/{id}` | — | |
-| Phiếu | `POST /stock/in`, `POST /stock/out` | JWT | Giá vốn FIFO: khác biệt #17. Mã phiếu `{kho}_PN|PX_{mmyy}_{0001}`, retry 5 lần khi trùng |
-| Phiếu | `DELETE /stock/in/{id}`, `DELETE /stock/out/{id}` | JWT+PK | Huỷ = hoàn tồn + ghi giao dịch đảo |
-| Xuất tệp | `POST /export/excel`, `POST /export/pdf` | — | PhpSpreadsheet trên đúng template; PDF bằng Dompdf (font DejaVu, hỗ trợ tiếng Việt) |
-| Công ty | `GET /company`, `POST /company/upload-logo` | — | |
-| Công ty | `POST /company`, `PUT /company` | JWT | |
-| Kho | `GET /warehouses`, `/warehouses/active`, `/warehouses/{id}/inventory` | — | |
-| Kho | `POST /warehouses`, `PUT /warehouses/{id}/set-active` | JWT | |
-| Kho | `PUT /warehouses/{id}`, `DELETE /warehouses/{id}` | **JWT+PK\*** | Thay đổi bảo mật đã duyệt (khác biệt #1) |
-| Báo cáo | `GET /reports/inventory-by-category`, `/reports/monthly-trend`, `/reports/low-stock-items` | — | |
-| Bot chat | `GET/DELETE /chat/messages/{conversation_id}`, `POST /chat/messages`, `PUT /chat/messages/{id}/reactions` | JWT | Quy tắc `bot_` cũ giữ nguyên (mọi id bắt đầu `bot_` đều truy cập được — xem rủi ro) |
+| Chatbot | `PUT /api/chatbot/config`, `POST /api/chatbot/avatar` | admin | Avatar kiểm tra ảnh thật, re-encode WebP (chặn polyglot/XSS) |
+| Chatbot | `POST /api/chatbot/files` | JWT | Ghi chủ sở hữu vào bảng `uploaded_files` |
+| RT REST | `GET /rt/conversations`, `/rt/conversations/pending`, `POST /rt/conversations/direct`, `GET /rt/conversations/{id}/messages`, `POST …/accept`, `POST …/reject`, `GET …/pinned`, `POST/DELETE …/pin/{mid}`, `POST /rt/files`, `GET /rt/users/lookup`, `GET/POST /rt/messages/{mid}/reactions`, `DELETE /rt/messages/{mid}/reactions/{emoji}` | JWT | `lookup` 10 req/phút/user; `/rt/files` ghi `uploaded_files`; `reject(delete_history=true)` chỉ áp dụng hội thoại pending (`403` nếu đã accept) và xóa sạch receipts/reactions/pins; cursor `after`/`before` khóa theo `conversation_id`, `limit` `[1..100]` |
+| NCC | `GET /suppliers`, `GET /suppliers/{id}/transactions` | JWT | Escape LIKE; bỏ phiếu đã hủy ở lịch sử giao dịch |
+| NCC | `POST /suppliers`, `PUT /suppliers/{id}` | manager | Đổi tên NCC tự động cập nhật `stock_in_records.supplier` |
+| NCC | `DELETE /suppliers/{id}` | manager+PK | Hàng thuộc NCC bị gỡ `supplier_id` |
+| Hàng | `GET /items`, `/items/alerts`, `/items/top-items`, `/items/monthly-trend`, `/items/category-distribution` | JWT | `Item` trả đầy đủ `quantity`, `description`, `expiry_date` (`YYYY-MM-DD`, lưu UTC `Y-m-d H:i:s.u`), `purchase_price`, `image_url` |
+| Hàng | `POST /items`, `PUT /items/{id}`, `POST /items/upload-image`, `POST /items/{id}/image` | manager | Sửa trực tiếp `quantity` trong `PUT /items/{id}` yêu cầu `admin`; ảnh sản phẩm nén WebP 800px tối đa 10 MB |
+| Hàng | `DELETE /items/{id}` | manager+PK | Trả `409` nếu đã có giao dịch trong `stock_transactions`; xóa tệp ảnh nếu không còn sản phẩm tham chiếu |
+| Khác | `GET /search/global`, `GET /stock/transactions`, `GET /dashboard/stats` | JWT | Escape LIKE và bỏ phiếu đã hủy trong tìm kiếm toàn cục |
+| Khác | `POST /stock/transactions` | admin | Chặn gán `voucher_id` thủ công (`400`), kiểm tồn tại kho và kiểm tồn khả dụng theo kho khi xuất |
+| AI | `POST /ai/chat`, `POST /ai/chat-md` | JWT | Rate limit 10 req/phút/user; `prompt <= 8000`, `system_instruction <= 2000`; 501 khi thiếu key |
+| Phiếu | `GET /stock/in`, `GET /stock/in/{id}`, `GET /stock/out`, `GET /stock/out/{id}` | JWT | Mặc định lọc bỏ phiếu đã hủy (`include_cancelled=true` để xem tất cả); `date_to` dạng `YYYY-MM-DD` bao gồm trọn ngày |
+| Phiếu | `POST /stock/in`, `POST /stock/out` | JWT | Kiểm tồn tại kho, kiểm tồn khả dụng theo kho $A_w = \min(R_w + U, Q_{\text{global}})$, tính COGS bằng FIFO 2 bước lưu phân bổ `fifo`, sinh mã phiếu số học trong transaction (retry 5 lần) |
+| Phiếu | `DELETE /stock/in/{id}`, `DELETE /stock/out/{id}` | manager+PK | Hủy nguyên tử; `cancelStockIn` trả `409` nếu bất kỳ lô nào đã bị tiêu thụ FIFO; cộng dồn dòng trùng trước khi kiểm tra tồn/dung lượng |
+| Xuất tệp | `POST /export/excel`, `POST /export/pdf` | JWT | Trung hòa công thức Excel (`=`, `+`, `-`, `@`), làm sạch tên file `Content-Disposition`, đọc thông tin công ty từ DB |
+| Công ty | `GET /company` | JWT | |
+| Công ty | `POST /company`, `PUT /company`, `POST /company/upload-logo` | admin | Logo suy diễn đuôi cứng từ định dạng ảnh thật (PNG/JPG/WEBP), kiểm tra kích thước vuông 1:1 và giới hạn pixel |
+| Kho | `GET /warehouses`, `/warehouses/active`, `/warehouses/{id}/inventory` | JWT | Tồn theo kho loại bỏ phiếu đã hủy và dùng `min_stock` của từng mặt hàng |
+| Kho | `PUT /warehouses/{id}/set-active` | manager | |
+| Kho | `PUT /warehouses/{id}` | manager+PK | Đổi mã kho tự động cascade trên `stock_in_records`, `stock_out_records`, `stock_transactions` |
+| Kho | `POST /warehouses` | admin | |
+| Kho | `DELETE /warehouses/{id}` | admin+PK | Trả `409` nếu kho còn phiếu nhập/xuất hoặc giao dịch tham chiếu |
+| Báo cáo | `GET /reports/inventory-by-category`, `/reports/monthly-trend`, `/reports/low-stock-items`, `GET /reports/profit-analysis` | JWT | `profit-analysis` tổng hợp doanh thu, COGS FIFO, lợi nhuận gộp, biên lợi nhuận và định giá tồn FIFO trên **tất cả các kho** (không lọc `is_active`) |
+| Bot chat | `GET/DELETE /chat/messages/{conversation_id}`, `POST /chat/messages`, `PUT /chat/messages/{id}/reactions` | JWT | Khóa cứng theo đúng `bot_{user_id}` của người gọi (`403` với mọi hội thoại khác) |
 | Theme | `GET/PUT /user/preferences` | JWT | |
 
-Lỗi giữ dạng FastAPI: `{"detail": "..."}`; 422 `{"detail": [{type, loc, msg, input, ctx?}]}` (thứ tự field theo model pydantic); 404/405 `Not Found`/`Method Not Allowed`; 500 dạng text `Internal Server Error` khi `APP_DEBUG=false`.
+Lỗi giữ dạng FastAPI: `{"detail": "..."}`; 422 `{"detail": [{type, loc, msg, input, ctx?}]}`; 404/405 `Not Found`/`Method Not Allowed`; 500 dạng an toàn không lộ stack trace khi `APP_DEBUG=false`.
 
-Thời gian: DB lưu UTC naive `Y-m-d H:i:s.u` như SQLAlchemy. Response giữ đúng 3 dạng cũ: naive `…T…[.u]`, `to_utc_iso` `…+00:00`, và pydantic aware `…Z` (các DTO `/rt/*`). Đã đối chiếu từng chỗ bằng test.
+Thời gian: DB lưu UTC naive `Y-m-d H:i:s.u` như SQLAlchemy (`items.expiry_date` lưu UTC `Y-m-d H:i:s.u` và trả `"YYYY-MM-DD"`). Response giữ đúng 3 dạng: naive `…T…[.u]`, `to_utc_iso` `…+00:00`, và pydantic aware `…Z` (các DTO `/rt/*`).
 
 ## WebSocket `/ws/rt?token=<JWT>`
 
-Server: Workerman (`php artisan rt:serve`), **cổng riêng 8001** (mặc định). Client đổi địa chỉ qua `VITE_WS_URL` hoặc tự suy ra từ `VITE_API_BASE_URL` + cổng 8001. Frame `{type, reqId, data}` giữ nguyên; các event client→server: `client:hello`, `conv:join`, `msg:send|edit|delete|react|pin|unpin|read`, `typing`, `conv:sync`, `pong`. Server→client: `server:hello`, `msg:ack|new|delivered|read|edit|edit:ack|delete|delete:ack|react|react:ack|pin:ack|pinned|unpin:ack|unpinned`, `typing`, `conv:sync:result`, `conv:upsert`, `inventory:updated`, `error`, `ping`.
+Server PHP: Workerman (`php artisan rt:serve`), lắng nghe `127.0.0.1:8001` (cấu hình qua `RT_WS_HOST`/`RT_WS_PORT`). Server FastAPI rollback: `/ws/rt` trên cổng `8000`. Cả hai backend đều:
+- Xác thực JWT (`exp`, `tv === users.token_version`) và `users.is_verified` khi handshake lẫn trong vòng đời kết nối; đóng kết nối bằng mã RFC 6455 **`4401`** khi hết hạn hoặc bị thu hồi (`user:kick`).
+- Kiểm tra tư cách thành viên hội thoại trước khi đọc/ghi trên mọi handler (`conv:join`, `msg:send`, `msg:read`, `typing`, `msg:edit`, `msg:delete`, `msg:react`, `msg:pin`, `msg:unpin`, `conv:sync`), giới hạn `conv:sync` `limit` trong `[1, 100]` và khóa `replyToId`/cursor theo `conversation_id`.
+- Xác thực mọi `attachments[*].url` khớp `^/uploads/rt_files/[0-9a-f-]{36}\.[A-Za-z0-9]+$` và kiểm tra quyền sở hữu/thành viên qua bảng `uploaded_files`/`rt_messages`.
+- Kênh nội bộ PHP `127.0.0.1:8002` yêu cầu chữ ký HMAC-SHA256 (khóa dẫn xuất `rt-internal` từ `JWT_SECRET`), dấu thời gian `ts` trong phạm vi ±30 giây, chỉ chấp nhận sự kiện trong allowlist `['inventory:updated', 'user:kick']` và giới hạn kích thước khung.
 
-Quirk `reqId` của bản Python được giữ (client đang chạy với chúng): `client:hello`, lỗi `msg:read` và `conv:sync:result` lấy `reqId` trong `data`; lỗi `conv:join` có `reqId: null`. Token sai: từ chối handshake bằng HTTP 403 như Starlette.
+## Khác biệt kỹ thuật được chấp nhận (`EXPECTED_DIFF_CHECKS`)
 
-`inventory:updated` từ HTTP: tiến trình HTTP gửi một dòng JSON tới `127.0.0.1:8002` (chỉ loopback); WS server phát cho mọi kết nối. WS server tắt thì thao tác kho vẫn thành công, chỉ mất thông báo realtime.
+Sau khi đồng bộ bảo mật, RBAC, FIFO, `uploaded_files` và `profit-analysis` lên cả hai backend, 13 điểm khác biệt còn lại trong `tests/contract/compare_backends.py` đều là khác biệt thuần kỹ thuật giữa bộ phân tích cú pháp / thư viện xử lý ảnh & PDF / cổng WebSocket:
 
-## Khác biệt đã duyệt / sửa lỗi
+| Nhóm | Bước trong `EXPECTED_DIFF_CHECKS` | Lý do kỹ thuật |
+|---|---|---|
+| JSON parser | `login.json_invalid` | Thông điệp lỗi 422 của `json_decode` (PHP) khác `json` (Python) |
+| Xử lý ảnh GD vs Pillow | `avatar.badimage`, `chatbot.avatar.notimage`, `logo.notimage`, `logo.notsquare` | Chuỗi mô tả lỗi ảnh hỏng/không vuông khác nhau giữa GD (PHP) và Pillow (Python) |
+| Thứ tự đuôi tệp | `files.bad_ext`, `rt.files.bad_ext` | Thứ tự danh sách đuôi cho phép trong chuỗi lỗi 400 (mảng cố định vs set) |
+| Thông điệp chi tiết | `item.delete.has_tx`, `otp.reset.resend_within_60s`, `register.retry_after_mail_failure`, `register.confirm.nootp`, `export.too_many` | Khác biệt nhỏ về chuỗi văn bản hoặc trạng thái giả lập SMTP không cấu hình; mọi hành vi và mã trạng thái bảo mật được assert tường minh |
+| Giao thức WS / Export | `ws.badtoken` (HTTP 403/4401), nội dung byte XLSX/PDF | PhpSpreadsheet/Dompdf vs openpyxl/ReportLab (cả hai được kiểm tra magic bytes `PK\x03\x04` và `%PDF-` cùng header `Content-Disposition`); Workerman cổng 8001 vs FastAPI cổng 8000 |
 
-| # | Hành vi | FastAPI | PHP | Lý do |
-|---|---|---|---|---|
-| 1 | Sửa/xoá kho | Chỉ cần JWT; UI so passkey với `123456` | Bắt buộc `X-Passkey` khớp passkey bcrypt của người gọi (không nhận `?passkey=`) | Quyết định đã duyệt trong plan |
-| 2 | Gửi lại OTP reset/passkey trong 60s | 500 (trừ datetime naive và aware) | 429 `Please wait before requesting a new OTP` | Sửa lỗi; dữ liệu không đổi ở cả hai |
-| 3 | Rate limit login/OTP | Không | 429 + `Retry-After` | Yêu cầu bước 4 phase 3 |
-| 4 | Xoá hàng đã có giao dịch kho | 500 (IntegrityError), hàng vẫn còn | 409 `Không thể xóa hàng hoá đã có giao dịch kho`, hàng vẫn còn | Cùng kết quả dữ liệu, mã lỗi rõ |
-| 5 | `DELETE /users/me/avatar` | Không xoá được file (sai đường dẫn theo CWD) | Xoá file trong `data/uploads/avatars` | Sửa lỗi |
-| 6 | 422 JSON hỏng | Thông điệp/vị trí của `json` Python | `JSON decode error` + thông điệp `json_decode` | Khác parser |
-| 7 | Danh sách đuôi file cho phép trong lỗi 400 | Thứ tự ngẫu nhiên (set) | Thứ tự cố định | |
-| 8 | Lỗi ảnh hỏng khi upload avatar | Chuỗi Pillow kèm địa chỉ bộ nhớ | `Failed to process image: cannot identify image file` | |
-| 9 | Nội dung byte XLSX/PDF | openpyxl / ReportLab | PhpSpreadsheet / Dompdf | Header và tên file giống nhau; bố cục PDF tương đương, không giống từng byte |
-| 10 | WebSocket | Cùng cổng 8000 | Cổng 8001 | Quyết định Laravel + Workerman đã duyệt |
-| 11 | `Item` trả thêm `quantity` | pydantic bỏ mất trường này → trang Hàng hoá hiện " /5", lọc "tồn thấp" hỏng | Có `quantity` | Sửa lỗi hiển thị (thêm trường, không đổi trường cũ) |
-| 12 | `/chat/messages/*` | Mọi id bắt đầu `bot_` đều truy cập được → đọc/xoá lịch sử chatbot người khác | Chỉ đúng `bot_<id của mình>`, còn lại 403 | Lỗ hổng lộ dữ liệu; client vốn chỉ dùng id của mình |
-| 13 | Đăng ký khi gửi mail OTP lỗi | User chưa xác minh bị giữ lại → email bị khoá (`Email already exists`) | Huỷ bản ghi của lần thử; tài khoản chưa xác minh có thể yêu cầu lại | Sửa lỗi |
-| 14 | `GET /warehouses/{id}/inventory` | Cộng cả phiếu đã huỷ | Bỏ phiếu đã huỷ | Sửa lỗi số liệu |
-| 15 | `POST /auth/change-password` | Không tồn tại (trang Đổi mật khẩu luôn 404) | Route mới: cần JWT, email phải của chính mình, kiểm mật khẩu cũ, rate limit | Hoàn thiện tính năng client đã có |
-| 16 | `POST /auth/logout` | Không tồn tại (client gọi khi đăng xuất, nhận 404) | Trả `{"message": "Logged out"}` (JWT không trạng thái) | |
-| 17 | Giá vốn FIFO (`cost` trong JSON phiếu xuất) | Mỗi lần xuất đều tính lại từ lô nhập **đầu tiên** → giá vốn sai từ lần xuất thứ hai | Mỗi dòng phiếu xuất lưu phân bổ lô (`fifo`: lô nào, bao nhiêu, giá nào); tồn lô được tính bằng cách replay các phiếu chưa huỷ theo thời gian. Huỷ phiếu xuất chỉ trả lại đúng các lô nó đã lấy; phần vượt lô tính theo giá niêm yết và không tiêu thụ lô nhập sau đó. Phiếu xuất cũ chưa có `fifo` được replay FIFO theo thời điểm tạo | Thay đổi nghiệp vụ, nhánh riêng `claude/fifo-cogs`. Không có API/báo cáo nào đọc `cost` nên không đổi response; chỉ đổi dữ liệu lưu và ghi chú khi huỷ phiếu xuất |
-| 18 | Nhập sai passkey nhiều lần (mọi route `JWT+PK`, `JWT+PK*`) | Không giới hạn: passkey 4 chữ số dò được hết bằng token bị lộ | Sai 5 lần liên tiếp → 429 `Too many attempts. Please wait N seconds` + `Retry-After` trong 5 phút, kể cả khi nhập đúng; nhập đúng trước đó thì bộ đếm về 0 | Sửa lỗ hổng bảo mật; luồng dùng đúng passkey không đổi |
+## Các nợ parity trước đây đã được khắc phục đồng bộ
 
-## Hành vi giữ nguyên dù là lỗi
-
-- `/rt/conversations/{id}/reject` với `delete_history` không xoá reactions/pin (FK không bật, như SQLAlchemy).
-- Nhiều route ghi (company, warehouses create, stock…) chỉ cần đăng nhập, không phân quyền theo role.
+- Toàn bộ 37 route từng để công khai đã được bảo vệ bằng JWT và phân quyền RBAC 3 cấp (`admin > manager > staff`) trên cả PHP lẫn FastAPI.
+- Đã loại bỏ hoàn toàn tham số query `?passkey=`; chỉ chấp nhận header `X-Passkey` kèm giới hạn 5 lần sai / 5 phút.
+- `/rt/conversations/{id}/reject` với `delete_history=true` chỉ cho phép trên hội thoại `pending` (`403` nếu đã chấp nhận) và xóa đồng bộ `rt_message_receipts`, `rt_message_reactions`, `rt_pinned_messages`.
+- Báo cáo lợi nhuận FIFO (`GET /reports/profit-analysis`), ảnh sản phẩm WebP và giá mua (`purchase_price`) đã hoàn thiện đầy đủ ở cả PHP, FastAPI và UI.

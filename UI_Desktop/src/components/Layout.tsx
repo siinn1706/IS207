@@ -1,14 +1,16 @@
-import { ReactNode, useState } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useUIStore } from '../state/ui_store';
 import { useThemeStore } from '../theme/themeStore';
 import { useAuthStore } from '../state/auth_store';
+import { resetUserSession } from '../app/auth_service';
 import { useCompanyStore } from '../state/company_store';
 import ChatWidget from './chat/ChatWidget';
 import SettingsModal from './SettingsModal';
 import GlobalSearch from './GlobalSearch';
 import NotificationsPanel from './NotificationsPanel';
-import { apiLogout, BASE_URL } from '../app/api_client';
+import { apiLogout } from '../app/api_client';
+import { resolveMediaUrl } from '../utils/mediaUrl';
 import Icon from './ui/Icon';
 import { useKeyboardShortcuts, commonShortcuts } from '../hooks/useKeyboardShortcuts';
 import { useNotificationBadges } from '../hooks/useNotificationBadges';
@@ -31,7 +33,7 @@ interface MenuItem {
 export default function Layout({ children }: LayoutProps) {
   const { isSidebarCollapsed, toggleSidebar } = useUIStore();
   const { isDarkMode, toggleDarkMode } = useThemeStore();
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
   const { warehouses, activeWarehouseId } = useCompanyStore();
   const activeWarehouse = warehouses.find(wh => wh.id === activeWarehouseId);
   const navigate = useNavigate();
@@ -40,6 +42,12 @@ export default function Layout({ children }: LayoutProps) {
   const [settingsTab, setSettingsTab] = useState<'general' | 'company' | 'warehouse' | 'account' | 'notifications' | 'about'>('general');
   const [expandedSections, setExpandedSections] = useState<string[]>(['items']);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [avatarError, setAvatarError] = useState(false);
+  const userAvatarSrc = resolveMediaUrl(user?.avatar_url);
+
+  useEffect(() => {
+    setAvatarError(false);
+  }, [userAvatarSrc]);
   
   const badges = useNotificationBadges();
   
@@ -114,8 +122,8 @@ export default function Layout({ children }: LayoutProps) {
     } catch (e) {
       // ignore errors
     } finally {
-      logout();
-      navigate('/login');
+      resetUserSession();
+      navigate('/login', { replace: true });
     }
   };
 
@@ -285,18 +293,12 @@ export default function Layout({ children }: LayoutProps) {
                 className="w-full p-4 flex items-center gap-3 hover:bg-[var(--surface-2)]/70 transition-all duration-150"
               >
                 <div className="w-10 h-10 bg-gradient-to-br from-[var(--primary)] to-blue-600 rounded-full flex items-center justify-center text-white font-bold text-sm ring-2 ring-white/20 overflow-hidden">
-                  {user?.avatar_url ? (
+                  {userAvatarSrc && !avatarError ? (
                     <img 
-                      src={user.avatar_url.startsWith('http') ? user.avatar_url : `${BASE_URL}${user.avatar_url}`} 
+                      src={userAvatarSrc} 
                       alt="Avatar" 
                       className="w-full h-full object-cover"
-                      onError={(e) => {
-                        e.currentTarget.style.display = 'none';
-                        const parent = e.currentTarget.parentElement;
-                        if (parent) {
-                          parent.innerHTML = `<span class="text-sm font-bold">${user?.display_name?.charAt(0).toUpperCase() || user?.username?.charAt(0).toUpperCase() || 'U'}</span>`;
-                        }
-                      }}
+                      onError={() => setAvatarError(true)}
                     />
                   ) : (
                     <span>{user?.display_name?.charAt(0).toUpperCase() || user?.username?.charAt(0).toUpperCase() || 'U'}</span>

@@ -14,10 +14,10 @@ return new class extends Migration
     public function up(): void
     {
         $pdo = DB::connection()->getPdo();
-        $sql = file_get_contents(database_path('schema/legacy.sql'));
+        $sql = (string) file_get_contents(database_path('schema/legacy.sql'));
         $tables = [];
         $indexes = [];
-        foreach (explode(";\n", $sql) as $stmt) {
+        foreach (preg_split('/;\r?\n/', $sql) ?: [] as $stmt) {
             $stmt = trim(preg_replace('/^--.*$/m', '', $stmt));
             if ($stmt === '') {
                 continue;

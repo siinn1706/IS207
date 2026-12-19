@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Support\Legacy;
 use Dompdf\Dompdf;
 use Dompdf\Options;
+use Illuminate\Support\Facades\DB;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
 /** Port of export_service.py: Excel from the same templates, PDF with the same layout. */
@@ -22,35 +24,67 @@ class ExportService
         return number_format(round($n), 0, '', '.');
     }
 
+    /** Neutralize spreadsheet formula triggers (=, +, -, @, even after leading whitespace/control chars). */
+    private static function escapeFormula(mixed $value): string
+    {
+        $s = (string) ($value ?? '');
+        if ($s !== '' && preg_match('/^[\t\r\n ]*[=+\-@]/', $s)) {
+            return "'".$s;
+        }
+
+        return $s;
+    }
+
+    private static function sanitizeSegment(string $value, string $fallback = 'item'): string
+    {
+        $clean = preg_replace('/[^A-Za-z0-9._-]/', '_', str_replace(['/', '\\'], '-', $value)) ?? '';
+        $clean = ltrim($clean, '.');
+
+        return $clean !== '' ? $clean : $fallback;
+    }
+
+    private static function assertVoucherType(array $d): string
+    {
+        $type = (string) ($d['voucher_type'] ?? '');
+        if (! in_array($type, ['PN', 'PX'], true)) {
+            throw new \InvalidArgumentException("Invalid voucher_type: $type");
+        }
+
+        return $type;
+    }
+
     public static function filename(array $d, string $ext): string
     {
-        $dt = Legacy::fromIso($d['voucher_date']) ?? new \DateTimeImmutable('now');
-        $no = str_replace(['/', '\\'], '-', $d['voucher_no']);
-        $wh = str_replace(['/', '\\'], '-', $d['warehouse_code']);
+        $type = self::assertVoucherType($d);
+        $dt = Legacy::fromIso((string) $d['voucher_date']) ?? new \DateTimeImmutable('now');
+        $no = self::sanitizeSegment((string) $d['voucher_no'], 'voucher');
+        $wh = self::sanitizeSegment((string) $d['warehouse_code'], 'WH');
+        $safeExt = self::sanitizeSegment($ext, 'bin');
 
-        return "{$d['voucher_type']}_{$wh}_".$dt->format('Ym')."_$no.$ext";
+        return "{$type}_{$wh}_".$dt->format('Ym')."_$no.$safeExt";
     }
 
     /** @return array{0:string,1:string} [bytes, filename] */
     public static function excel(array $d): array
     {
+        $type = self::assertVoucherType($d);
         $dir = config('khohang.templates_dir');
-        $path = $d['voucher_type'] === 'PN' ? "$dir/Mau_Phieu_Nhap_TEMPLATE.xlsx" : "$dir/Mau_Phieu_Xuat_TEMPLATE.xlsx";
+        $path = $type === 'PN' ? "$dir/Mau_Phieu_Nhap_TEMPLATE.xlsx" : "$dir/Mau_Phieu_Xuat_TEMPLATE.xlsx";
         if (! is_file($path)) {
             throw new \RuntimeException("Template not found: $path");
         }
         $book = IOFactory::load($path);
         $ws = $book->getActiveSheet();
 
-        $ws->setCellValue('F7', $d['voucher_no']);
-        $ws->setCellValue('D2', self::formatDate($d['voucher_date']));
-        $ws->setCellValue('C9', $d['partner_name']);
+        $ws->setCellValueExplicit('F7', self::escapeFormula($d['voucher_no']), DataType::TYPE_STRING);
+        $ws->setCellValueExplicit('D2', self::escapeFormula(self::formatDate($d['voucher_date'])), DataType::TYPE_STRING);
+        $ws->setCellValueExplicit('C9', self::escapeFormula($d['partner_name']), DataType::TYPE_STRING);
         if ($d['invoice_no']) {
-            $ws->setCellValue('E10', $d['invoice_no']);
+            $ws->setCellValueExplicit('E10', self::escapeFormula($d['invoice_no']), DataType::TYPE_STRING);
         }
-        $ws->setCellValue('C11', $d['warehouse_code']);
+        $ws->setCellValueExplicit('C11', self::escapeFormula($d['warehouse_code']), DataType::TYPE_STRING);
         if ($d['warehouse_location']) {
-            $ws->setCellValue('F11', $d['warehouse_location']);
+            $ws->setCellValueExplicit('F11', self::escapeFormula($d['warehouse_location']), DataType::TYPE_STRING);
         }
 
         $total = 0.0;
@@ -60,9 +94,9 @@ class ExportService
                 $it = $d['items'][$i];
                 $total += $it['qty_actual'] * $it['unit_price'];
                 $ws->setCellValue("A$row", $i + 1);
-                $ws->setCellValue("B$row", $it['name']);
-                $ws->setCellValue("D$row", $it['sku']);
-                $ws->setCellValue("E$row", $it['unit']);
+                $ws->setCellValueExplicit("B$row", self::escapeFormula($it['name']), DataType::TYPE_STRING);
+                $ws->setCellValueExplicit("D$row", self::escapeFormula($it['sku']), DataType::TYPE_STRING);
+                $ws->setCellValueExplicit("E$row", self::escapeFormula($it['unit']), DataType::TYPE_STRING);
                 $ws->setCellValue("F$row", $it['qty_doc']);
                 $ws->setCellValue("G$row", $it['qty_actual']);
                 $ws->setCellValue("H$row", $it['unit_price']);
@@ -75,30 +109,49 @@ class ExportService
         $tax = (float) ($d['tax_rate'] ?: 0);
         $taxAmount = $total * $tax / 100;
         $grand = $total + $taxAmount;
-        $ws->setCellValue('B34', $tax > 0 ? 'Thuế '.sprintf('%.0f', $tax).'%' : 'Thuế 0%');
+        $ws->setCellValueExplicit('B34', $tax > 0 ? 'Thuế '.sprintf('%.0f', $tax).'%' : 'Thuế 0%', DataType::TYPE_STRING);
         $ws->setCellValue('I34', $tax > 0 ? $taxAmount : null);
-        $ws->setCellValue('C36', NumberToWordsVi::amount($grand));
+        $ws->setCellValueExplicit('C36', self::escapeFormula(NumberToWordsVi::amount($grand)), DataType::TYPE_STRING);
         if ($d['attachments']) {
-            $ws->setCellValue('C37', $d['attachments']);
+            $ws->setCellValueExplicit('C37', self::escapeFormula($d['attachments']), DataType::TYPE_STRING);
         }
         foreach (['prepared_by' => 'B43', 'receiver' => 'D43', 'storekeeper' => 'F43', 'director' => 'H43'] as $k => $cell) {
             if ($d[$k]) {
-                $ws->setCellValue($cell, $d[$k]);
+                $ws->setCellValueExplicit($cell, self::escapeFormula($d[$k]), DataType::TYPE_STRING);
             }
         }
 
         $writer = IOFactory::createWriter($book, 'Xlsx');
         ob_start();
-        $writer->save('php://output');
+        try {
+            $writer->save('php://output');
+            $bytes = (string) ob_get_contents();
+        } finally {
+            ob_end_clean();
+        }
 
-        return [(string) ob_get_clean(), self::filename($d, 'xlsx')];
+        return [$bytes, self::filename($d, 'xlsx')];
     }
 
     /** @return array{0:string,1:string} [bytes, filename] */
     public static function pdf(array $d): array
     {
+        $type = self::assertVoucherType($d);
         $e = fn ($s) => htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8');
-        $title = $d['voucher_type'] === 'PN' ? 'PHIEU NHAP KHO' : 'PHIEU XUAT KHO';
+        $company = null;
+        try {
+            $company = DB::table('company_info')->orderBy('id')->first();
+        } catch (\Throwable) {
+            $company = null;
+        }
+        $companyName = ($company && trim((string) ($company->name ?? '')) !== '')
+            ? trim((string) $company->name)
+            : 'CONG TY TNHH QUAN LY KHO N3T';
+        $companyAddress = ($company && trim((string) ($company->address ?? '')) !== '')
+            ? trim((string) $company->address)
+            : 'Duong Dai hoc, P. Linh Trung, TP. Thu Duc';
+
+        $title = $type === 'PN' ? 'PHIEU NHAP KHO' : 'PHIEU XUAT KHO';
         $rows = '';
         $total = 0.0;
         foreach ($d['items'] as $i => $it) {
@@ -138,8 +191,8 @@ table { border-collapse: collapse; }
 .info td { font-size: 9px; padding: 0 4px 5px; } .sum { margin-left: auto; } .sum td { font-size: 9px; padding: 2px 4px; }
 .sig { width: 100%; margin-top: 20px; } .sig td { text-align: center; width: 25%; padding-bottom: 10px; }
 </style></head><body>
-<p class="h">CONG TY TNHH QUAN LY KHO N3T</p>
-<p>Dia chi: Duong Dai hoc, P. Linh Trung, TP. Thu Duc</p>
+<p class="h">{$e($companyName)}</p>
+<p>Dia chi: {$e($companyAddress)}</p>
 <p class="t">{$title}</p>
 <table class="info">
 <tr><td class="r">So phieu:</td><td>{$e($d['voucher_no'])}</td><td class="r">Ngay:</td><td>{$e(self::formatDate($d['voucher_date']))}</td></tr>

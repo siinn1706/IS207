@@ -7,7 +7,8 @@
 
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { useAuthStore } from './auth_store';
+import { useAuthStore, getSessionGeneration } from './auth_store';
+import { clearNotificationCache } from '../services/notification_engine';
 import { 
   Notification, 
   NotificationCounts, 
@@ -52,7 +53,7 @@ interface NotificationsState {
   markAllRead: (module?: NotificationModule) => void;
   dismiss: (id: string, until?: string) => void;
   deleteNotification: (id: string) => void;
-  setLastSeen: (module: NotificationModule, timestamp?: string) => void;
+  setLastSeen: (module: string, timestamp?: string) => void;
   updateConfig: (config: Partial<NotificationConfig>) => void;
   startPolling: () => void;
   stopPolling: () => void;
@@ -69,7 +70,7 @@ function computeCounts(
   readMap: Record<string, string>,
   dismissedUntilMap: Record<string, string>
 ): NotificationCounts {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
   
   const active = notifications.filter(n => {
     // Unread
@@ -77,7 +78,8 @@ function computeCounts(
     
     // Not dismissed or dismissed period expired
     const dismissedUntil = dismissedUntilMap[n.id];
-    if (dismissedUntil && dismissedUntil > now) return false;
+    const dismissedUntilMs = dismissedUntil ? Date.parse(dismissedUntil) : 0;
+    if (dismissedUntil && !Number.isNaN(dismissedUntilMs) && dismissedUntilMs > nowMs) return false;
     
     return true;
   });
@@ -170,7 +172,7 @@ function cleanupExpiredEntries(
   readMap: Record<string, string>,
   dismissedUntilMap: Record<string, string>
 ): { readMap: Record<string, string>; dismissedUntilMap: Record<string, string> } {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
   const activeIds = new Set(notifications.map(n => n.id));
   
   // Keep only active notification entries
@@ -181,8 +183,10 @@ function cleanupExpiredEntries(
     if (readMap[id]) {
       cleanReadMap[id] = readMap[id];
     }
-    if (dismissedUntilMap[id] && dismissedUntilMap[id] > now) {
-      cleanDismissedMap[id] = dismissedUntilMap[id];
+    const dismissedUntil = dismissedUntilMap[id];
+    const dismissedUntilMs = dismissedUntil ? Date.parse(dismissedUntil) : 0;
+    if (dismissedUntil && !Number.isNaN(dismissedUntilMs) && dismissedUntilMs > nowMs) {
+      cleanDismissedMap[id] = dismissedUntil;
     }
   }
   
@@ -238,6 +242,8 @@ export const useNotificationsStore = create<NotificationsState>()(
       },
       
       refresh: async () => {
+        const gen = getSessionGeneration();
+        if (!useAuthStore.getState().token) return;
         set({ isLoading: true, error: null });
         
         try {
@@ -245,12 +251,16 @@ export const useNotificationsStore = create<NotificationsState>()(
           const { buildAllNotifications } = await import('../services/notification_engine');
           
           const notifications = await buildAllNotifications(get().config);
+          if (gen !== getSessionGeneration()) return;
           get().setNotifications(notifications);
         } catch (error) {
+          if (gen !== getSessionGeneration()) return;
           console.error('[NotificationsStore] Refresh error:', error);
           set({ error: error instanceof Error ? error.message : 'Unknown error' });
         } finally {
-          set({ isLoading: false });
+          if (gen === getSessionGeneration()) {
+            set({ isLoading: false });
+          }
         }
       },
       
@@ -332,7 +342,7 @@ export const useNotificationsStore = create<NotificationsState>()(
         });
       },
       
-      setLastSeen: (module: NotificationModule, timestamp?: string) => {
+      setLastSeen: (module: string, timestamp?: string) => {
         const ts = timestamp || new Date().toISOString();
         set({
           lastSeenMap: { ...get().lastSeenMap, [module]: ts },
@@ -372,6 +382,7 @@ export const useNotificationsStore = create<NotificationsState>()(
       
       clearForUser: () => {
         get().stopPolling();
+        clearNotificationCache();
         set({
           notifications: [],
           counts: {
@@ -388,6 +399,7 @@ export const useNotificationsStore = create<NotificationsState>()(
           readMap: {},
           lastSeenMap: {},
           dismissedUntilMap: {},
+          isLoading: false,
           lastRefresh: null,
           error: null,
         });
@@ -412,15 +424,14 @@ export const useNotificationsStore = create<NotificationsState>()(
 );
 
 // ==================== INIT ON AUTH ====================
-// Auto start/stop polling khi user login/logout
-useAuthStore.subscribe((state) => {
+// Only start polling when authenticated user identity changes; logout cleanup is handled by resetUserSession
+useAuthStore.subscribe((state, prevState) => {
+  if (state.user?.id === prevState.user?.id) return;
   const notifStore = useNotificationsStore.getState();
-  
-  if (state.user) {
-    // User logged in -> start polling
+
+  if (state.user && state.token) {
     notifStore.startPolling();
   } else {
-    // User logged out -> stop and clear
-    notifStore.clearForUser();
+    notifStore.stopPolling();
   }
 });

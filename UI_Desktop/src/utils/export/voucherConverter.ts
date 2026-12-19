@@ -12,6 +12,7 @@ import type { VoucherExportData, VoucherItem } from '../../app/exportApi';
  */
 export interface StockInRecord {
   id: string;
+  warehouse_code?: string;
   supplier: string;
   date: string;
   note: string;
@@ -35,6 +36,7 @@ export interface StockInRecord {
  */
 export interface StockOutRecord {
   id: string;
+  warehouse_code?: string;
   recipient: string;
   purpose: string;
   date: string;
@@ -54,13 +56,15 @@ export interface StockOutRecord {
 }
 
 /**
- * Generate voucher number from record ID
- * VD: SI001 -> PN-000001, SO002 -> PX-000002
+ * Generate voucher number from trailing digits of record ID (e.g. K1_PN_1226_0042 -> PN-000042)
+ * or preserve recordId when no trailing numeric sequence exists.
  */
 function generateVoucherNo(recordId: string, type: 'PN' | 'PX'): string {
-  const numMatch = recordId.match(/\d+/);
-  const num = numMatch ? numMatch[0].padStart(6, '0') : '000001';
-  return `${type}-${num}`;
+  const trailingMatch = recordId.match(/(\d+)$/);
+  if (trailingMatch) {
+    return `${type}-${trailingMatch[1].padStart(6, '0')}`;
+  }
+  return recordId.trim() || `${type}-000001`;
 }
 
 /**

@@ -3,13 +3,11 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { apiGetStockTransactions, StockTransaction } from '../../app/api_client';
-import { useThemeStore } from '../../theme/themeStore';
 
 export default function Stock_InOut_Page() {
   const [transactions, setTransactions] = useState<StockTransaction[]>([]);
   const [loading, setLoading] = useState(true);
   const navigate = useNavigate();
-  const isDarkMode = useThemeStore((state) => state.isDarkMode);
 
   useEffect(() => {
     apiGetStockTransactions()
@@ -77,7 +75,13 @@ export default function Stock_InOut_Page() {
                   <td className="px-4 py-3 text-right text-[var(--text-1)]">{tran.quantity}</td>
                   <td className="px-4 py-3 text-[var(--text-1)]">{tran.note || '-'}</td>
                   <td className="px-4 py-3 text-center">
-                    <button className="px-3 py-1.5 rounded-[var(--radius-sm)] bg-primary/10 border border-primary/30 text-primary font-medium transition-all duration-[180ms] hover:bg-primary/20 active:scale-[0.98]">Chi tiết</button>
+                    <button
+                      type="button"
+                      onClick={() => navigate(tran.type === 'in' ? '/stock/in' : '/stock/out')}
+                      className="px-3 py-1.5 rounded-[var(--radius-sm)] bg-primary/10 border border-primary/30 text-primary font-medium transition-all duration-[180ms] hover:bg-primary/20 active:scale-[0.98]"
+                    >
+                      Chi tiết
+                    </button>
                   </td>
                 </tr>
               ))

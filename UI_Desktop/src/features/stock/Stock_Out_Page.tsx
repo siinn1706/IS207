@@ -7,17 +7,25 @@
  * - Modal tạo phiếu xuất kho mới (xuất nhiều sản phẩm cùng lúc)
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Modal from '../../components/ui/Modal';
 import CustomSelect from '../../components/ui/CustomSelect';
 import DatePicker from '../../components/ui/DatePicker';
 import ProductCodeInput from '../../components/ui/ProductCodeInput';
 import PasskeyModal from '../../components/ui/PasskeyModal';
 import Icon from '../../components/ui/Icon';
-import { ProductLookupResult } from '../../app/product_lookup';
+import { ProductLookupResult, clearProductCache } from '../../app/product_lookup';
 import { ExportVoucherButtons } from '../../components/export/ExportVoucherButtons';
 import { stockOutToVoucherData } from '../../utils/export/voucherConverter';
-import { apiGetStockOutRecords, apiCreateStockOut, apiDeleteStockOut, StockOutRecord as APIStockOutRecord } from '../../app/api_client';
+import {
+  apiGetStockOutRecords,
+  apiCreateStockOut,
+  apiDeleteStockOut,
+  ApiError,
+  hasMinRole,
+} from '../../app/api_client';
+import { rtWSClient } from '../../services/rt_ws_client';
+import { useAuthStore } from '../../state/auth_store';
 import { useCompanyStore } from '../../state/company_store';
 import { showSuccess, showError, showWarning } from '../../utils/toast';
 
@@ -91,7 +99,23 @@ const createEmptyRow = (): ProductRow => ({
   sellPrice: '', // Giá bán cho trường hợp "Bán hàng"
 });
 
+const getLocalDateString = (date: Date = new Date()): string => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
 const formatDate = (dateString: string): string => {
+  const datePart = dateString.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
+    const [year, month, day] = datePart.split('-').map(Number);
+    return new Date(year, month - 1, day).toLocaleDateString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+  }
   const date = new Date(dateString);
   return date.toLocaleDateString('vi-VN', {
     day: '2-digit',
@@ -105,6 +129,8 @@ const formatDate = (dateString: string): string => {
 // ============================================
 
 export default function Stock_Out_Page() {
+  const user = useAuthStore((state) => state.user);
+  const canCancelVoucher = hasMinRole(user?.role, 'manager');
   // Company store - lấy kho active
   const { warehouses, activeWarehouseId } = useCompanyStore();
   const activeWarehouse = warehouses.find(wh => wh.id === activeWarehouseId);
@@ -122,10 +148,12 @@ export default function Stock_Out_Page() {
   // Modal states
   const [showModal, setShowModal] = useState(false);
   const [products, setProducts] = useState<ProductRow[]>([createEmptyRow()]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [batchInfo, setBatchInfo] = useState({
     recipient: '',
     purpose: '',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateString(),
     note: '',
     tax_rate: 0,
     payment_method: 'tiền_mặt' as 'tiền_mặt' | 'chuyển_khoản' | 'công_nợ',
@@ -140,13 +168,11 @@ export default function Stock_Out_Page() {
   // Delete passkey modal
   const [showDeletePasskeyModal, setShowDeletePasskeyModal] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteRetryAfter, setDeleteRetryAfter] = useState<number | null>(null);
 
-  // Load data
-  useEffect(() => {
-    loadRecords();
-  }, []);
-
-  const loadRecords = async () => {
+  const loadRecords = useCallback(async () => {
     setLoading(true);
     try {
       const data = await apiGetStockOutRecords();
@@ -162,21 +188,32 @@ export default function Stock_Out_Page() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  // Load data & subscribe to realtime inventory updates
+  useEffect(() => {
+    loadRecords();
+    const handleInventoryUpdated = () => {
+      clearProductCache();
+      loadRecords();
+    };
+    rtWSClient.on('inventory:updated', handleInventoryUpdated);
+    return () => {
+      rtWSClient.off('inventory:updated', handleInventoryUpdated);
+    };
+  }, [loadRecords]);
 
   // Product row handlers
   const addProduct = () => {
-    setProducts([...products, createEmptyRow()]);
+    setProducts(prev => [...prev, createEmptyRow()]);
   };
 
   const removeProduct = (id: string) => {
-    if (products.length > 1) {
-      setProducts(products.filter(p => p.id !== id));
-    }
+    setProducts(prev => (prev.length > 1 ? prev.filter(p => p.id !== id) : prev));
   };
 
   const updateProduct = (id: string, updates: Partial<ProductRow>) => {
-    setProducts(products.map(p => p.id === id ? { ...p, ...updates } : p));
+    setProducts(prev => prev.map(p => p.id === id ? { ...p, ...updates } : p));
   };
 
   const handleProductFound = (rowId: string, product: ProductLookupResult) => {
@@ -204,50 +241,96 @@ export default function Stock_Out_Page() {
   // Delete handlers
   const handleDeleteClick = (id: string) => {
     setPendingDeleteId(id);
+    setDeleteError(null);
+    setDeleteRetryAfter(null);
     setShowDeletePasskeyModal(true);
   };
   
   const handleDeleteConfirm = async (passkey: string) => {
-    if (!pendingDeleteId) return;
-    
+    if (!pendingDeleteId || isDeleting) return;
+
+    setIsDeleting(true);
+    setDeleteError(null);
+    setDeleteRetryAfter(null);
+
     try {
       await apiDeleteStockOut(pendingDeleteId, passkey);
-      setRecords(records.filter(r => r.id !== pendingDeleteId));
-      showSuccess('Đã xóa phiếu xuất kho thành công!');
-    } catch (error) {
-      console.error('Delete stock out error:', error);
-      showError(error instanceof Error ? error.message : 'Không thể xóa phiếu xuất kho!');
-    } finally {
+      clearProductCache();
+      await loadRecords();
       setShowDeletePasskeyModal(false);
       setPendingDeleteId(null);
+      showSuccess('Đã hủy phiếu xuất kho thành công!');
+    } catch (error) {
+      console.error('Delete stock out error:', error);
+      const message = error instanceof Error ? error.message : 'Không thể hủy phiếu xuất kho!';
+      setDeleteError(message);
+      if (error instanceof ApiError && error.status === 429 && error.retryAfter) {
+        setDeleteRetryAfter(error.retryAfter);
+      }
+      showError(message);
+    } finally {
+      setIsDeleting(false);
     }
   };
   
   const handleDeleteCancel = () => {
+    if (isDeleting) return;
     setShowDeletePasskeyModal(false);
     setPendingDeleteId(null);
+    setDeleteError(null);
+    setDeleteRetryAfter(null);
   };
 
   // Kiểm tra có phải bán hàng không
   const isSale = batchInfo.purpose === 'Bán hàng';
 
+  // Cộng dồn số lượng xuất theo từng SKU/itemId để phát hiện vượt tồn khi chọn trùng mã
+  const aggregatedQtyBySku = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const row of products) {
+      const key = row.itemId || row.itemCode.trim().toLowerCase();
+      if (!key) continue;
+      const qty = parseInt(row.quantity, 10);
+      if (Number.isInteger(qty) && qty > 0) {
+        totals.set(key, (totals.get(key) ?? 0) + qty);
+      }
+    }
+    return totals;
+  }, [products]);
+
   // Submit handler
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
 
     // Kiểm tra warehouse
     if (!activeWarehouse) {
       showWarning('Vui lòng chọn kho hàng trước khi tạo phiếu xuất!');
       return;
     }
-    
-    const validProducts = products.filter(p => 
-      p.itemName && p.itemCode && p.quantity && p.unit
+
+    const filledRows = products.filter(
+      p => p.itemCode.trim() || p.itemName.trim() || p.quantity.trim()
     );
-    
-    if (validProducts.length === 0) {
+
+    if (filledRows.length === 0) {
       showWarning('Vui lòng nhập ít nhất 1 sản phẩm!');
       return;
+    }
+
+    const unverifiedRows = filledRows.filter(p => !p.itemId || !p.isLookedUp || !p.unit);
+    if (unverifiedRows.length > 0) {
+      showWarning('Vui lòng tra cứu và chọn sản phẩm hợp lệ từ danh mục (nhấn Enter hoặc nút tìm kiếm)!');
+      return;
+    }
+
+    for (const row of filledRows) {
+      const qtyStr = row.quantity.trim();
+      const qty = Number(qtyStr);
+      if (!/^\d+$/.test(qtyStr) || !Number.isInteger(qty) || qty <= 0) {
+        showWarning(`Số lượng của "${row.itemName || row.itemCode}" phải là số nguyên lớn hơn 0!`);
+        return;
+      }
     }
 
     if (!batchInfo.recipient.trim()) {
@@ -255,59 +338,94 @@ export default function Stock_Out_Page() {
       return;
     }
 
-    // Kiểm tra vượt tồn kho
-    const overStockProducts = validProducts.filter(p => 
-      p.availableStock !== null && parseInt(p.quantity) > p.availableStock
+    // Cộng dồn số lượng trùng SKU trước khi kiểm tra tồn kho
+    const stockCheckMap = new Map<string, { code: string; name: string; totalQty: number; available: number }>();
+    for (const row of filledRows) {
+      if (row.availableStock === null) continue;
+      const key = row.itemId || row.itemCode.trim().toLowerCase();
+      const qty = parseInt(row.quantity.trim(), 10);
+      const existing = stockCheckMap.get(key);
+      if (existing) {
+        existing.totalQty += qty;
+        existing.available = Math.min(existing.available, row.availableStock);
+      } else {
+        stockCheckMap.set(key, {
+          code: row.itemCode,
+          name: row.itemName,
+          totalQty: qty,
+          available: row.availableStock,
+        });
+      }
+    }
+
+    const overStockItems = Array.from(stockCheckMap.values()).filter(
+      entry => entry.totalQty > entry.available
     );
-    
-    if (overStockProducts.length > 0) {
-        showError(`Có ${overStockProducts.length} sản phẩm vượt quá số lượng tồn kho!`);
+    if (overStockItems.length > 0) {
+      const first = overStockItems[0];
+      showError(
+        `Sản phẩm "${first.name}" (${first.code}) xuất tổng ${first.totalQty} vượt quá tồn kho hiện có (${first.available})!`
+      );
       return;
     }
 
-    // Nếu bán hàng, phải nhập giá bán cho tất cả sản phẩm
+    // Nếu bán hàng, phải nhập giá bán hợp lệ cho tất cả sản phẩm
     if (isSale) {
-      const missingPriceProducts = validProducts.filter(p => !p.sellPrice || parseFloat(p.sellPrice) <= 0);
-      if (missingPriceProducts.length > 0) {
-        showWarning(`Vui lòng nhập giá bán cho tất cả ${missingPriceProducts.length} sản phẩm!`);
+      for (const row of filledRows) {
+        const sellPrice = Number(row.sellPrice);
+        if (!row.sellPrice.trim() || !Number.isFinite(sellPrice) || sellPrice <= 0) {
+          showWarning(`Vui lòng nhập giá bán hợp lệ (> 0) cho "${row.itemName || row.itemCode}"!`);
+          return;
+        }
+      }
+      if (!Number.isFinite(batchInfo.tax_rate) || batchInfo.tax_rate < 0 || batchInfo.tax_rate > 100) {
+        showWarning('Thuế suất phải nằm trong khoảng 0% đến 100%!');
         return;
       }
     }
+
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
 
     try {
       // Gọi API tạo phiếu xuất kho
       const newRecord = await apiCreateStockOut({
         warehouse_code: activeWarehouse.code,
-        recipient: batchInfo.recipient,
+        recipient: batchInfo.recipient.trim(),
         purpose: batchInfo.purpose || 'Khác',
         date: batchInfo.date,
         note: batchInfo.note,
-        tax_rate: batchInfo.tax_rate,
+        tax_rate: isSale ? batchInfo.tax_rate : 0,
         payment_method: batchInfo.payment_method,
         payment_bank_account: batchInfo.payment_method === 'chuyển_khoản' ? batchInfo.payment_bank_account : undefined,
         payment_bank_name: batchInfo.payment_method === 'chuyển_khoản' ? batchInfo.payment_bank_name : undefined,
-        items: validProducts.map(p => ({
+        items: filledRows.map(p => ({
           item_id: p.itemId,
           item_code: p.itemCode,
           item_name: p.itemName,
-          quantity: parseInt(p.quantity),
+          quantity: parseInt(p.quantity.trim(), 10),
           unit: p.unit,
-          sell_price: isSale ? parseFloat(p.sellPrice) || 0 : undefined,
+          sell_price: isSale ? parseFloat(p.sellPrice) : undefined,
         })),
       });
+
+      clearProductCache();
 
       // Thêm vào danh sách local
       const convertedRecord: StockOutRecord = {
         ...newRecord,
         status: newRecord.status as 'completed' | 'pending' | 'cancelled',
       };
-      setRecords([convertedRecord, ...records]);
+      setRecords(prev => [convertedRecord, ...prev]);
       setShowModal(false);
       resetForm();
       showSuccess('Xuất kho thành công!');
     } catch (error) {
       console.error('Lỗi tạo phiếu xuất:', error);
       showError(error instanceof Error ? error.message : 'Không thể tạo phiếu xuất kho');
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -316,7 +434,7 @@ export default function Stock_Out_Page() {
     setBatchInfo({
       recipient: '',
       purpose: '',
-      date: new Date().toISOString().split('T')[0],
+      date: getLocalDateString(),
       note: '',
       tax_rate: 0,
       payment_method: 'tiền_mặt',
@@ -374,6 +492,8 @@ export default function Stock_Out_Page() {
           <p className="text-[13px] text-[var(--text-3)] mt-1">Quản lý các phiếu xuất kho</p>
         </div>
         <button
+          type="button"
+          data-shortcut="add"
           onClick={handleOpenModal}
           className="flex items-center gap-2 h-11 px-5 rounded-[var(--radius-lg)] bg-[var(--warning)] text-white font-medium hover:opacity-90 transition-opacity"
         >
@@ -513,18 +633,22 @@ export default function Stock_Out_Page() {
                     <td className="px-4 py-3.5 text-center">
                       <div className="flex items-center justify-center gap-2">
                         <button
+                          type="button"
                           onClick={() => handleViewDetail(record)}
                           className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--primary-light)] text-[var(--primary)] text-[13px] font-medium border border-[var(--primary)]/20 hover:border-[var(--primary)]/40 transition-colors"
                         >
                           Chi tiết
                         </button>
-                        <button
-                          onClick={() => handleDeleteClick(record.id)}
-                          className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
-                          title="Xóa phiếu"
-                        >
-                          <Icon name="trash" size="sm" />
-                        </button>
+                        {canCancelVoucher && record.status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteClick(record.id)}
+                            className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--danger-light)] text-[var(--danger)] text-[13px] font-medium border border-[var(--danger)]/20 hover:border-[var(--danger)]/40 transition-colors"
+                            title="Hủy phiếu"
+                          >
+                            <Icon name="trash" size="sm" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -624,9 +748,11 @@ export default function Stock_Out_Page() {
 
             {/* Product Rows */}
             <div className="divide-y divide-dashed divide-[var(--border)]">
-              {products.map((product, index) => {
-                const qtyNum = parseInt(product.quantity) || 0;
-                const isOverStock = product.availableStock !== null && qtyNum > product.availableStock;
+              {products.map((product) => {
+                const qtyNum = parseInt(product.quantity, 10) || 0;
+                const skuKey = product.itemId || product.itemCode.trim().toLowerCase();
+                const aggregatedQty = skuKey ? (aggregatedQtyBySku.get(skuKey) ?? qtyNum) : qtyNum;
+                const isOverStock = product.availableStock !== null && aggregatedQty > product.availableStock;
                 const lineTotal = isSale ? qtyNum * (parseFloat(product.sellPrice) || 0) : 0;
 
                 return (
@@ -634,7 +760,15 @@ export default function Stock_Out_Page() {
                     {/* Mã hàng */}
                     <ProductCodeInput
                       value={product.itemCode}
-                      onChange={(val) => updateProduct(product.id, { itemCode: val })}
+                      onChange={(val) =>
+                        updateProduct(product.id, {
+                          itemCode: val,
+                          itemId: '',
+                          unit: '',
+                          availableStock: null,
+                          isLookedUp: false,
+                        })
+                      }
                       onProductFound={(p) => handleProductFound(product.id, p)}
                       onProductNotFound={() => handleProductNotFound(product.id)}
                       placeholder="Mã SKU"
@@ -645,7 +779,15 @@ export default function Stock_Out_Page() {
                     {/* Tên hàng - Cho phép tìm kiếm */}
                     <ProductCodeInput
                       value={product.itemName}
-                      onChange={(val) => updateProduct(product.id, { itemName: val })}
+                      onChange={(val) =>
+                        updateProduct(product.id, {
+                          itemName: val,
+                          itemId: '',
+                          unit: '',
+                          availableStock: null,
+                          isLookedUp: false,
+                        })
+                      }
                       onProductFound={(p) => handleProductFound(product.id, p)}
                       onProductNotFound={() => handleProductNotFound(product.id)}
                       placeholder="Tên hàng hoá"
@@ -885,15 +1027,19 @@ export default function Stock_Out_Page() {
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
-                className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors"
+                disabled={isSubmitting}
+                className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors disabled:opacity-50"
               >
                 Hủy
               </button>
               <button
                 type="submit"
-                className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--warning)] text-white font-medium hover:opacity-90 transition-opacity"
+                disabled={isSubmitting}
+                className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--warning)] text-white font-medium hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Xác nhận xuất kho ({products.filter(p => p.itemCode && p.quantity).length} sản phẩm)
+                {isSubmitting
+                  ? 'Đang lưu...'
+                  : `Xác nhận xuất kho (${products.filter(p => p.itemId && p.quantity).length} sản phẩm)`}
               </button>
             </div>
           </div>
@@ -975,10 +1121,10 @@ export default function Stock_Out_Page() {
                         {selectedRecord.purpose === 'Bán hàng' && (
                           <>
                             <td className="px-3 py-2.5 text-[13px] text-[var(--text-1)] text-right">
-                              {item.sell_price ? item.sell_price.toLocaleString('vi-VN') + 'đ' : '—'}
+                              {item.sell_price != null ? item.sell_price.toLocaleString('vi-VN') + 'đ' : '—'}
                             </td>
                             <td className="px-3 py-2.5 text-[13px] text-[var(--success)] text-right font-medium">
-                              {item.sell_price ? (item.quantity * item.sell_price).toLocaleString('vi-VN') + 'đ' : '—'}
+                              {item.sell_price != null ? (item.quantity * item.sell_price).toLocaleString('vi-VN') + 'đ' : '—'}
                             </td>
                           </>
                         )}
@@ -1027,12 +1173,19 @@ export default function Stock_Out_Page() {
 
             {/* Action Buttons */}
             <div className="flex justify-between pt-3 border-t border-[var(--border)]">
-              {/* Export buttons - NEW TEMPLATE-BASED */}
-              {selectedRecord && (
-                <ExportVoucherButtons 
-                  data={stockOutToVoucherData(selectedRecord, 'K01', 'Kho chính Thủ Đức', selectedRecord.tax_rate ?? 0)}
-                />
-              )}
+              {/* Export buttons */}
+              {selectedRecord && (() => {
+                const matchedWarehouse = warehouses.find(
+                  (wh) => wh.code === selectedRecord.warehouse_code
+                ) || activeWarehouse;
+                const warehouseCode = selectedRecord.warehouse_code || matchedWarehouse?.code || '';
+                const warehouseLocation = matchedWarehouse?.address || matchedWarehouse?.name || '';
+                return (
+                  <ExportVoucherButtons 
+                    data={stockOutToVoucherData(selectedRecord, warehouseCode, warehouseLocation, selectedRecord.tax_rate ?? 0)}
+                  />
+                );
+              })()}
 
               {/* Close button */}
               <button
@@ -1051,7 +1204,10 @@ export default function Stock_Out_Page() {
         isOpen={showDeletePasskeyModal}
         onClose={handleDeleteCancel}
         onConfirm={handleDeleteConfirm}
-        title="Xác nhận xóa phiếu xuất kho"
+        loading={isDeleting}
+        error={deleteError}
+        retryAfter={deleteRetryAfter}
+        title="Xác nhận hủy phiếu xuất kho"
         message="Vui lòng nhập Passkey 6 chữ số để xác thực"
       />
     </div>

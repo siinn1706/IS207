@@ -22,6 +22,17 @@ interface AuthState {
   refreshUser: (user: User) => void;
 }
 
+let sessionGeneration = 0;
+
+export function getSessionGeneration(): number {
+  return sessionGeneration;
+}
+
+export function bumpSessionGeneration(): number {
+  sessionGeneration += 1;
+  return sessionGeneration;
+}
+
 // Migration helper: Convert old user data format to new format
 function migrateUserData(data: any): any {
   if (data?.state?.user) {
@@ -91,13 +102,16 @@ export const useAuthStore = create<AuthState>()(
           isRemembered: remember,
         }),
 
-      logout: () =>
+      logout: () => {
+        localStorage.removeItem('auth_token');
+        localStorage.removeItem('auth_user');
         set({
           isAuthenticated: false,
           user: null,
           token: null,
           isRemembered: false,
-        }),
+        });
+      },
 
       refreshUser: (user) =>
         set((state) => ({

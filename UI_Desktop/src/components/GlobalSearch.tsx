@@ -11,14 +11,16 @@ export default function GlobalSearch() {
   const searchRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
-  const { search, results, isSearching } = useGlobalSearch();
+  const { search, results, isSearching, clearResults } = useGlobalSearch();
 
   // Search on query change
   useEffect(() => {
     if (query.trim()) {
       search(query);
+    } else {
+      clearResults();
     }
-  }, [query, search]);
+  }, [query, search, clearResults]);
 
   // Close on outside click
   useEffect(() => {
@@ -104,8 +106,10 @@ export default function GlobalSearch() {
         </span>
         {query && (
           <button
+            type="button"
             onClick={() => {
               setQuery('');
+              clearResults();
               setIsOpen(false);
             }}
             className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--text-3)] hover:text-[var(--text-1)] transition-colors"
@@ -143,6 +147,7 @@ export default function GlobalSearch() {
               {results.map((result) => (
                 <button
                   key={`${result.type}-${result.id}`}
+                  type="button"
                   onClick={() => handleResultClick(result)}
                   className="w-full px-4 py-3 text-left hover:bg-[var(--surface-2)] transition-colors flex items-center gap-3"
                 >

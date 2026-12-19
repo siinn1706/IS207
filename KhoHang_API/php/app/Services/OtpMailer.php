@@ -23,7 +23,9 @@ class OtpMailer
                 'transport' => 'smtp', 'host' => $c['host'], 'port' => $c['port'],
                 'username' => $c['user'], 'password' => $c['pass'], 'timeout' => 20,
                 'scheme' => $c['port'] === 465 ? 'smtps' : 'smtp',
+                'require_tls' => $c['port'] === 587,
             ]]);
+            Mail::purge('khohang_smtp');
             Mail::mailer('khohang_smtp')->html($html, function ($m) use ($to, $subject) {
                 $m->to($to)->subject($subject)->from(config('khohang.smtp.from'));
             });

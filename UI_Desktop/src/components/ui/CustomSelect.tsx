@@ -122,17 +122,7 @@ export default function CustomSelect({
       if (left < 8) {
         left = 8;
       }
-      
-      console.log('CustomSelect positioning:', {
-        trigger: { top: rect.top, bottom: rect.bottom, left: rect.left, width: rect.width, height: rect.height },
-        viewport: { width: viewportWidth, height: viewportHeight },
-        calculated: { top, left, width: rect.width },
-        shouldFlip,
-        menuHeight,
-        spaceBelow,
-        spaceAbove
-      });
-      
+
       setMenuPosition({
         top,
         left,

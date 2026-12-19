@@ -15,7 +15,9 @@ class NumberToWordsVi
 
     private const SCALES = ['', 'nghìn', 'triệu', 'tỷ', 'nghìn tỷ', 'triệu tỷ'];
 
-    private static function group(int $num): string
+    private const MAX_SUPPORTED = 1000000000000000000;
+
+    private static function group(int $num, bool $isLeading = true): string
     {
         if ($num === 0) {
             return '';
@@ -30,6 +32,8 @@ class NumberToWordsVi
             if ($rem > 0) {
                 $r .= ' ';
             }
+        } elseif (! $isLeading && $rem > 0) {
+            $r .= 'không trăm ';
         }
         if ($rem >= 10 && $rem < 20) {
             $r .= $rem === 15 ? 'mười lăm' : self::TEENS[$rem - 10];
@@ -46,7 +50,7 @@ class NumberToWordsVi
                 }
             }
         } elseif ($rem > 0) {
-            $r .= $hundred > 0 ? 'lẻ '.self::ONES[$one] : self::ONES[$one];
+            $r .= ($hundred > 0 || ! $isLeading) ? 'lẻ '.self::ONES[$one] : self::ONES[$one];
         }
 
         return $r;
@@ -54,6 +58,9 @@ class NumberToWordsVi
 
     public static function number(int $num): string
     {
+        if ($num === PHP_INT_MIN || $num <= -self::MAX_SUPPORTED || $num >= self::MAX_SUPPORTED) {
+            throw new \InvalidArgumentException('Number exceeds supported range');
+        }
         if ($num === 0) {
             return 'không';
         }
@@ -66,10 +73,12 @@ class NumberToWordsVi
             $num = intdiv($num, 1000);
         }
         $parts = [];
-        for ($i = count($groups) - 1; $i >= 0; $i--) {
+        $topIndex = count($groups) - 1;
+        for ($i = $topIndex; $i >= 0; $i--) {
             if ($groups[$i] > 0) {
                 $scale = self::SCALES[$i] ?? '';
-                $parts[] = self::group($groups[$i]).($scale !== '' ? ' '.$scale : '');
+                $isLeading = ($i === $topIndex);
+                $parts[] = self::group($groups[$i], $isLeading).($scale !== '' ? ' '.$scale : '');
             }
         }
 
@@ -78,12 +87,20 @@ class NumberToWordsVi
 
     public static function amount(float $amount, string $currency = 'đồng', bool $capitalize = true): string
     {
-        $r = self::number((int) $amount);
+        if (! is_finite($amount)) {
+            throw new \InvalidArgumentException('Amount must be finite');
+        }
+        $rounded = round($amount);
+        if (abs($rounded) >= (float) self::MAX_SUPPORTED) {
+            throw new \InvalidArgumentException('Amount exceeds supported range');
+        }
+        $intAmount = (int) $rounded;
+        $r = self::number($intAmount);
         if ($r === 'không') {
             $r = 'Không '.$currency;
         } else {
             $r .= ' '.$currency;
-            if ($amount >= 1000 && fmod($amount, 1000) == 0) {
+            if ($intAmount >= 1000 && ($intAmount % 1000) === 0) {
                 $r .= ' chẵn';
             }
         }

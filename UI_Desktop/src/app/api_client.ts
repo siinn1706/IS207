@@ -1,97 +1,238 @@
 /** api_client.ts
- * - Chỉ chịu trách nhiệm gọi API BE (Python + FastAPI).
+ * - Chịu trách nhiệm gọi API BE thống nhất qua apiFetch / apiFetchRaw.
  * - KHÔNG chứa logic nghiệp vụ (tính toán tồn kho, xuất/nhập), chỉ truyền/nhận dữ liệu.
- * - Nếu BE đã có contract (URL, body, response), phải TUÂN THỦ 100%.
+ * - Mọi lỗi HTTP đều ném ApiError có status, retryAfter và thông điệp đã định dạng.
  */
 
-import { useAuthStore } from '../state/auth_store'; // Đã thêm: Import store
+import { useAuthStore } from '../state/auth_store';
+import { resetUserSession } from './auth_service';
 import { type MessageReaction } from '../state/chat_store';
 
 export const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
-console.log('[API Client] Using BASE_URL:', BASE_URL);
 
-async function getAuthHeaders(): Promise<HeadersInit> {
-  const headers: HeadersInit = {
-    'Content-Type': 'application/json',
-  };
-  
-  try {
-    const token = useAuthStore.getState().token;
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-      return headers;
-    }
-  } catch (e) {
-    console.warn("Error reading token from store:", e);
+export class ApiError extends Error {
+  status: number;
+  retryAfter?: number;
+  detail?: unknown;
+
+  constructor(message: string, status: number, retryAfter?: number, detail?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.retryAfter = retryAfter;
+    this.detail = detail;
+  }
+}
+
+export function parseRetryAfter(res: Response): number | undefined {
+  const raw = res.headers.get('Retry-After');
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = parseInt(trimmed, 10);
+    return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const diffSecs = Math.ceil((dateMs - Date.now()) / 1000);
+    return diffSecs > 0 ? diffSecs : 0;
+  }
+  return undefined;
+}
+
+export function formatApiErrorDetail(payload: unknown, fallback: string): string {
+  if (typeof payload === 'string') {
+    return payload.trim() || fallback;
+  }
+  if (!payload || typeof payload !== 'object') {
+    return fallback;
   }
 
-  try {
-    const { getAuth, getIdToken } = await import('firebase/auth');
-    const auth = getAuth();
-    const user = auth.currentUser;
-    
-    if (user) {
-      const token = await getIdToken(user);
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-  } catch (error) {
-    console.debug('Firebase auth not available:', error);
+  const record = payload as Record<string, unknown>;
+  const detail = record.detail ?? record.message ?? record.error;
+
+  if (typeof detail === 'string') {
+    return detail.trim() || fallback;
   }
-  
+
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((entry) => {
+        if (typeof entry === 'string') return entry;
+        if (entry && typeof entry === 'object') {
+          const item = entry as Record<string, unknown>;
+          const msg = typeof item.msg === 'string'
+            ? item.msg
+            : typeof item.message === 'string'
+              ? item.message
+              : JSON.stringify(item);
+          if (Array.isArray(item.loc)) {
+            const loc = item.loc
+              .filter((segment) => segment !== 'body' && segment !== 'query' && segment !== 'path')
+              .join('.');
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return msg;
+        }
+        return String(entry);
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join('; ') : fallback;
+  }
+
+  if (detail && typeof detail === 'object') {
+    const parts = Object.entries(detail as Record<string, unknown>)
+      .map(([key, value]) => {
+        if (Array.isArray(value)) {
+          return `${key}: ${value.map(String).join(', ')}`;
+        }
+        return `${key}: ${String(value)}`;
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join('; ') : fallback;
+  }
+
+  return fallback;
+}
+
+export async function throwApiError(res: Response, fallback: string): Promise<never> {
+  const retryAfter = parseRetryAfter(res);
+  let parsedBody: unknown = null;
+  const contentType = res.headers.get('content-type') || '';
+
+  if (contentType.includes('application/json')) {
+    parsedBody = await res.json().catch(() => null);
+  } else {
+    const text = await res.text().catch(() => '');
+    if (text) {
+      try {
+        parsedBody = JSON.parse(text);
+      } catch {
+        parsedBody = text;
+      }
+    }
+  }
+
+  const message = formatApiErrorDetail(parsedBody, fallback);
+  throw new ApiError(message, res.status, retryAfter, parsedBody);
+}
+
+const AUTH_401_EXEMPT_PATHS = [
+  '/auth/login',
+  '/auth/change-password',
+  '/auth/passkey/request-otp',
+];
+
+function is401ExemptUrl(url: string): boolean {
+  try {
+    const pathname = new URL(url, BASE_URL).pathname;
+    return AUTH_401_EXEMPT_PATHS.some((exempt) => pathname.endsWith(exempt));
+  } catch {
+    return AUTH_401_EXEMPT_PATHS.some((exempt) => url.includes(exempt));
+  }
+}
+
+function buildRequestHeaders(options: RequestInit): Headers {
+  const headers = new Headers(options.headers || {});
+  const body = options.body;
+
+  const isBinaryOrFormBody =
+    body instanceof FormData ||
+    body instanceof Blob ||
+    body instanceof URLSearchParams ||
+    body instanceof ArrayBuffer ||
+    ArrayBuffer.isView(body);
+
+  if (body instanceof FormData) {
+    // Browser must generate the multipart boundary automatically
+    headers.delete('Content-Type');
+  } else if (!isBinaryOrFormBody && typeof body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  if (!headers.has('Authorization')) {
+    try {
+      const token = useAuthStore.getState().token;
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    } catch (e) {
+      console.warn('Error reading token from store:', e);
+    }
+  }
+
   return headers;
 }
 
-async function apiFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  const headers = await getAuthHeaders();
-  
+/**
+ * Low-level authenticated fetch returning the raw Response.
+ * Safe for FormData/Blob/URLSearchParams bodies and binary downloads.
+ */
+export async function apiFetchRaw(url: string, options: RequestInit = {}): Promise<Response> {
+  const headers = buildRequestHeaders(options);
+
   try {
     const response = await fetch(url, {
       ...options,
-      headers: {
-        ...headers,
-        ...(options.headers || {}),
-      },
+      headers,
     });
-    
+
+    if (response.status === 401 && !is401ExemptUrl(url) && useAuthStore.getState().token) {
+      resetUserSession();
+    }
+
     return response;
   } catch (error: any) {
-    if (error.name === 'TypeError' && error.message.includes('fetch')) {
+    if (error?.name === 'AbortError') {
+      throw error;
+    }
+    if (error?.name === 'TypeError' && String(error?.message || '').toLowerCase().includes('fetch')) {
       console.error(`[API Error] Failed to fetch: ${url}`);
-      console.error(`[API Error] BASE_URL: ${BASE_URL}`);
-      console.error(`[API Error] Full URL: ${url}`);
-      console.error(`[API Error] Network error - Check if:
-        1. Backend server is running
-        2. Backend URL is correct (${BASE_URL})
-        3. CORS is configured properly
-        4. Network/firewall allows connection`);
-      
-      throw new Error(`Không thể kết nối tới server (${BASE_URL}). Vui lòng kiểm tra:\n- Server có đang chạy?\n- URL có đúng không?\n- Có vấn đề về mạng/firewall?`);
+      throw new ApiError(
+        `Không thể kết nối tới server (${BASE_URL}). Vui lòng kiểm tra kết nối và trạng thái backend.`,
+        0
+      );
     }
     throw error;
   }
 }
 
-// Types cho dữ liệu (sẽ match với response từ BE)
+/**
+ * Standard authenticated fetch wrapper.
+ */
+export async function apiFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  return apiFetchRaw(url, options);
+}
+
+// Types cho dữ liệu (match với response từ BE)
 export interface Item {
-  id: number;  
+  id: number;
   name: string;
   sku: string;
   quantity: number;
   unit: string;
   price: number;
+  purchase_price?: number | null;
+  image_url?: string | null;
   category: string;
-  supplier_id?: number;  
-  expiry_date?: string;    
-  min_stock?: number;      
-  description?: string;    
-  created_at?: string;     
-  updated_at?: string;     
+  supplier_id?: number;
+  expiry_date?: string | null;
+  min_stock?: number;
+  description?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ItemImageUploadResponse {
+  image_url: string;
+  filename: string;
+  item?: Item;
 }
 
 export interface StockTransaction {
-  id: number;  
+  id: number;
   type: 'in' | 'out';
-  item_id: number;  
+  item_id: number;
   quantity: number;
   timestamp: string;
   note?: string;
@@ -100,24 +241,20 @@ export interface StockTransaction {
 export interface Supplier {
   id: string;
   name: string;
-  tax_id: string;        
+  tax_id: string;
   address: string;
   phone: string;
   email: string;
-  bank_account: string;  
-  bank_name: string;     
+  bank_account: string;
+  bank_name: string;
   notes: string;
-  outstanding_debt: number;  
+  outstanding_debt: number;
 }
 
 // === API Hàng hoá ===
 export async function apiGetItems(): Promise<Item[]> {
   const res = await apiFetch(`${BASE_URL}/items`);
-  if (!res.ok) {
-    const errorText = await res.text().catch(() => 'Unknown error');
-    console.error(`[API Error] GET /items failed (${res.status}):`, errorText);
-    throw new Error(`Không thể tải danh sách hàng hoá (${res.status}): ${errorText}`);
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách hàng hoá');
   return res.json();
 }
 
@@ -126,57 +263,56 @@ export async function apiCreateItem(item: Omit<Item, 'id'>): Promise<Item> {
     method: 'POST',
     body: JSON.stringify(item),
   });
-  if (!res.ok) {
-    const errorText = await res.text().catch(() => 'Unknown error');
-    console.error(`[API Error] POST /items failed (${res.status}):`, errorText);
-    throw new Error(`Không thể thêm hàng hoá (${res.status}): ${errorText}`);
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể thêm hàng hoá');
   return res.json();
 }
 
-export async function apiUpdateItem(id: string, item: Partial<Item>): Promise<Item> {
+export async function apiUpdateItem(id: string, item: Partial<Item> & Record<string, unknown>): Promise<Item> {
   const res = await apiFetch(`${BASE_URL}/items/${id}`, {
     method: 'PUT',
     body: JSON.stringify(item),
   });
-  if (!res.ok) {
-    const errorText = await res.text().catch(() => 'Unknown error');
-    console.error(`[API Error] PUT /items/${id} failed (${res.status}):`, errorText);
-    throw new Error(`Không thể cập nhật hàng hoá (${res.status}): ${errorText}`);
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật hàng hoá');
+  return res.json();
+}
+
+export async function apiUploadItemImage(
+  file: File,
+  itemId?: string | number
+): Promise<ItemImageUploadResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const endpoint =
+    itemId !== undefined && itemId !== null
+      ? `${BASE_URL}/items/${itemId}/image`
+      : `${BASE_URL}/items/upload-image`;
+
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!res.ok) await throwApiError(res, 'Không thể tải lên ảnh sản phẩm');
   return res.json();
 }
 
 export async function apiDeleteItem(id: string, passkey?: string): Promise<void> {
-  const headers = await getAuthHeaders();
+  const headers: Record<string, string> = {};
   if (passkey) {
-    (headers as Record<string, string>)['X-Passkey'] = passkey;
+    headers['X-Passkey'] = passkey;
   }
-  
-  try {
-    const res = await fetch(`${BASE_URL}/items/${id}`, {
-      method: 'DELETE',
-      headers,
-    });
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({}));
-      const errorMsg = error.detail || "Không thể xoá hàng hoá";
-      console.error(`[API Error] DELETE /items/${id} failed (${res.status}):`, errorMsg);
-      throw new Error(`${errorMsg} (${res.status})`);
-    }
-  } catch (error: any) {
-    if (error.name === 'TypeError' && error.message.includes('fetch')) {
-      console.error(`[API Error] Failed to fetch: DELETE /items/${id}`);
-      throw new Error(`Không thể kết nối tới server (${BASE_URL})`);
-    }
-    throw error;
-  }
+
+  const res = await apiFetch(`${BASE_URL}/items/${id}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!res.ok) await throwApiError(res, 'Không thể xoá hàng hoá');
 }
 
 // === API Nhập/Xuất kho ===
 export async function apiGetStockTransactions(): Promise<StockTransaction[]> {
   const res = await apiFetch(`${BASE_URL}/stock/transactions`);
-  if (!res.ok) throw new Error("Không thể tải lịch sử nhập/xuất");
+  if (!res.ok) await throwApiError(res, 'Không thể tải lịch sử nhập/xuất');
   return res.json();
 }
 
@@ -187,18 +323,14 @@ export async function apiCreateStockTransaction(
     method: 'POST',
     body: JSON.stringify(transaction),
   });
-  if (!res.ok) throw new Error("Không thể tạo giao dịch nhập/xuất");
+  if (!res.ok) await throwApiError(res, 'Không thể tạo giao dịch nhập/xuất');
   return res.json();
 }
 
 // === API Nhà cung cấp ===
 export async function apiGetSuppliers(): Promise<Supplier[]> {
   const res = await apiFetch(`${BASE_URL}/suppliers`);
-  if (!res.ok) {
-    const errorText = await res.text().catch(() => 'Unknown error');
-    console.error(`[API Error] GET /suppliers failed (${res.status}):`, errorText);
-    throw new Error(`Không thể tải danh sách nhà cung cấp (${res.status}): ${errorText}`);
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách nhà cung cấp');
   return res.json();
 }
 
@@ -207,7 +339,7 @@ export async function apiCreateSupplier(supplier: Omit<Supplier, 'id' | 'outstan
     method: 'POST',
     body: JSON.stringify(supplier),
   });
-  if (!res.ok) throw new Error("Không thể thêm nhà cung cấp");
+  if (!res.ok) await throwApiError(res, 'Không thể thêm nhà cung cấp');
   return res.json();
 }
 
@@ -216,26 +348,18 @@ export async function apiUpdateSupplier(id: number, supplier: Partial<Supplier>)
     method: 'PUT',
     body: JSON.stringify(supplier),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể cập nhật nhà cung cấp");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật nhà cung cấp');
   return res.json();
 }
 
 export async function apiDeleteSupplier(id: number, passkey: string): Promise<void> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${BASE_URL}/suppliers/${id}`, {
+  const res = await apiFetch(`${BASE_URL}/suppliers/${id}`, {
     method: 'DELETE',
     headers: {
-      ...headers,
       'X-Passkey': passkey,
     },
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể xóa nhà cung cấp");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể xóa nhà cung cấp');
 }
 
 export interface SupplierTransactions {
@@ -245,9 +369,12 @@ export interface SupplierTransactions {
   outstanding_debt: number;
 }
 
-export async function apiGetSupplierTransactions(supplierId: number): Promise<SupplierTransactions> {
-  const res = await fetch(`${BASE_URL}/suppliers/${supplierId}/transactions`);
-  if (!res.ok) throw new Error("Không thể tải lịch sử giao dịch");
+export async function apiGetSupplierTransactions(
+  supplierId: number,
+  signal?: AbortSignal
+): Promise<SupplierTransactions> {
+  const res = await apiFetch(`${BASE_URL}/suppliers/${supplierId}/transactions`, { signal });
+  if (!res.ok) await throwApiError(res, 'Không thể tải lịch sử giao dịch');
   return res.json();
 }
 
@@ -262,22 +389,9 @@ export interface DashboardStats {
 }
 
 export async function apiGetDashboardStats(): Promise<DashboardStats> {
-  try {
-    const res = await fetch(`${BASE_URL}/dashboard/stats`);
-    if (!res.ok) {
-      const errorText = await res.text().catch(() => 'Unknown error');
-      console.error(`[API Error] GET /dashboard/stats failed (${res.status}):`, errorText);
-      throw new Error(`Không thể tải thống kê dashboard (${res.status}): ${errorText}`);
-    }
-    return res.json();
-  } catch (error: any) {
-    if (error.name === 'TypeError' && error.message.includes('fetch')) {
-      console.error(`[API Error] Failed to fetch: GET /dashboard/stats`);
-      console.error(`[API Error] BASE_URL: ${BASE_URL}`);
-      throw new Error(`Không thể kết nối tới server (${BASE_URL})`);
-    }
-    throw error;
-  }
+  const res = await apiFetch(`${BASE_URL}/dashboard/stats`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải thống kê dashboard');
+  return res.json();
 }
 
 // === API AI Chat (Gemini via BE) ===
@@ -292,73 +406,36 @@ export interface AIChatResponse {
 }
 
 export async function apiChat(req: AIChatRequest): Promise<AIChatResponse> {
-  const res = await fetch(`${BASE_URL}/ai/chat`, {
+  const res = await apiFetch(`${BASE_URL}/ai/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    let msg = 'Gọi AI thất bại';
-    let retryAfter: number | null = null;
-    
-    try { 
-      const e = await res.json(); 
-      msg = e.detail || msg;
-      
-      if (res.status === 429) {
-        retryAfter = res.headers.get('Retry-After') 
-          ? parseInt(res.headers.get('Retry-After') || '0', 10) 
-          : null;
-        
-        const minutes = retryAfter ? Math.ceil(retryAfter / 60) : null;
-        if (minutes && minutes > 0) {
-          msg = `⚠️ Đã vượt quá giới hạn sử dụng API Gemini.\n\nVui lòng thử lại sau ${minutes} phút.\n\nBạn có thể:\n• Chờ đợi và thử lại sau\n• Nâng cấp gói API Gemini để tăng quota\n• Liên hệ admin để được hỗ trợ`;
-        } else {
-          msg = `⚠️ Đã vượt quá giới hạn sử dụng API Gemini.\n\nVui lòng thử lại sau một lúc.\n\nBạn có thể:\n• Chờ đợi và thử lại sau\n• Nâng cấp gói API Gemini để tăng quota\n• Liên hệ admin để được hỗ trợ`;
-        }
-      }
-    } catch {}
-    
-    throw new Error(msg);
+    const retryAfter = parseRetryAfter(res);
+    if (res.status === 429) {
+      const minutes = retryAfter ? Math.ceil(retryAfter / 60) : null;
+      const msg = minutes && minutes > 0
+        ? `⚠️ Đã vượt quá giới hạn sử dụng API Gemini.\n\nVui lòng thử lại sau ${minutes} phút.\n\nBạn có thể:\n• Chờ đợi và thử lại sau\n• Nâng cấp gói API Gemini để tăng quota\n• Liên hệ admin để được hỗ trợ`
+        : `⚠️ Đã vượt quá giới hạn sử dụng API Gemini.\n\nVui lòng thử lại sau một lúc.\n\nBạn có thể:\n• Chờ đợi và thử lại sau\n• Nâng cấp gói API Gemini để tăng quota\n• Liên hệ admin để được hỗ trợ`;
+      throw new ApiError(msg, 429, retryAfter);
+    }
+    await throwApiError(res, 'Gọi AI thất bại');
   }
   return res.json();
 }
 
-export async function apiUploadChatbotFile(file: File): Promise<{ file_id: string; url: string; name: string; size: number; mime_type: string }> {
-  /**
-   * API: POST /api/chatbot/files
-   * Purpose: Upload file attachment for chatbot
-   * Request (JSON): multipart/form-data with 'file' field
-   * Response (JSON) [200]: { file_id, url, name, size, mime_type }
-   * Response Errors:
-   * - 400: { "detail": "Invalid file type or size" }
-   * - 401: { "detail": "Unauthorized" }
-   * - 413: { "detail": "File too large" }
-   * - 500: { "detail": "Internal Server Error" }
-   * Notes: Max 10MB, allowed exts: png/jpg/jpeg/gif/webp/pdf/doc/docx/xls/xlsx/txt/zip/rar
-   */
-  const headers = await getAuthHeaders();
-  delete (headers as any)['Content-Type'];
-  
+export async function apiUploadChatbotFile(
+  file: File
+): Promise<{ file_id: string; url: string; name: string; size: number; mime_type: string }> {
   const formData = new FormData();
   formData.append('file', file);
-  
-  const res = await fetch(`${BASE_URL}/api/chatbot/files`, {
+
+  const res = await apiFetch(`${BASE_URL}/api/chatbot/files`, {
     method: 'POST',
-    headers,
     body: formData,
   });
-  
-  if (res.status === 401) {
-    // Token expired - handled by global auth interceptor
-    throw new Error('Session expired. Please login again.');
-  }
-  
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({ detail: 'Upload failed' }));
-    throw new Error(error.detail || 'Failed to upload file');
-  }
-  
+
+  if (!res.ok) await throwApiError(res, 'Không thể tải tệp lên');
   return res.json();
 }
 
@@ -385,57 +462,36 @@ export interface AuthResponse {
 }
 
 export async function apiLogin(credentials: LoginRequest): Promise<AuthResponse> {
-  const res = await fetch(`${BASE_URL}/auth/login`, {
+  const res = await apiFetch(`${BASE_URL}/auth/login`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(credentials),
   });
-  if (!res.ok) {
-    const error = await res.json();
-    throw new Error(error.message || "Đăng nhập thất bại");
-  }
+  if (!res.ok) await throwApiError(res, 'Đăng nhập thất bại');
   return res.json();
 }
 
 export async function apiRegister(data: RegisterRequest): Promise<AuthResponse> {
-  const res = await fetch(`${BASE_URL}/auth/register`, {
+  const res = await apiFetch(`${BASE_URL}/auth/register`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json();
-    throw new Error(error.message || "Đăng ký thất bại");
-  }
+  if (!res.ok) await throwApiError(res, 'Đăng ký thất bại');
   return res.json();
 }
 
 export async function apiLogout(): Promise<void> {
-  const res = await fetch(`${BASE_URL}/auth/logout`, {
+  const res = await apiFetch(`${BASE_URL}/auth/logout`, {
     method: 'POST',
   });
-  if (!res.ok) throw new Error("Đăng xuất thất bại");
+  if (!res.ok) await throwApiError(res, 'Đăng xuất thất bại');
 }
 
 export async function apiForgotPassword(email: string): Promise<void> {
-  /**
-   * API: POST /auth/forgot-password
-   * Purpose: Request password reset email
-   * Request (JSON): { email }
-   * Response (JSON) [200]: { message: "Reset email sent" }
-   * Response Errors:
-   * - 404: { "detail": "Email not found" }
-   * - 500: { "detail": "Failed to send email" }
-   */
-  const res = await fetch(`${BASE_URL}/auth/forgot-password`, {
+  const res = await apiFetch(`${BASE_URL}/auth/forgot-password`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email }),
   });
-  if (!res.ok) {
-    const error = await res.json();
-    throw new Error(error.detail || "Failed to send reset email");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể gửi email khôi phục mật khẩu');
 }
 
 // === API OTP Verification ===
@@ -445,15 +501,11 @@ export interface VerifyOtpRequest {
 }
 
 export async function apiVerifyOtp(data: VerifyOtpRequest): Promise<AuthResponse> {
-  const res = await fetch(`${BASE_URL}/auth/verify-otp`, {
+  const res = await apiFetch(`${BASE_URL}/auth/verify-otp`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json();
-    throw new Error(error.message || "Xác thực OTP thất bại");
-  }
+  if (!res.ok) await throwApiError(res, 'Xác thực OTP thất bại');
   return res.json();
 }
 
@@ -462,18 +514,13 @@ export interface ResendOtpRequest {
 }
 
 export async function apiResendOtp(data: ResendOtpRequest): Promise<{ message: string }> {
-  const res = await fetch(`${BASE_URL}/auth/resend-otp`, {
+  const res = await apiFetch(`${BASE_URL}/auth/resend-otp`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json();
-    throw new Error(error.message || "Không thể gửi lại OTP");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể gửi lại OTP');
   return res.json();
 }
-
 
 // === API Stock In (Phiếu nhập kho) ===
 export interface StockInItem {
@@ -487,7 +534,7 @@ export interface StockInItem {
 
 export interface StockInRecord {
   id: string;
-  warehouse_code: string;  
+  warehouse_code: string;
   supplier: string;
   date: string;
   note: string;
@@ -500,7 +547,7 @@ export interface StockInRecord {
 }
 
 export interface StockInBatchCreate {
-  warehouse_code: string;  
+  warehouse_code: string;
   supplier: string;
   date: string;
   note?: string;
@@ -519,14 +566,14 @@ export interface StockInBatchCreate {
 }
 
 export async function apiGetStockInRecords(): Promise<StockInRecord[]> {
-  const res = await fetch(`${BASE_URL}/stock/in`);
-  if (!res.ok) throw new Error("Không thể tải danh sách phiếu nhập kho");
+  const res = await apiFetch(`${BASE_URL}/stock/in`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách phiếu nhập kho');
   return res.json();
 }
 
 export async function apiGetStockInRecord(id: string): Promise<StockInRecord> {
-  const res = await fetch(`${BASE_URL}/stock/in/${id}`);
-  if (!res.ok) throw new Error("Không tìm thấy phiếu nhập kho");
+  const res = await apiFetch(`${BASE_URL}/stock/in/${id}`);
+  if (!res.ok) await throwApiError(res, 'Không tìm thấy phiếu nhập kho');
   return res.json();
 }
 
@@ -535,29 +582,19 @@ export async function apiCreateStockIn(data: StockInBatchCreate): Promise<StockI
     method: 'POST',
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({ detail: 'Unknown error' }));
-    const errorMessage = typeof error === 'string' ? error : (error.detail || JSON.stringify(error));
-    throw new Error(errorMessage);
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể tạo phiếu nhập kho');
   return res.json();
 }
 
 export async function apiDeleteStockIn(id: string, passkey: string): Promise<void> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${BASE_URL}/stock/in/${id}`, {
+  const res = await apiFetch(`${BASE_URL}/stock/in/${id}`, {
     method: 'DELETE',
     headers: {
-      ...headers,
       'X-Passkey': passkey,
     },
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể xóa phiếu nhập kho");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể xóa phiếu nhập kho');
 }
-
 
 // === API Stock Out (Phiếu xuất kho) ===
 export interface StockOutItem {
@@ -571,7 +608,7 @@ export interface StockOutItem {
 
 export interface StockOutRecord {
   id: string;
-  warehouse_code: string;  
+  warehouse_code: string;
   recipient: string;
   purpose: string;
   date: string;
@@ -585,7 +622,7 @@ export interface StockOutRecord {
 }
 
 export interface StockOutBatchCreate {
-  warehouse_code: string;  
+  warehouse_code: string;
   recipient: string;
   purpose: string;
   date: string;
@@ -605,14 +642,14 @@ export interface StockOutBatchCreate {
 }
 
 export async function apiGetStockOutRecords(): Promise<StockOutRecord[]> {
-  const res = await fetch(`${BASE_URL}/stock/out`);
-  if (!res.ok) throw new Error("Không thể tải danh sách phiếu xuất kho");
+  const res = await apiFetch(`${BASE_URL}/stock/out`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách phiếu xuất kho');
   return res.json();
 }
 
 export async function apiGetStockOutRecord(id: string): Promise<StockOutRecord> {
-  const res = await fetch(`${BASE_URL}/stock/out/${id}`);
-  if (!res.ok) throw new Error("Không tìm thấy phiếu xuất kho");
+  const res = await apiFetch(`${BASE_URL}/stock/out/${id}`);
+  if (!res.ok) await throwApiError(res, 'Không tìm thấy phiếu xuất kho');
   return res.json();
 }
 
@@ -621,28 +658,19 @@ export async function apiCreateStockOut(data: StockOutBatchCreate): Promise<Stoc
     method: 'POST',
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể tạo phiếu xuất kho");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể tạo phiếu xuất kho');
   return res.json();
 }
 
 export async function apiDeleteStockOut(id: string, passkey: string): Promise<void> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${BASE_URL}/stock/out/${id}`, {
+  const res = await apiFetch(`${BASE_URL}/stock/out/${id}`, {
     method: 'DELETE',
     headers: {
-      ...headers,
       'X-Passkey': passkey,
     },
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể xóa phiếu xuất kho");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể xóa phiếu xuất kho');
 }
-
 
 // ========================================
 // COMPANY & WAREHOUSE APIs
@@ -708,10 +736,9 @@ export interface WarehouseUpdate {
   notes?: string;
 }
 
-// Company APIs
 export async function apiGetCompanyInfo(): Promise<CompanyInfo | null> {
-  const res = await fetch(`${BASE_URL}/company`);
-  if (!res.ok) throw new Error("Không thể tải thông tin công ty");
+  const res = await apiFetch(`${BASE_URL}/company`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải thông tin công ty');
   const data = await res.json();
   return data || null;
 }
@@ -721,10 +748,7 @@ export async function apiCreateOrUpdateCompanyInfo(data: CompanyInfoUpdate): Pro
     method: 'POST',
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể lưu thông tin công ty");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể lưu thông tin công ty');
   return res.json();
 }
 
@@ -733,10 +757,7 @@ export async function apiUpdateCompanyInfo(data: CompanyInfoUpdate): Promise<Com
     method: 'PUT',
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể cập nhật thông tin công ty");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật thông tin công ty');
   return res.json();
 }
 
@@ -750,29 +771,25 @@ export interface LogoUploadResponse {
 export async function apiUploadCompanyLogo(file: File): Promise<LogoUploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
-  
-  const res = await fetch(`${BASE_URL}/company/upload-logo`, {
+
+  const res = await apiFetch(`${BASE_URL}/company/upload-logo`, {
     method: 'POST',
     body: formData,
   });
-  
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể tải logo lên");
-  }
+
+  if (!res.ok) await throwApiError(res, 'Không thể tải logo lên');
   return res.json();
 }
 
-// Warehouse APIs
 export async function apiGetWarehouses(): Promise<Warehouse[]> {
-  const res = await fetch(`${BASE_URL}/warehouses`);
-  if (!res.ok) throw new Error("Không thể tải danh sách kho");
+  const res = await apiFetch(`${BASE_URL}/warehouses`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách kho');
   return res.json();
 }
 
 export async function apiGetActiveWarehouse(): Promise<Warehouse | null> {
-  const res = await fetch(`${BASE_URL}/warehouses/active`);
-  if (!res.ok) throw new Error("Không thể tải kho active");
+  const res = await apiFetch(`${BASE_URL}/warehouses/active`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải kho active');
   const data = await res.json();
   return data || null;
 }
@@ -782,44 +799,33 @@ export async function apiCreateWarehouse(data: WarehouseCreate): Promise<Warehou
     method: 'POST',
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể tạo kho");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể tạo kho');
   return res.json();
 }
 
-/** Sửa kho: backend xác minh passkey thật của người dùng qua header X-Passkey. */
 export async function apiUpdateWarehouse(id: number, data: WarehouseUpdate, passkey: string): Promise<Warehouse> {
   const res = await apiFetch(`${BASE_URL}/warehouses/${id}`, {
     method: 'PUT',
     headers: { 'X-Passkey': passkey },
     body: JSON.stringify(data),
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể cập nhật kho");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật kho');
   return res.json();
 }
 
-/** Xóa kho: backend xác minh passkey thật của người dùng qua header X-Passkey. */
 export async function apiDeleteWarehouse(id: number, passkey: string): Promise<void> {
   const res = await apiFetch(`${BASE_URL}/warehouses/${id}`, {
     method: 'DELETE',
     headers: { 'X-Passkey': passkey },
   });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({}));
-    throw new Error(error.detail || "Không thể xóa kho");
-  }
+  if (!res.ok) await throwApiError(res, 'Không thể xóa kho');
 }
 
 export async function apiSetActiveWarehouse(id: number): Promise<void> {
   const res = await apiFetch(`${BASE_URL}/warehouses/${id}/set-active`, {
     method: 'PUT',
   });
-  if (!res.ok) throw new Error("Không thể đổi kho active");
+  if (!res.ok) await throwApiError(res, 'Không thể đổi kho active');
 }
 
 // === API Warehouse Inventory Statistics ===
@@ -854,11 +860,10 @@ export interface WarehouseInventoryStats {
 }
 
 export async function apiGetWarehouseInventory(warehouseId: number): Promise<WarehouseInventoryStats> {
-  const res = await fetch(`${BASE_URL}/warehouses/${warehouseId}/inventory`);
-  if (!res.ok) throw new Error("Không thể tải thống kê hàng hóa trong kho");
+  const res = await apiFetch(`${BASE_URL}/warehouses/${warehouseId}/inventory`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải thống kê hàng hóa trong kho');
   return res.json();
 }
-
 
 // =============================================================
 // CHAT MESSAGES API
@@ -890,67 +895,41 @@ export interface ChatMessageCreate {
   reactions?: string[];
 }
 
-/**
- * API: GET /chat/messages/{conversation_id}
- * Purpose: Lấy tất cả tin nhắn của một conversation
- */
 export async function apiGetChatMessages(conversationId: string): Promise<ChatMessage[]> {
   const res = await apiFetch(`${BASE_URL}/chat/messages/${conversationId}`);
-  if (!res.ok) throw new Error("Không thể tải tin nhắn");
+  if (!res.ok) await throwApiError(res, 'Không thể tải tin nhắn');
   return res.json();
 }
 
-/**
- * API: POST /chat/messages
- * Purpose: Tạo tin nhắn mới
- */
 export async function apiCreateChatMessage(message: ChatMessageCreate): Promise<ChatMessage> {
   const res = await apiFetch(`${BASE_URL}/chat/messages`, {
     method: 'POST',
     body: JSON.stringify(message),
   });
-  if (!res.ok) throw new Error("Không thể lưu tin nhắn");
+  if (!res.ok) await throwApiError(res, 'Không thể lưu tin nhắn');
   return res.json();
 }
 
-/**
- * API: PUT /chat/messages/{message_id}/reactions
- * Purpose: Cập nhật reactions của tin nhắn chatbot
- * Request (JSON): { "reactions": ["emoji1", "emoji2", ...] }
- * Response (JSON) [200]: ChatMessage object with updated reactions
- * Response Errors:
- * - 400: { "detail": "Invalid request" }
- * - 401: { "detail": "Unauthorized" }
- * - 404: { "detail": "Message not found" }
- * - 500: { "detail": "Internal Server Error" }
- * Notes: Accepts array of emoji strings, backend stores as-is
- */
 export async function apiUpdateMessageReactions(
-  messageId: string, 
+  messageId: string,
   reactions: MessageReaction[]
 ): Promise<ChatMessage> {
-  // Convert MessageReaction[] to string[] for backend API
   const reactionsArray = reactions.map(r => r.emoji);
-  
+
   const res = await apiFetch(`${BASE_URL}/chat/messages/${messageId}/reactions`, {
     method: 'PUT',
     body: JSON.stringify({ reactions: reactionsArray }),
   });
-  if (!res.ok) throw new Error("Không thể cập nhật reactions");
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật reactions');
   return res.json();
 }
 
-/**
- * API: DELETE /chat/messages/{conversation_id}
- * Purpose: Xóa tất cả tin nhắn của một conversation
- */
 export async function apiClearChatMessages(conversationId: string): Promise<void> {
   const res = await apiFetch(`${BASE_URL}/chat/messages/${conversationId}`, {
     method: 'DELETE',
   });
-  if (!res.ok) throw new Error("Không thể xóa tin nhắn");
+  if (!res.ok) await throwApiError(res, 'Không thể xóa tin nhắn');
 }
-
 
 // =============================================================
 // USER PREFERENCES API (Theme settings)
@@ -980,20 +959,12 @@ export interface UserPreferencesUpdate {
   dark_mode_theme?: ChatThemeConfig;
 }
 
-/**
- * API: GET /user/preferences
- * Purpose: Lấy theme preferences của user hiện tại
- */
 export async function apiGetUserPreferences(): Promise<UserPreferences> {
   const res = await apiFetch(`${BASE_URL}/user/preferences`);
-  if (!res.ok) throw new Error("Không thể tải user preferences");
+  if (!res.ok) await throwApiError(res, 'Không thể tải user preferences');
   return res.json();
 }
 
-/**
- * API: PUT /user/preferences
- * Purpose: Cập nhật theme preferences
- */
 export async function apiUpdateUserPreferences(
   data: UserPreferencesUpdate
 ): Promise<UserPreferences> {
@@ -1001,10 +972,9 @@ export async function apiUpdateUserPreferences(
     method: 'PUT',
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error("Không thể cập nhật preferences");
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật preferences');
   return res.json();
 }
-
 
 // =============================================================
 // GLOBAL SEARCH API
@@ -1037,7 +1007,7 @@ export interface StockInSearchResult {
   warehouse_code: string;
   supplier: string;
   date: string;
-  total_quantity: number;
+  total_quantity?: number;
 }
 
 export interface StockOutSearchResult {
@@ -1045,7 +1015,7 @@ export interface StockOutSearchResult {
   warehouse_code: string;
   recipient: string;
   date: string;
-  purpose: string;
+  purpose?: string;
 }
 
 export interface GlobalSearchResponse {
@@ -1056,19 +1026,20 @@ export interface GlobalSearchResponse {
   stock_out: StockOutSearchResult[];
 }
 
-/**
- * API: GET /search/global?q=&limit=
- * Purpose: Tìm kiếm toàn hệ thống
- */
-export async function apiGlobalSearch(q: string, limit: number = 5): Promise<GlobalSearchResponse> {
-  const res = await fetch(`${BASE_URL}/search/global?q=${encodeURIComponent(q)}&limit=${limit}`);
+export async function apiGlobalSearch(
+  q: string,
+  limit: number = 5,
+  signal?: AbortSignal
+): Promise<GlobalSearchResponse> {
+  const res = await apiFetch(
+    `${BASE_URL}/search/global?q=${encodeURIComponent(q)}&limit=${limit}`,
+    { signal }
+  );
   if (!res.ok) {
-    // Fallback to empty results if API not available
     return { items: [], suppliers: [], stock_in: [], stock_out: [] };
   }
   return res.json();
 }
-
 
 // =============================================================
 // ITEMS ALERTS & TRACKING API
@@ -1102,39 +1073,153 @@ export interface CategoryDistribution {
   color: string;
 }
 
-/**
- * API: GET /items/alerts
- * Purpose: Lấy danh sách cảnh báo tồn kho
- */
 export async function apiGetItemsAlerts(): Promise<ItemAlert[]> {
-  const res = await fetch(`${BASE_URL}/items/alerts`);
-  if (!res.ok) throw new Error("Không thể tải cảnh báo tồn kho");
+  const res = await apiFetch(`${BASE_URL}/items/alerts`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải cảnh báo tồn kho');
   return res.json();
 }
 
-/**
- * API: GET /items/top-items
- */
 export async function apiGetTopItems(): Promise<TopItem[]> {
-  const res = await fetch(`${BASE_URL}/items/top-items`);
+  const res = await apiFetch(`${BASE_URL}/items/top-items`);
   if (!res.ok) return [];
   return res.json();
 }
 
-/**
- * API: GET /items/monthly-trend
- */
 export async function apiGetMonthlyTrend(): Promise<MonthlyTrend[]> {
-  const res = await fetch(`${BASE_URL}/items/monthly-trend`);
+  const res = await apiFetch(`${BASE_URL}/items/monthly-trend`);
   if (!res.ok) return [];
   return res.json();
 }
 
-/**
- * API: GET /items/category-distribution
- */
 export async function apiGetCategoryDistribution(): Promise<CategoryDistribution[]> {
-  const res = await fetch(`${BASE_URL}/items/category-distribution`);
+  const res = await apiFetch(`${BASE_URL}/items/category-distribution`);
   if (!res.ok) return [];
+  return res.json();
+}
+
+// =============================================================
+// FIFO PROFIT ANALYSIS API
+// =============================================================
+
+export interface ProfitAnalysisSummary {
+  total_revenue: number;
+  total_cogs: number;
+  gross_profit: number;
+  margin_percent: number;
+  fifo_inventory_value: number;
+}
+
+export interface ProfitAnalysisByItem {
+  item_id: string;
+  sku: string;
+  name: string;
+  unit: string;
+  quantity_sold: number;
+  revenue: number;
+  cogs: number;
+  profit: number;
+  margin_percent: number;
+}
+
+export interface ProfitAnalysisByWarehouse {
+  warehouse_code: string;
+  warehouse_name: string;
+  revenue: number;
+  cogs: number;
+  profit: number;
+  margin_percent: number;
+  fifo_inventory_value: number;
+}
+
+export interface ProfitAnalysisMonthly {
+  month: string;
+  revenue: number;
+  cogs: number;
+  profit: number;
+}
+
+export interface ProfitAnalysisResponse {
+  summary: ProfitAnalysisSummary;
+  by_item: ProfitAnalysisByItem[];
+  by_warehouse: ProfitAnalysisByWarehouse[];
+  monthly: ProfitAnalysisMonthly[];
+}
+
+export async function apiGetProfitAnalysis(params?: {
+  warehouse_code?: string;
+  date_from?: string;
+  date_to?: string;
+}): Promise<ProfitAnalysisResponse> {
+  const search = new URLSearchParams();
+  if (params?.warehouse_code) search.set('warehouse_code', params.warehouse_code);
+  if (params?.date_from) search.set('date_from', params.date_from);
+  if (params?.date_to) search.set('date_to', params.date_to);
+  const query = search.toString();
+  const url = `${BASE_URL}/reports/profit-analysis${query ? `?${query}` : ''}`;
+
+  const res = await apiFetch(url);
+  if (!res.ok) await throwApiError(res, 'Không thể tải báo cáo lợi nhuận FIFO');
+  return res.json();
+}
+
+// =============================================================
+// RBAC HELPERS & USER ROLE MANAGEMENT API
+// =============================================================
+
+export type UserRole = 'staff' | 'manager' | 'admin';
+
+export const ROLE_LEVEL: Record<UserRole, number> = {
+  staff: 1,
+  manager: 2,
+  admin: 3,
+};
+
+export function hasMinRole(
+  userRole: string | null | undefined,
+  minRole: UserRole
+): boolean {
+  const normalized = (userRole || '').toLowerCase().trim() as UserRole;
+  return (ROLE_LEVEL[normalized] ?? 0) >= ROLE_LEVEL[minRole];
+}
+
+export interface ManagedUser {
+  id: string;
+  username: string;
+  email: string;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  role: UserRole;
+  is_verified: boolean;
+}
+
+export async function apiListUsers(params?: {
+  all?: boolean;
+  search?: string;
+  limit?: number;
+}): Promise<ManagedUser[]> {
+  const search = new URLSearchParams();
+  if (params?.all) search.set('all', 'true');
+  if (params?.search) search.set('search', params.search);
+  if (params?.limit) search.set('limit', String(params.limit));
+  const query = search.toString();
+  const res = await apiFetch(`${BASE_URL}/users${query ? `?${query}` : ''}`);
+  if (!res.ok) await throwApiError(res, 'Không thể tải danh sách người dùng');
+  const data = await res.json();
+  return Array.isArray(data?.users) ? data.users : [];
+}
+
+export async function apiUpdateUserRole(
+  userId: string,
+  role: UserRole,
+  passkey: string
+): Promise<{ message: string; user: ManagedUser }> {
+  const res = await apiFetch(`${BASE_URL}/users/${encodeURIComponent(userId)}/role`, {
+    method: 'PATCH',
+    headers: {
+      'X-Passkey': passkey,
+    },
+    body: JSON.stringify({ role }),
+  });
+  if (!res.ok) await throwApiError(res, 'Không thể cập nhật vai trò người dùng');
   return res.json();
 }

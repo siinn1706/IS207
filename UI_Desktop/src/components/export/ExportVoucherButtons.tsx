@@ -14,7 +14,7 @@
 
 import React, { useState } from 'react';
 import type { VoucherExportData } from '../../app/exportApi';
-import { exportToExcel, exportToPdf } from '../../app/exportApi';
+import { exportToExcel, exportToPdf, MAX_VOUCHER_EXPORT_ITEMS } from '../../app/exportApi';
 import { showToast } from '../../utils/toast';
 
 interface ExportVoucherButtonsProps {
@@ -29,7 +29,7 @@ export const ExportVoucherButtons: React.FC<ExportVoucherButtonsProps> = ({
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isExportingPDF, setIsExportingPDF] = useState(false);
 
-  const isDisabled = data.items.length > 30;
+  const isDisabled = data.items.length > MAX_VOUCHER_EXPORT_ITEMS;
   const isLoading = isExportingExcel || isExportingPDF;
 
   const handleExportExcel = async () => {
@@ -66,6 +66,7 @@ export const ExportVoucherButtons: React.FC<ExportVoucherButtonsProps> = ({
     <div className={`flex gap-3 ${className}`}>
       {/* Excel Button */}
       <button
+        type="button"
         onClick={handleExportExcel}
         disabled={isDisabled || isLoading}
         className={`
@@ -79,7 +80,7 @@ export const ExportVoucherButtons: React.FC<ExportVoucherButtonsProps> = ({
               : 'bg-green-500 text-white hover:bg-green-600 active:bg-green-700'
           }
         `}
-        title={isDisabled ? 'Template hỗ trợ tối đa 30 dòng' : 'Xuất file Excel'}
+        title={isDisabled ? `Template hỗ trợ tối đa ${MAX_VOUCHER_EXPORT_ITEMS} dòng` : 'Xuất file Excel'}
       >
         {isExportingExcel ? (
           <>
@@ -128,6 +129,7 @@ export const ExportVoucherButtons: React.FC<ExportVoucherButtonsProps> = ({
 
       {/* PDF Button */}
       <button
+        type="button"
         onClick={handleExportPDF}
         disabled={isDisabled || isLoading}
         className={`
@@ -141,7 +143,7 @@ export const ExportVoucherButtons: React.FC<ExportVoucherButtonsProps> = ({
               : 'bg-red-500 text-white hover:bg-red-600 active:bg-red-700'
           }
         `}
-        title={isDisabled ? 'Template hỗ trợ tối đa 30 dòng' : 'Xuất file PDF'}
+        title={isDisabled ? `Template hỗ trợ tối đa ${MAX_VOUCHER_EXPORT_ITEMS} dòng` : 'Xuất file PDF'}
       >
         {isExportingPDF ? (
           <>
@@ -204,7 +206,7 @@ export const ExportVoucherButtons: React.FC<ExportVoucherButtonsProps> = ({
               d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"
             />
           </svg>
-          <span>Quá 30 dòng</span>
+          <span>Quá {MAX_VOUCHER_EXPORT_ITEMS} dòng</span>
         </div>
       )}
     </div>

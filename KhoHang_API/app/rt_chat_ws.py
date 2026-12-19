@@ -11,9 +11,12 @@ from datetime import datetime, timezone
 from collections import defaultdict
 from time import time
 import json
+import os
+import re
 import uuid
 import asyncio
 
+from sqlalchemy import text
 from .database import (
     SessionLocal,
     UserModel,
@@ -23,9 +26,86 @@ from .database import (
     RTMessageReceiptModel,
     RTMessageReactionModel,
     RTPinnedMessageModel,
+    UploadedFileModel,
     to_utc_iso  # Import timezone utility
 )
 from .security import verify_token
+
+WS_CLOSE_AUTH_EVICT = 4401
+MAX_WS_FRAME_BYTES = 256 * 1024
+RT_ATTACHMENT_URL_RE = re.compile(r"^/uploads/rt_files/([0-9a-f-]{36}\.[A-Za-z0-9]+)$", re.IGNORECASE)
+
+
+def _escape_like(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _is_conversation_member(db: Session, conversation_id: str, user_id: str) -> bool:
+    return (
+        db.query(RTConversationMemberModel)
+        .filter(
+            RTConversationMemberModel.conversation_id == conversation_id,
+            RTConversationMemberModel.user_id == user_id,
+        )
+        .first()
+        is not None
+    )
+
+
+def _validate_ws_session(db: Session, user_id: str, token_tv: Optional[int], token_exp: float) -> bool:
+    """Verify JWT expiry, DB user existence, verification flag, and token_version."""
+    if time() >= token_exp:
+        return False
+    user = db.query(UserModel).filter(UserModel.id == user_id).first()
+    if not user or not user.is_verified:
+        return False
+    db_tv = int(getattr(user, "token_version", 1) or 1)
+    if token_tv is None:
+        return db_tv <= 1
+    return int(token_tv) == db_tv
+
+
+def _user_can_use_rt_attachment(db: Session, user_id: str, url: str) -> bool:
+    """Ensure attachment URL is a valid rt_files path owned by user or already shared in a room they belong to."""
+    match = RT_ATTACHMENT_URL_RE.match(url)
+    if not match:
+        return False
+    filename = match.group(1)
+
+    owned = (
+        db.query(UploadedFileModel)
+        .filter(
+            UploadedFileModel.folder == "rt_files",
+            UploadedFileModel.filename == filename,
+            UploadedFileModel.owner_user_id == str(user_id),
+        )
+        .first()
+    )
+    if owned:
+        return True
+
+    # Pre-filter with slash-free filename so JSON-escaped slashes (\/) still match
+    rows = db.execute(
+        text(
+            "SELECT m.attachments_json "
+            "FROM rt_messages m "
+            "JOIN rt_conversation_members cm ON cm.conversation_id = m.conversation_id "
+            "WHERE cm.user_id = :uid AND m.deleted_at IS NULL "
+            "AND m.attachments_json LIKE :pat ESCAPE '\\'"
+        ),
+        {"uid": str(user_id), "pat": _escape_like(filename)},
+    ).fetchall()
+    for (raw_att,) in rows:
+        try:
+            att_list = json.loads(raw_att) if isinstance(raw_att, str) else raw_att
+        except Exception:
+            continue
+        if isinstance(att_list, list):
+            for att in att_list:
+                if isinstance(att, dict) and att.get("url") == url:
+                    return True
+    return False
 
 
 class ConnectionManager:
@@ -47,6 +127,16 @@ class ConnectionManager:
         
         # Rate limiting for msg:send (user_id -> list of timestamps)
         self.rate_limit_send: Dict[str, list] = defaultdict(list)
+
+    async def kick_user(self, user_id: str, reason: str = "Session revoked"):
+        """Close all active sockets for user_id with RFC 6455 close code 4401."""
+        sockets = list(self.user_connections.get(user_id, set()))
+        for ws in sockets:
+            try:
+                await ws.close(code=WS_CLOSE_AUTH_EVICT, reason=reason)
+            except Exception:
+                pass
+            self.disconnect(ws)
     
     async def connect(self, websocket: WebSocket, user_id: str):
         await websocket.accept()
@@ -262,14 +352,68 @@ async def handle_msg_send(websocket: WebSocket, user_id: str, data: dict, db: Se
         })
         return
     
-    # Validate content length
-    if len(content) > 4000:
+    # Validate content type & length
+    if not isinstance(content, str) or len(content) > 4000:
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
-            "data": {"code": "INVALID_REQUEST", "message": "Content too long (max 4000 chars)"}
+            "data": {"code": "INVALID_REQUEST", "message": "Content must be a string up to 4000 chars"}
         })
         return
+
+    # Validate replyToId belongs to the same conversation
+    if reply_to_id is not None:
+        if not isinstance(reply_to_id, str) or not reply_to_id:
+            await manager.send_to_socket(websocket, {
+                "type": "error",
+                "reqId": req_id,
+                "data": {"code": "INVALID_REQUEST", "message": "Invalid replyToId"}
+            })
+            return
+        reply_msg = db.query(RTMessageModel).filter(
+            RTMessageModel.id == reply_to_id,
+            RTMessageModel.conversation_id == conversation_id,
+        ).first()
+        if not reply_msg:
+            await manager.send_to_socket(websocket, {
+                "type": "error",
+                "reqId": req_id,
+                "data": {"code": "INVALID_REQUEST", "message": "Reply target not found in this conversation"}
+            })
+            return
+
+    # Validate attachments format and ownership/membership
+    if attachments is not None:
+        if not isinstance(attachments, list) or len(attachments) > 10:
+            await manager.send_to_socket(websocket, {
+                "type": "error",
+                "reqId": req_id,
+                "data": {"code": "INVALID_REQUEST", "message": "Invalid attachments list"}
+            })
+            return
+        for att in attachments:
+            if not isinstance(att, dict) or not isinstance(att.get("url"), str):
+                await manager.send_to_socket(websocket, {
+                    "type": "error",
+                    "reqId": req_id,
+                    "data": {"code": "INVALID_REQUEST", "message": "Each attachment must include a valid url"}
+                })
+                return
+            att_url = att["url"]
+            if not RT_ATTACHMENT_URL_RE.match(att_url):
+                await manager.send_to_socket(websocket, {
+                    "type": "error",
+                    "reqId": req_id,
+                    "data": {"code": "INVALID_REQUEST", "message": "Invalid attachment URL"}
+                })
+                return
+            if not _user_can_use_rt_attachment(db, user_id, att_url):
+                await manager.send_to_socket(websocket, {
+                    "type": "error",
+                    "reqId": req_id,
+                    "data": {"code": "FORBIDDEN", "message": "Access denied to attachment"}
+                })
+                return
     
     # Check idempotency
     existing_msg = db.query(RTMessageModel).filter(
@@ -460,20 +604,30 @@ async def handle_msg_read(websocket: WebSocket, user_id: str, data: dict, db: Se
     """
     conversation_id = data.get("conversationId")
     last_read_message_id = data.get("lastReadMessageId")
-    
+    req_id = data.get("_reqId") or data.get("reqId")
+
     if not all([conversation_id, last_read_message_id]):
         await manager.send_to_socket(websocket, {
             "type": "error",
-            "reqId": data.get("reqId"),
+            "reqId": req_id,
             "data": {"code": "INVALID_REQUEST", "message": "conversationId and lastReadMessageId required"}
         })
         return
-    
-    # Lookup the last read message to get its timestamp
+
+    if not _is_conversation_member(db, conversation_id, user_id):
+        await manager.send_to_socket(websocket, {
+            "type": "error",
+            "reqId": req_id,
+            "data": {"code": "FORBIDDEN", "message": "Not a member"}
+        })
+        return
+
+    # Lookup the last read message strictly within this conversation
     last_read_msg = db.query(RTMessageModel).filter(
-        RTMessageModel.id == last_read_message_id
+        RTMessageModel.id == last_read_message_id,
+        RTMessageModel.conversation_id == conversation_id,
     ).first()
-    
+
     if not last_read_msg:
         return
     
@@ -517,11 +671,14 @@ async def handle_typing(websocket: WebSocket, user_id: str, data: dict, db: Sess
     Expected data: { conversationId, isTyping }
     """
     conversation_id = data.get("conversationId")
-    is_typing = data.get("isTyping", False)
-    
+    is_typing = bool(data.get("isTyping", False))
+
     if not conversation_id:
         return
-    
+
+    if not _is_conversation_member(db, conversation_id, user_id):
+        return
+
     # Broadcast to room (exclude sender)
     await manager.send_to_room(conversation_id, {
         "type": "typing",
@@ -712,6 +869,15 @@ async def handle_msg_edit(websocket: WebSocket, user_id: str, data: dict, db: Se
         })
         return
     
+    # Verify membership before checking message existence
+    if not _is_conversation_member(db, conversation_id, user_id):
+        await manager.send_to_socket(websocket, {
+            "type": "error",
+            "reqId": req_id,
+            "data": {"code": "FORBIDDEN", "message": "Not a member"}
+        })
+        return
+
     # Check if message exists and user is the sender
     msg = db.query(RTMessageModel).filter(
         RTMessageModel.id == message_id,
@@ -808,7 +974,16 @@ async def handle_msg_delete(websocket: WebSocket, user_id: str, data: dict, db: 
             "data": {"code": "INVALID_REQUEST", "message": "conversationId and messageId required"}
         })
         return
-    
+
+    # Verify membership before checking message existence
+    if not _is_conversation_member(db, conversation_id, user_id):
+        await manager.send_to_socket(websocket, {
+            "type": "error",
+            "reqId": req_id,
+            "data": {"code": "FORBIDDEN", "message": "Not a member"}
+        })
+        return
+
     # Check if message exists
     msg = db.query(RTMessageModel).filter(
         RTMessageModel.id == message_id,
@@ -920,31 +1095,26 @@ async def handle_msg_react(websocket: WebSocket, user_id: str, data: dict, db: S
         })
         return
     
+    # Verify membership before checking message existence
+    if not _is_conversation_member(db, conversation_id, user_id):
+        await manager.send_to_socket(websocket, {
+            "type": "error",
+            "reqId": req_id,
+            "data": {"code": "FORBIDDEN", "message": "Not a member"}
+        })
+        return
+
     # Check message exists
     msg = db.query(RTMessageModel).filter(
         RTMessageModel.id == message_id,
         RTMessageModel.conversation_id == conversation_id
     ).first()
-    
+
     if not msg:
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
             "data": {"code": "NOT_FOUND", "message": "Message not found"}
-        })
-        return
-    
-    # Check membership
-    is_member = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id,
-        RTConversationMemberModel.user_id == user_id
-    ).first()
-    
-    if not is_member:
-        await manager.send_to_socket(websocket, {
-            "type": "error",
-            "reqId": req_id,
-            "data": {"code": "FORBIDDEN", "message": "Not a member"}
         })
         return
     
@@ -1012,10 +1182,14 @@ async def handle_conv_sync(websocket: WebSocket, user_id: str, data: dict, db: S
     """
     conversation_id = data.get("conversationId")
     after_message_id = data.get("afterMessageId")
-    limit = data.get("limit", 50)
+    try:
+        limit = int(data.get("limit", 50))
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(100, limit))
     if not req_id:
-        req_id = data.get("reqId")
-    
+        req_id = data.get("_reqId") or data.get("reqId")
+
     if not conversation_id:
         await manager.send_to_socket(websocket, {
             "type": "error",
@@ -1023,28 +1197,24 @@ async def handle_conv_sync(websocket: WebSocket, user_id: str, data: dict, db: S
             "data": {"code": "INVALID_REQUEST", "message": "conversationId required"}
         })
         return
-    
-    is_member = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id,
-        RTConversationMemberModel.user_id == user_id
-    ).first()
-    
-    if not is_member:
+
+    if not _is_conversation_member(db, conversation_id, user_id):
         await manager.send_to_socket(websocket, {
             "type": "error",
             "reqId": req_id,
             "data": {"code": "FORBIDDEN", "message": "Not a member"}
         })
         return
-    
+
     query = db.query(RTMessageModel).filter(
         RTMessageModel.conversation_id == conversation_id,
         RTMessageModel.deleted_at.is_(None)
     ).options(joinedload(RTMessageModel.sender))
-    
+
     if after_message_id:
         after_msg = db.query(RTMessageModel).filter(
-            RTMessageModel.id == after_message_id
+            RTMessageModel.id == after_message_id,
+            RTMessageModel.conversation_id == conversation_id,
         ).first()
         if after_msg:
             query = query.filter(RTMessageModel.created_at > after_msg.created_at)
@@ -1090,84 +1260,126 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
     WebSocket endpoint for realtime chat.
     URL: ws://.../ws/rt?token=<JWT>
     """
-    # Validate token
+    # Validate token & DB user state on handshake
     try:
         payload = verify_token(token)
         if not payload:
-            await websocket.close(code=1008, reason="Invalid token")
+            await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Invalid token")
             return
         user_id = payload.get("sub")
-        if not user_id:
-            await websocket.close(code=1008, reason="Invalid token")
+        exp_val = payload.get("exp")
+        if not user_id or not isinstance(exp_val, (int, float)):
+            await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Invalid token")
             return
+        token_exp = float(exp_val)
+        raw_tv = payload.get("tv")
+        try:
+            token_tv = int(raw_tv) if raw_tv is not None else None
+        except (TypeError, ValueError):
+            await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Invalid token")
+            return
+
+        db = SessionLocal()
+        try:
+            if not _validate_ws_session(db, str(user_id), token_tv, token_exp):
+                await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Unauthorized")
+                return
+        finally:
+            db.close()
     except Exception as e:
         print(f"[WS] Token validation failed: {e}")
-        await websocket.close(code=1008, reason="Unauthorized")
+        await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Unauthorized")
         return
-    
+
+    user_id = str(user_id)
+
     # Connect
     await manager.connect(websocket, user_id)
-    
-    # Start heartbeat task
+
+    # Start heartbeat & session re-validation task
     async def heartbeat():
         try:
             while True:
                 await asyncio.sleep(30)
+                hb_db = SessionLocal()
+                try:
+                    valid = _validate_ws_session(hb_db, user_id, token_tv, token_exp)
+                finally:
+                    hb_db.close()
+                if not valid:
+                    await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Session expired or revoked")
+                    manager.disconnect(websocket)
+                    return
                 await manager.send_to_socket(websocket, {"type": "ping"})
-        except:
+        except Exception:
             pass
-    
+
     heartbeat_task = asyncio.create_task(heartbeat())
-    
+
     try:
         while True:
             data_raw = await websocket.receive_text()
-            
+            if len(data_raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
+                await manager.send_to_socket(websocket, {
+                    "type": "error",
+                    "data": {"code": "PAYLOAD_TOO_LARGE", "message": "Message frame exceeds size limit"}
+                })
+                continue
+
             try:
                 data = json.loads(data_raw)
+                if not isinstance(data, dict):
+                    await manager.send_to_socket(websocket, {
+                        "type": "error",
+                        "data": {"code": "INVALID_JSON", "message": "Invalid JSON object"}
+                    })
+                    continue
+
                 event_type = data.get("type")
                 req_id = data.get("reqId")
                 event_data = data.get("data", {})
-                
+                if not isinstance(event_data, dict):
+                    event_data = {}
+
                 db = SessionLocal()
                 try:
+                    if not _validate_ws_session(db, user_id, token_tv, token_exp):
+                        await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Session expired or revoked")
+                        return
+
                     if event_type == "client:hello":
                         await handle_client_hello(websocket, user_id, event_data, db)
                     elif event_type == "conv:join":
+                        event_data["_reqId"] = req_id
                         await handle_conv_join(websocket, user_id, event_data, db)
                     elif event_type == "msg:send":
-                        # Pass reqId for acknowledgment
                         event_data["_reqId"] = req_id
                         await handle_msg_send(websocket, user_id, event_data, db)
                     elif event_type == "msg:edit":
-                        # NEW: Handle message edit
                         event_data["_reqId"] = req_id
                         await handle_msg_edit(websocket, user_id, event_data, db)
                     elif event_type == "msg:delete":
-                        # NEW: Handle message delete
                         event_data["_reqId"] = req_id
                         await handle_msg_delete(websocket, user_id, event_data, db)
                     elif event_type == "msg:react":
-                        # NEW: Handle emoji reaction
                         event_data["_reqId"] = req_id
                         await handle_msg_react(websocket, user_id, event_data, db)
                     elif event_type == "msg:pin":
-                        # Handle pin message
                         event_data["_reqId"] = req_id
                         await handle_msg_pin(websocket, user_id, event_data, db)
                     elif event_type == "msg:unpin":
-                        # Handle unpin message
                         event_data["_reqId"] = req_id
                         await handle_msg_unpin(websocket, user_id, event_data, db)
                     elif event_type == "msg:read":
+                        event_data["_reqId"] = req_id
                         await handle_msg_read(websocket, user_id, event_data, db)
                     elif event_type == "typing":
                         await handle_typing(websocket, user_id, event_data, db)
                     elif event_type == "conv:sync":
                         event_data["_reqId"] = req_id
-                        await handle_conv_sync(websocket, user_id, event_data, db)
+                        await handle_conv_sync(websocket, user_id, event_data, db, req_id=req_id)
                     elif event_type == "pong":
-                        pass  # Heartbeat response
+                        pass
                     else:
                         await manager.send_to_socket(websocket, {
                             "type": "error",
@@ -1176,7 +1388,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                         })
                 finally:
                     db.close()
-            
+
             except json.JSONDecodeError:
                 await manager.send_to_socket(websocket, {
                     "type": "error",
@@ -1184,9 +1396,13 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                 })
             except Exception as e:
                 print(f"[WS] Error handling event: {e}")
+                debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
                 await manager.send_to_socket(websocket, {
                     "type": "error",
-                    "data": {"code": "INTERNAL_ERROR", "message": str(e)}
+                    "data": {
+                        "code": "INTERNAL_ERROR",
+                        "message": str(e) if debug_mode else "Internal server error",
+                    }
                 })
     
     except WebSocketDisconnect:

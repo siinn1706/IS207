@@ -2,11 +2,12 @@ import { useState, useEffect } from "react";
 import { useThemeStore } from "../../theme/themeStore";
 import { useRTChatStore, MessageUI } from "../../state/rt_chat_store";
 import { useAuthStore } from "../../state/auth_store";
-import { BASE_URL } from "../../app/api_client";
+import { apiFetch, BASE_URL, throwApiError } from "../../app/api_client";
 import Icon from "../ui/Icon";
 import ConfirmDialog from "../ui/ConfirmDialog";
 import { resolveMediaUrl, getInitials } from "../../utils/mediaUrl";
 import MessageBubble from "../chat/MessageBubble";
+import AuthenticatedMedia from "../chat/AuthenticatedMedia";
 import { showToast } from "../../utils/toast";
 
 interface Props {
@@ -44,30 +45,40 @@ export default function PendingConversationPreviewModal({
     loadMessages();
   }, [conversationId]);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isAccepting && !isRejecting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose, isAccepting, isRejecting]);
+
+  const formatMessageTime = (isoString: string) => {
+    const d = new Date(isoString);
+    if (Number.isNaN(d.getTime())) return isoString;
+    return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+  };
+
   const loadMessages = async () => {
     setIsLoading(true);
     setError(null);
 
     try {
-      const token = useAuthStore.getState().token;
-      const response = await fetch(
-        `${BASE_URL}/rt/conversations/${conversationId}/messages?limit=20`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
+      const response = await apiFetch(
+        `${BASE_URL}/rt/conversations/${conversationId}/messages?limit=20`
       );
 
       if (!response.ok) {
-        throw new Error("Failed to load messages");
+        await throwApiError(response, "Không thể tải tin nhắn");
       }
 
       const data = await response.json();
       setMessages(data.messages || []);
-    } catch (e) {
+    } catch (e: any) {
       console.error("[PendingPreview] Load error:", e);
-      setError("Không thể tải tin nhắn");
+      setError(e?.message || "Không thể tải tin nhắn");
     } finally {
       setIsLoading(false);
     }
@@ -124,6 +135,9 @@ export default function PendingConversationPreviewModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={conversationTitle}
       className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-fadeIn"
       onClick={onClose}
     >
@@ -198,7 +212,9 @@ export default function PendingConversationPreviewModal({
                 messageId={msg.id}
                 text={msg.content}
                 mine={msg.senderId === currentUser?.id}
-                time={msg.createdAt}
+                time={formatMessageTime(msg.createdAt)}
+                contentType={msg.contentType}
+                attachments={msg.attachments}
                 senderName={msg.senderDisplayName || msg.senderEmail || "User"}
                 senderAvatar={resolveMediaUrl(msg.senderAvatarUrl) || undefined}
                 isLastInGroup={
@@ -287,7 +303,7 @@ export default function PendingConversationPreviewModal({
           className="fixed inset-0 bg-black/90 flex items-center justify-center p-4 z-[9999]"
           onClick={() => setLightboxImage(null)}
         >
-          <img
+          <AuthenticatedMedia
             src={lightboxImage}
             alt="Full size"
             className="max-w-full max-h-full rounded-lg object-contain"

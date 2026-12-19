@@ -31,14 +31,23 @@ class Http
     /** FastAPI path parameter declared as int. */
     public static function pathInt(string $value, string $name): int
     {
-        if (! preg_match('/^\s*[+-]?\d+\s*$/', $value)) {
+        $trimmed = trim($value);
+        $parsed = false;
+        if (preg_match('/^[+-]?\d+$/', $trimmed)) {
+            $norm = preg_replace('/^([+-]?)0+(?=\d)/', '$1', $trimmed);
+            if ($norm === '-0' || $norm === '+0') {
+                $norm = '0';
+            }
+            $parsed = filter_var($norm, FILTER_VALIDATE_INT);
+        }
+        if ($parsed === false) {
             throw new ValidationFailed([[
                 'type' => 'int_parsing', 'loc' => ['path', $name],
                 'msg' => 'Input should be a valid integer, unable to parse string as an integer', 'input' => $value,
             ]]);
         }
 
-        return (int) $value;
+        return $parsed;
     }
 
     /** Paginate like search_service.paginate_query. */
@@ -57,6 +66,19 @@ class Http
 
     public static function likeEscape(string $q): string
     {
-        return '%'.$q.'%';
+        return '%'.str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q).'%';
+    }
+
+    /** Apply a LIKE condition with backslash escaping for literal %, _, and \. */
+    public static function whereLike($query, string $column, string $term, bool $or = false)
+    {
+        $method = $or ? 'orWhereRaw' : 'whereRaw';
+
+        return $query->{$method}("$column LIKE ? ESCAPE '\\'", [self::likeEscape($term)]);
+    }
+
+    public static function orWhereLike($query, string $column, string $term)
+    {
+        return self::whereLike($query, $column, $term, true);
     }
 }
