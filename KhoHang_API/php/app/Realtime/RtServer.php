@@ -593,10 +593,14 @@ class RtServer
                     'content' => $content, 'content_type' => $contentType, 'attachments_json' => Legacy::toJson($attachments),
                     'reply_to_id' => $replyTo, 'created_at' => $now,
                 ]);
-                foreach ($memberIds as $m) {
-                    DB::table('rt_message_receipts')->insert([
-                        'message_id' => $mid, 'user_id' => $m, 'delivered_at' => $m === $uid ? $now : null, 'read_at' => null,
-                    ]);
+                if ($memberIds) {
+                    $receiptRows = array_map(static fn (string $m) => [
+                        'message_id' => $mid,
+                        'user_id' => $m,
+                        'delivered_at' => $m === $uid ? $now : null,
+                        'read_at' => null,
+                    ], $memberIds);
+                    DB::table('rt_message_receipts')->insert($receiptRows);
                 }
                 DB::table('rt_conversations')->where('id', $cid)->update(['updated_at' => $now]);
             });
@@ -632,19 +636,34 @@ class RtServer
         }
 
         $conv = DB::table('rt_conversations')->find($cid);
+        if (! $conv) {
+            throw new \RuntimeException('Conversation not found');
+        }
         $membersDto = Dto::members($cid, [Legacy::class, 'isoOffset']);
         $last = ['id' => $mid, 'content' => $content, 'senderId' => $uid, 'createdAt' => Legacy::isoOffset($now)];
+        $otherMembers = array_values(array_filter($memberIds, static fn (string $m) => $m !== $uid));
+        $unreadByUser = [];
+        if ($otherMembers) {
+            $placeholders = implode(',', array_fill(0, count($otherMembers), '?'));
+            $unreadRows = DB::select(
+                "SELECT mem.user_id, COUNT(m.id) AS unread_count
+                 FROM rt_conversation_members mem
+                 JOIN rt_messages m ON m.conversation_id = mem.conversation_id
+                     AND m.sender_id != mem.user_id
+                     AND m.deleted_at IS NULL
+                 LEFT JOIN rt_message_receipts r ON r.message_id = m.id AND r.user_id = mem.user_id
+                 WHERE mem.conversation_id = ?
+                   AND mem.user_id IN ($placeholders)
+                   AND r.read_at IS NULL
+                 GROUP BY mem.user_id",
+                array_merge([$cid], $otherMembers)
+            );
+            foreach ($unreadRows as $row) {
+                $unreadByUser[$row->user_id] = (int) $row->unread_count;
+            }
+        }
         foreach ($memberIds as $m) {
-            $unread = 0;
-            if ($m !== $uid) {
-                $unread = DB::table('rt_messages as msg')
-                    ->join('rt_message_receipts as r', fn ($j) => $j->on('r.message_id', '=', 'msg.id')->where('r.user_id', '=', $m))
-                    ->where('msg.conversation_id', $cid)->where('msg.sender_id', '!=', $m)->whereNull('msg.deleted_at')
-                    ->whereNull('r.read_at')->count();
-            }
-            if (! $conv) {
-                throw new \RuntimeException("'NoneType' object has no attribute 'id'");
-            }
+            $unread = $m === $uid ? 0 : ($unreadByUser[$m] ?? 0);
             $this->toUser($m, ['type' => 'conv:upsert', 'data' => ['conversation' => [
                 'id' => $conv->id, 'type' => $conv->type, 'title' => $conv->title,
                 'relatedEntityType' => $conv->related_entity_type, 'relatedEntityId' => $conv->related_entity_id,
@@ -653,16 +672,20 @@ class RtServer
             ]]]);
         }
 
-        foreach ($memberIds as $m) {
-            if ($m === $uid || empty($this->userConnections[$m])) {
-                continue;
-            }
+        $onlineOthers = array_values(array_filter($otherMembers, fn (string $m) => ! empty($this->userConnections[$m])));
+        if ($onlineOthers) {
             $at = Legacy::now();
-            $n = DB::table('rt_message_receipts')->where('message_id', $mid)->where('user_id', $m)->update(['delivered_at' => $at]);
-            if ($n) {
-                $this->toUser($uid, ['type' => 'msg:delivered', 'data' => [
-                    'conversationId' => $cid, 'messageId' => $mid, 'userId' => $m, 'deliveredAt' => Legacy::isoOffset($at),
-                ]]);
+            $updated = DB::table('rt_message_receipts')
+                ->where('message_id', $mid)
+                ->whereIn('user_id', $onlineOthers)
+                ->update(['delivered_at' => $at]);
+            if ($updated > 0) {
+                $deliveredIso = Legacy::isoOffset($at);
+                foreach ($onlineOthers as $m) {
+                    $this->toUser($uid, ['type' => 'msg:delivered', 'data' => [
+                        'conversationId' => $cid, 'messageId' => $mid, 'userId' => $m, 'deliveredAt' => $deliveredIso,
+                    ]]);
+                }
             }
         }
     }
@@ -685,22 +708,38 @@ class RtServer
         if (! $last) {
             return;
         }
-        $msgs = DB::table('rt_messages')->where('conversation_id', $cid)->where('created_at', '<=', $last->created_at)
-            ->where('sender_id', '!=', $uid)->whereNull('deleted_at')->get();
         $readAt = Legacy::now();
-        $notify = [];
-        DB::transaction(function () use ($msgs, $uid, $readAt, &$notify) {
-            foreach ($msgs as $m) {
-                $receipt = DB::table('rt_message_receipts')->where('message_id', $m->id)->where('user_id', $uid)->first();
-                if ($receipt && ! $receipt->read_at) {
-                    DB::table('rt_message_receipts')->where('message_id', $m->id)->where('user_id', $uid)->update(['read_at' => $readAt]);
-                    $notify[] = $m;
-                }
+        $notify = DB::transaction(function () use ($cid, $last, $uid, $readAt): array {
+            $unreadMsgs = DB::table('rt_messages as m')
+                ->join('rt_message_receipts as r', function ($join) use ($uid) {
+                    $join->on('r.message_id', '=', 'm.id')
+                        ->where('r.user_id', '=', $uid);
+                })
+                ->where('m.conversation_id', $cid)
+                ->where('m.created_at', '<=', $last->created_at)
+                ->where('m.sender_id', '!=', $uid)
+                ->whereNull('m.deleted_at')
+                ->whereNull('r.read_at')
+                ->get(['m.id', 'm.sender_id'])
+                ->all();
+            if (! $unreadMsgs) {
+                return [];
             }
+            $msgIds = array_map(static fn ($m) => $m->id, $unreadMsgs);
+            foreach (array_chunk($msgIds, 500) as $chunk) {
+                DB::table('rt_message_receipts')
+                    ->where('user_id', $uid)
+                    ->whereNull('read_at')
+                    ->whereIn('message_id', $chunk)
+                    ->update(['read_at' => $readAt]);
+            }
+
+            return $unreadMsgs;
         });
+        $readIso = Legacy::isoOffset($readAt);
         foreach ($notify as $m) {
             $this->toUser($m->sender_id, ['type' => 'msg:read', 'data' => [
-                'conversationId' => $cid, 'messageId' => $m->id, 'userId' => $uid, 'readAt' => Legacy::isoOffset($readAt),
+                'conversationId' => $cid, 'messageId' => $m->id, 'userId' => $uid, 'readAt' => $readIso,
             ]]);
         }
     }
