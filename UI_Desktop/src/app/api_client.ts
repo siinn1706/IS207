@@ -212,13 +212,21 @@ export interface Item {
   quantity: number;
   unit: string;
   price: number;
+  purchase_price?: number | null;
+  image_url?: string | null;
   category: string;
   supplier_id?: number;
-  expiry_date?: string;
+  expiry_date?: string | null;
   min_stock?: number;
-  description?: string;
+  description?: string | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface ItemImageUploadResponse {
+  image_url: string;
+  filename: string;
+  item?: Item;
 }
 
 export interface StockTransaction {
@@ -265,6 +273,26 @@ export async function apiUpdateItem(id: string, item: Partial<Item> & Record<str
     body: JSON.stringify(item),
   });
   if (!res.ok) await throwApiError(res, 'Không thể cập nhật hàng hoá');
+  return res.json();
+}
+
+export async function apiUploadItemImage(
+  file: File,
+  itemId?: string | number
+): Promise<ItemImageUploadResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const endpoint =
+    itemId !== undefined && itemId !== null
+      ? `${BASE_URL}/items/${itemId}/image`
+      : `${BASE_URL}/items/upload-image`;
+
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!res.ok) await throwApiError(res, 'Không thể tải lên ảnh sản phẩm');
   return res.json();
 }
 

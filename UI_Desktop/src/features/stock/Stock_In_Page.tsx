@@ -208,12 +208,13 @@ export default function Stock_In_Page() {
   };
 
   const handleProductFound = (rowId: string, product: ProductLookupResult) => {
+    const suggestedCost = product.purchase_price ?? product.price;
     updateProduct(rowId, {
       itemId: product.id,
       itemName: product.name,
       itemCode: product.sku,
       unit: product.unit,
-      price: product.price.toString(),
+      price: suggestedCost.toString(),
       availableStock: product.quantity,
       isLookedUp: true,
     });
