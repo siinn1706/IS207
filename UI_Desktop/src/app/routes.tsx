@@ -34,11 +34,19 @@ export default function AppRoutes() {
     <Routes>
       {/* Auth */}
       <Route path="/login" element={<Login_Page />} />
-      <Route path="/demo" element={<ComponentDemo />} />
-      <Route path="/liquid-glass" element={<LiquidGlassDemo />} />
+      {import.meta.env.DEV && (
+        <>
+          <Route path="/demo" element={<ComponentDemo />} />
+          <Route path="/liquid-glass" element={<LiquidGlassDemo />} />
+        </>
+      )}
       <Route path="/register" element={<Register_Page />} />
       <Route path="/forgot-password" element={<Forgot_Password_Page />} />
-      <Route path="/change-password" element={<Change_Password_Page />} />
+      <Route path="/change-password" element={
+        <Protected_Route>
+          <Change_Password_Page />
+        </Protected_Route>
+      } />
       <Route path="/change-passkey" element={
         <Protected_Route>
           <Change_Passkey_Page />

@@ -9,6 +9,7 @@
  */
 
 import { Item, apiGetItems } from './api_client';
+import { getSessionGeneration } from '../state/auth_store';
 
 // Interface cho kết quả tra cứu sản phẩm
 export interface ProductLookupResult {
@@ -41,14 +42,19 @@ export async function getProductList(): Promise<Item[]> {
     return productCache;
   }
   
+  const gen = getSessionGeneration();
   try {
-    productCache = await apiGetItems();
-    cacheTimestamp = now;
+    const items = await apiGetItems();
+    if (gen !== getSessionGeneration()) {
+      return [];
+    }
+    productCache = items;
+    cacheTimestamp = Date.now();
     return productCache;
   } catch (error) {
     console.error('Lỗi khi tải danh sách sản phẩm:', error);
-    // Nếu có cache cũ, trả về cache cũ
-    if (productCache) return productCache;
+    // Nếu có cache cũ và vẫn cùng phiên, trả về cache cũ
+    if (gen === getSessionGeneration() && productCache) return productCache;
     throw error;
   }
 }

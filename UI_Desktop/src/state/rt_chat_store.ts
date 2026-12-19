@@ -8,8 +8,17 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { rtWSClient } from '../services/rt_ws_client';
 import { BASE_URL } from '../app/api_client';
-import { useAuthStore } from './auth_store';
+import { useAuthStore, getSessionGeneration } from './auth_store';
 import type { Attachment, ContentType } from '../types/attachment';
+
+let loginLoadTimerId: ReturnType<typeof setTimeout> | null = null;
+
+export function cancelRTChatLoadTimer(): void {
+  if (loginLoadTimerId !== null) {
+    clearTimeout(loginLoadTimerId);
+    loginLoadTimerId = null;
+  }
+}
 
 export interface MessageReceipt {
   userId: string;
@@ -120,6 +129,7 @@ interface RTChatState {
   handleMsgUnpinned: (data: any) => void;
   handleError: (data: any) => void;
   loadPinnedMessages: (conversationId: string) => Promise<void>;
+  reset: () => void;
 }
 
 export const useRTChatStore = create<RTChatState>()(
@@ -814,9 +824,10 @@ export const useRTChatStore = create<RTChatState>()(
           });
           
           if (response.status === 401) {
-            // Token expired or invalid - logout user
-            console.error('[RT-Chat] Upload failed: 401 Unauthorized, logging out...');
-            useAuthStore.getState().logout();
+            // Token expired or invalid - reset full user session
+            console.error('[RT-Chat] Upload failed: 401 Unauthorized, resetting session...');
+            const { resetUserSession } = await import('../app/auth_service');
+            resetUserSession();
             throw new Error('Session expired. Please login again.');
           }
           
@@ -1295,6 +1306,23 @@ export const useRTChatStore = create<RTChatState>()(
               }
             };
           });
+        },
+
+        reset: () => {
+          cancelRTChatLoadTimer();
+          set({
+            wsStatus: 'closed',
+            conversations: [],
+            pendingConversations: [],
+            activeConversationId: null,
+            messagesByConv: {},
+            typingByConv: {},
+            presenceByUser: {},
+            lastReadByConv: {},
+            lastSyncByConv: {},
+            pinnedMessagesByConv: {},
+            hiddenMessagesByConv: {},
+          });
         }
       };
     },
@@ -1309,21 +1337,18 @@ export const useRTChatStore = create<RTChatState>()(
   )
 );
 
-// Auto-load conversations when logged in
+// Auto-load conversations when authenticated user identity changes
 useAuthStore.subscribe((state, prevState) => {
-  if (state.user && !prevState.user) {
-    console.log('[RT-Chat] User logged in, loading conversations...');
-    setTimeout(() => {
+  if (state.user?.id === prevState.user?.id) return;
+  cancelRTChatLoadTimer();
+
+  if (state.user && state.token) {
+    const gen = getSessionGeneration();
+    loginLoadTimerId = setTimeout(() => {
+      loginLoadTimerId = null;
+      if (gen !== getSessionGeneration()) return;
+      if (!useAuthStore.getState().token) return;
       useRTChatStore.getState().loadConversations();
     }, 1000);
-  } else if (!state.user && prevState.user) {
-    console.log('[RT-Chat] User logged out, clearing conversations...');
-    useRTChatStore.setState({
-      conversations: [],
-      activeConversationId: null,
-      messagesByConv: {},
-      typingByConv: {},
-      presenceByUser: {}
-    });
   }
 });

@@ -6,6 +6,7 @@
  */
 
 import { create } from 'zustand';
+import { getSessionGeneration } from './auth_store';
 import { 
   apiGetCompanyInfo, 
   apiCreateOrUpdateCompanyInfo,
@@ -70,6 +71,7 @@ interface CompanyStore {
   
   // Initialize from API
   initialize: () => Promise<void>;
+  reset: () => void;
 }
 
 // ===== HELPER FUNCTIONS =====
@@ -298,28 +300,57 @@ export const useCompanyStore = create<CompanyStore>((set, get) => ({
   
   // ----- Initialize -----
   initialize: async () => {
-    if (get().isInitialized) return;
+    if (get().isInitialized || get().isLoading) return;
+    const gen = getSessionGeneration();
     
     try {
       set({ isLoading: true });
       
       // Load company info and warehouses in parallel
-      const [apiCompanyInfo] = await Promise.all([
+      const [apiCompanyInfo, apiWarehouses, apiActive] = await Promise.all([
         apiGetCompanyInfo(),
-        get().loadWarehouses(),
+        apiGetWarehouses(),
+        apiGetActiveWarehouse(),
       ]);
+
+      if (gen !== getSessionGeneration()) return;
+
+      const warehouses = apiWarehouses.map(convertAPIWarehouse);
+      const activeId = apiActive ? apiActive.id.toString() : null;
       
       set({
         companyInfo: convertAPICompanyInfo(apiCompanyInfo),
+        warehouses,
+        activeWarehouseId: activeId,
         isInitialized: true,
         isLoading: false,
       });
     } catch (error) {
+      if (gen !== getSessionGeneration()) return;
       console.error('Error initializing company store:', error);
       set({ 
-        isInitialized: true,  // Mark as initialized even on error
         isLoading: false,
       });
     }
+  },
+
+  reset: () => {
+    set({
+      isLoading: false,
+      isInitialized: false,
+      companyInfo: {
+        name: '',
+        logo: '',
+        taxId: '',
+        address: '',
+        phone: '',
+        email: '',
+        bankName: '',
+        bankAccount: '',
+        bankBranch: '',
+      },
+      warehouses: [],
+      activeWarehouseId: null,
+    });
   },
 }));

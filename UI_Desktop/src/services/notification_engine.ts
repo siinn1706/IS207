@@ -22,6 +22,7 @@ import {
   StockOutRecord,
 } from '../app/api_client';
 import { useCompanyStore } from '../state/company_store';
+import { getSessionGeneration } from '../state/auth_store';
 
 // ==================== CACHE ====================
 interface CacheEntry<T> {
@@ -30,6 +31,7 @@ interface CacheEntry<T> {
 }
 
 const cache: Record<string, CacheEntry<any>> = {};
+const inFlight = new Map<string, { gen: number; promise: Promise<any> }>();
 
 async function cachedFetch<T>(
   key: string,
@@ -42,19 +44,36 @@ async function cachedFetch<T>(
   if (entry && now - entry.timestamp < ttl) {
     return entry.data;
   }
-  
-  try {
-    const data = await fetcher();
-    cache[key] = { data, timestamp: now };
-    return data;
-  } catch (error) {
-    // If fetch fails and we have stale cache, use it
-    if (entry) {
-      console.warn(`[NotificationEngine] Using stale cache for ${key}:`, error);
-      return entry.data;
-    }
-    throw error;
+
+  const gen = getSessionGeneration();
+  const existingInFlight = inFlight.get(key);
+  if (existingInFlight && existingInFlight.gen === gen) {
+    return existingInFlight.promise as Promise<T>;
   }
+
+  const promise = fetcher()
+    .then((data) => {
+      if (gen === getSessionGeneration()) {
+        cache[key] = { data, timestamp: Date.now() };
+      }
+      if (inFlight.get(key)?.promise === promise) {
+        inFlight.delete(key);
+      }
+      return data;
+    })
+    .catch((error) => {
+      if (inFlight.get(key)?.promise === promise) {
+        inFlight.delete(key);
+      }
+      if (gen === getSessionGeneration() && entry) {
+        console.warn(`[NotificationEngine] Using stale cache for ${key}:`, error);
+        return entry.data;
+      }
+      throw error;
+    });
+
+  inFlight.set(key, { gen, promise });
+  return promise;
 }
 
 // ==================== ITEMS NOTIFICATIONS ====================
@@ -634,4 +653,5 @@ export async function buildAllNotifications(config: NotificationConfig): Promise
 // ==================== CLEAR CACHE ====================
 export function clearNotificationCache() {
   Object.keys(cache).forEach(key => delete cache[key]);
+  inFlight.clear();
 }

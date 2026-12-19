@@ -11,10 +11,10 @@ interface ProtectedRouteProps {
 }
 
 export default function Protected_Route({ children, requiredRole }: ProtectedRouteProps) {
-  const { isAuthenticated, user } = useAuthStore();
+  const { isAuthenticated, token, user } = useAuthStore();
   const location = useLocation();
 
-  if (!isAuthenticated) {
+  if (!Boolean(isAuthenticated && token && user)) {
     // Chưa đăng nhập -> đá về /login, nhớ vị trí cũ
     return <Navigate to="/login" state={{ from: location }} replace />;
   }

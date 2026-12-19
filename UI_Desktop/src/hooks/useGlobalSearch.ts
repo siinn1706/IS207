@@ -22,6 +22,10 @@ interface CacheEntry {
 
 const searchCache = new Map<string, CacheEntry>();
 
+export function clearSearchCache(): void {
+  searchCache.clear();
+}
+
 // Helper to map API response to SearchResult
 function mapToSearchResults(response: GlobalSearchResponse): SearchResult[] {
   const results: SearchResult[] = [];

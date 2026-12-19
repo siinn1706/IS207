@@ -7,7 +7,8 @@
 
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { useAuthStore } from './auth_store';
+import { useAuthStore, getSessionGeneration } from './auth_store';
+import { clearNotificationCache } from '../services/notification_engine';
 import { 
   Notification, 
   NotificationCounts, 
@@ -238,6 +239,8 @@ export const useNotificationsStore = create<NotificationsState>()(
       },
       
       refresh: async () => {
+        const gen = getSessionGeneration();
+        if (!useAuthStore.getState().token) return;
         set({ isLoading: true, error: null });
         
         try {
@@ -245,12 +248,16 @@ export const useNotificationsStore = create<NotificationsState>()(
           const { buildAllNotifications } = await import('../services/notification_engine');
           
           const notifications = await buildAllNotifications(get().config);
+          if (gen !== getSessionGeneration()) return;
           get().setNotifications(notifications);
         } catch (error) {
+          if (gen !== getSessionGeneration()) return;
           console.error('[NotificationsStore] Refresh error:', error);
           set({ error: error instanceof Error ? error.message : 'Unknown error' });
         } finally {
-          set({ isLoading: false });
+          if (gen === getSessionGeneration()) {
+            set({ isLoading: false });
+          }
         }
       },
       
@@ -372,6 +379,7 @@ export const useNotificationsStore = create<NotificationsState>()(
       
       clearForUser: () => {
         get().stopPolling();
+        clearNotificationCache();
         set({
           notifications: [],
           counts: {
@@ -388,6 +396,7 @@ export const useNotificationsStore = create<NotificationsState>()(
           readMap: {},
           lastSeenMap: {},
           dismissedUntilMap: {},
+          isLoading: false,
           lastRefresh: null,
           error: null,
         });
@@ -412,15 +421,14 @@ export const useNotificationsStore = create<NotificationsState>()(
 );
 
 // ==================== INIT ON AUTH ====================
-// Auto start/stop polling khi user login/logout
-useAuthStore.subscribe((state) => {
+// Only start polling when authenticated user identity changes; logout cleanup is handled by resetUserSession
+useAuthStore.subscribe((state, prevState) => {
+  if (state.user?.id === prevState.user?.id) return;
   const notifStore = useNotificationsStore.getState();
-  
-  if (state.user) {
-    // User logged in -> start polling
+
+  if (state.user && state.token) {
     notifStore.startPolling();
   } else {
-    // User logged out -> stop and clear
-    notifStore.clearForUser();
+    notifStore.stopPolling();
   }
 });

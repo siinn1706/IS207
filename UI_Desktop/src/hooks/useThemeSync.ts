@@ -5,7 +5,7 @@
 
 import { useEffect, useCallback, useRef } from 'react';
 import { useThemeStore } from '../theme/themeStore';
-import { useAuthStore } from '../state/auth_store';
+import { useAuthStore, getSessionGeneration } from '../state/auth_store';
 import {
   apiGetUserPreferences,
   apiUpdateUserPreferences,
@@ -59,16 +59,25 @@ export function useThemeSync() {
     if (!user || !token) return;
     if (syncedWithServer) return; // Đã sync rồi
     
+    const gen = getSessionGeneration();
     const loadFromServer = async () => {
       try {
         isSyncing.current = true;
         const prefs = await apiGetUserPreferences();
+        if (gen !== getSessionGeneration()) return;
+
+        const lightModeTheme = fromApiChatConfig(prefs.light_mode_theme);
+        const darkModeTheme = fromApiChatConfig(prefs.dark_mode_theme);
         
         syncFromServer({
           accentId: prefs.accent_id,
-          lightModeTheme: fromApiChatConfig(prefs.light_mode_theme),
-          darkModeTheme: fromApiChatConfig(prefs.dark_mode_theme),
+          lightModeTheme,
+          darkModeTheme,
         });
+
+        prevAccentId.current = prefs.accent_id;
+        prevLightConfig.current = lightModeTheme;
+        prevDarkConfig.current = darkModeTheme;
         
         console.log('[ThemeSync] Loaded preferences from server');
       } catch (error) {
@@ -79,7 +88,7 @@ export function useThemeSync() {
     };
     
     loadFromServer();
-  }, [user, token, syncFromServer, syncedWithServer]);
+  }, [user?.id, token, syncFromServer, syncedWithServer]);
   
   // Save preferences lên server khi có thay đổi
   const saveToServer = useCallback(async () => {

@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useUIStore } from '../state/ui_store';
 import { useThemeStore } from '../theme/themeStore';
 import { useAuthStore } from '../state/auth_store';
+import { resetUserSession } from '../app/auth_service';
 import { useCompanyStore } from '../state/company_store';
 import ChatWidget from './chat/ChatWidget';
 import SettingsModal from './SettingsModal';
@@ -32,7 +33,7 @@ interface MenuItem {
 export default function Layout({ children }: LayoutProps) {
   const { isSidebarCollapsed, toggleSidebar } = useUIStore();
   const { isDarkMode, toggleDarkMode } = useThemeStore();
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
   const { warehouses, activeWarehouseId } = useCompanyStore();
   const activeWarehouse = warehouses.find(wh => wh.id === activeWarehouseId);
   const navigate = useNavigate();
@@ -121,8 +122,8 @@ export default function Layout({ children }: LayoutProps) {
     } catch (e) {
       // ignore errors
     } finally {
-      logout();
-      navigate('/login');
+      resetUserSession();
+      navigate('/login', { replace: true });
     }
   };
 

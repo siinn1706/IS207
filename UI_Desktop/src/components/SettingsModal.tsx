@@ -6,7 +6,7 @@ import { useAuthStore } from '../state/auth_store';
 import { useCompanyStore, Warehouse, type WarehouseManager } from '../state/company_store';
 import { apiLogout, apiUploadCompanyLogo } from '../app/api_client';
 import { BASE_URL } from '../app/api_client';
-import { authService } from '../app/auth_service';
+import { authService, resetUserSession } from '../app/auth_service';
 import CustomSelect from './ui/CustomSelect';
 import PasskeyModal from './ui/PasskeyModal';
 import EditProfileModal from './EditProfileModal';
@@ -129,9 +129,9 @@ export default function SettingsModal({ isOpen, onClose, initialTab = 'general' 
     try {
       await apiLogout();
     } catch {}
-    logout();
+    resetUserSession();
     onClose();
-    navigate('/login');
+    navigate('/login', { replace: true });
   };
 
   const handleChangePassword = () => {

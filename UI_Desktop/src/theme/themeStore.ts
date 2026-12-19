@@ -179,6 +179,12 @@ export const useThemeStore = create<ThemeStore>()(
     }),
     {
       name: 'n3t-theme-storage',
+      partialize: (state) => ({
+        isDarkMode: state.isDarkMode,
+        accentId: state.accentId,
+        lightModeChatConfig: state.lightModeChatConfig,
+        darkModeChatConfig: state.darkModeChatConfig,
+      }),
       onRehydrateStorage: () => (state) => {
         if (state) {
           // Apply persisted theme on load
