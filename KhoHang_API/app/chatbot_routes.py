@@ -13,7 +13,7 @@ import uuid
 import aiofiles
 from typing import Optional
 
-from .database import get_db, ChatbotConfigModel, get_datadir
+from .database import get_db, ChatbotConfigModel, UploadedFileModel, get_datadir
 from .auth_middleware import get_current_user
 from .rbac import require_min_role
 from .user_routes import safe_unlink_upload_url, MAX_UPLOAD_BYTES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS
@@ -222,30 +222,17 @@ async def upload_chatbot_file(
     print(f"[Chatbot Upload] File saved: {file_path} (exists: {file_path.exists()})")
 
     try:
-        db.execute(
-            text(
-                "CREATE TABLE IF NOT EXISTS uploaded_files ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "folder VARCHAR(32) NOT NULL, "
-                "filename VARCHAR(255) NOT NULL, "
-                "owner_user_id VARCHAR(36) NOT NULL, "
-                "created_at DATETIME NOT NULL)"
+        db.add(
+            UploadedFileModel(
+                folder="chat_files",
+                filename=safe_filename,
+                owner_user_id=str(current_user["id"]),
+                created_at=datetime.now(timezone.utc),
             )
-        )
-        db.execute(
-            text(
-                "INSERT OR REPLACE INTO uploaded_files (folder, filename, owner_user_id, created_at) "
-                "VALUES (:folder, :filename, :owner, :created_at)"
-            ),
-            {
-                "folder": "chat_files",
-                "filename": safe_filename,
-                "owner": str(current_user["id"]),
-                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f"),
-            },
         )
         db.commit()
     except Exception:
+        db.rollback()
         file_path.unlink(missing_ok=True)
         raise
 
