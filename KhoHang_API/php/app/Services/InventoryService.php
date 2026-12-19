@@ -96,6 +96,70 @@ class InventoryService
         ];
     }
 
+    public static function ensureWarehouseExists(string $warehouseCode): void
+    {
+        if ($warehouseCode === '' || ! DB::table('warehouses')->where('code', $warehouseCode)->exists()) {
+            Http::fail(400, "Không tìm thấy kho '$warehouseCode'");
+        }
+    }
+
+    private static function sumLayerQty(array $layers): int
+    {
+        $sum = 0;
+        foreach ($layers as $layer) {
+            $sum += (int) ($layer['qty'] ?? 0);
+        }
+
+        return $sum;
+    }
+
+    private static function otherWarehousesRemaining(int $itemId, string $excludeWarehouse, array &$linesByWarehouse): int
+    {
+        $codes = DB::table('stock_in_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->where('warehouse_code', '!=', $excludeWarehouse)
+            ->distinct()
+            ->pluck('warehouse_code')
+            ->all();
+        $sum = 0;
+        foreach ($codes as $code) {
+            $codeStr = (string) $code;
+            if (! array_key_exists($codeStr, $linesByWarehouse)) {
+                $linesByWarehouse[$codeStr] = self::fifoLines($codeStr);
+            }
+            $sum += self::sumLayerQty(self::fifoLayers($itemId, $codeStr, $linesByWarehouse[$codeStr]));
+        }
+
+        return $sum;
+    }
+
+    /**
+     * Leak-free per-warehouse available quantity compatible with unallocated opening stock:
+     * R_w = sum remainingQty(fifoLayers(itemId, w))
+     * U   = max(0, Q_global - sum_{w'} R_{w'})
+     * A_w = min(R_w + U, Q_global)
+     */
+    public static function availableStockInWarehouse(
+        int $itemId,
+        string $warehouseCode,
+        ?int $qGlobal = null,
+        ?array $currentLayers = null,
+        array &$linesByWarehouse = []
+    ): int {
+        $qGlobal ??= (int) (DB::table('items')->where('id', $itemId)->value('quantity') ?: 0);
+        if ($currentLayers === null) {
+            if (! array_key_exists($warehouseCode, $linesByWarehouse)) {
+                $linesByWarehouse[$warehouseCode] = self::fifoLines($warehouseCode);
+            }
+            $currentLayers = self::fifoLayers($itemId, $warehouseCode, $linesByWarehouse[$warehouseCode]);
+        }
+        $rW = self::sumLayerQty($currentLayers);
+        $rOther = self::otherWarehousesRemaining($itemId, $warehouseCode, $linesByWarehouse);
+        $u = max(0, $qGlobal - ($rW + $rOther));
+
+        return min($rW + $u, max(0, $qGlobal));
+    }
+
     /** @return array{0: float, 1: ?string} */
     public static function validateSellPrice(object $item, ?float $requested): array
     {
@@ -106,11 +170,15 @@ class InventoryService
 
             return [$dbPrice, "[SECURITY] Price override: Client provided $shown, using database price ".Legacy::f2($dbPrice)." for '$name'"];
         }
-        if ($dbPrice > 0) {
-            $diff = abs($requested - $dbPrice) / $dbPrice * 100;
-            if ($diff <= 5) {
-                return [$requested, null];
-            }
+        if ($dbPrice <= 0) {
+            return [$requested,
+                "[AUDIT] Price set for '$name': "
+                .'Client requested '.Legacy::f2($requested).' (database price is 0.00). '
+                .'Using requested price.'];
+        }
+        $diff = abs($requested - $dbPrice) / $dbPrice * 100;
+        if ($diff <= 5) {
+            return [$requested, null];
         }
         if ($requested < $dbPrice * 0.95) {
             return [$dbPrice,
@@ -238,6 +306,7 @@ class InventoryService
     {
         $now = Legacy::now();
         $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
+            self::ensureWarehouseExists($data['warehouse_code']);
             $payload = [];
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
@@ -284,31 +353,38 @@ class InventoryService
     {
         $now = Legacy::now();
         $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
+            self::ensureWarehouseExists($data['warehouse_code']);
             $payload = [];
             $audit = [];
-            $lines = null; // voucher lines of this warehouse, read once for the whole voucher
-            $layers = []; // FIFO layers per item, shared by the lines of this voucher
+            $linesByWarehouse = []; // cached voucher lines per warehouse for this tx
+            $layers = []; // FIFO layers per item in target warehouse, shared by the lines of this voucher
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
-                $available = (int) ($item->quantity ?: 0);
+                $itemId = (int) $item->id;
+                $qGlobal = (int) ($item->quantity ?: 0);
+                if (! array_key_exists($data['warehouse_code'], $linesByWarehouse)) {
+                    $linesByWarehouse[$data['warehouse_code']] = self::fifoLines($data['warehouse_code']);
+                }
+                if (! array_key_exists($itemId, $layers)) {
+                    $layers[$itemId] = self::fifoLayers($itemId, $data['warehouse_code'], $linesByWarehouse[$data['warehouse_code']]);
+                }
+                $available = self::availableStockInWarehouse($itemId, $data['warehouse_code'], $qGlobal, $layers[$itemId], $linesByWarehouse);
                 if (! ($available >= $it['quantity'])) {
                     Http::fail(400, "Không đủ tồn kho cho hàng hoá {$item->name} (có $available, cần {$it['quantity']})");
                 }
-                DB::table('items')->where('id', $item->id)->update([
-                    'quantity' => $available - $it['quantity'], 'updated_at' => $now,
+                DB::table('items')->where('id', $itemId)->update([
+                    'quantity' => $qGlobal - $it['quantity'], 'updated_at' => $now,
                 ]);
                 [$price, $note] = self::validateSellPrice($item, $it['sell_price']);
                 if ($note) {
                     $audit[] = $note;
                 }
-                $lines ??= self::fifoLines($data['warehouse_code']);
-                $layers[$item->id] ??= self::fifoLayers((int) $item->id, $data['warehouse_code'], $lines);
-                [$fifo, $allocation] = self::fifoIssue($layers[$item->id], $it['quantity'], (float) ($item->price ?: 0));
+                [$fifo, $allocation] = self::fifoIssue($layers[$itemId], $it['quantity'], (float) ($item->price ?: 0));
                 $avg = $it['quantity'] > 0 ? $fifo / $it['quantity'] : 0;
                 // 'fifo' is stored only (Serializers::stockOut does not return it)
                 $payload[] = self::payload($item, $it['quantity'], $it['unit'], $price, $avg) + ['fifo' => $allocation];
                 DB::table('stock_transactions')->insert([
-                    'type' => 'out', 'item_id' => $item->id, 'quantity' => $it['quantity'], 'note' => $data['note'] ?: '',
+                    'type' => 'out', 'item_id' => $itemId, 'quantity' => $it['quantity'], 'note' => $data['note'] ?: '',
                     'timestamp' => $now, 'warehouse_code' => $data['warehouse_code'], 'voucher_id' => $recordId,
                     'actor_user_id' => $user['id'],
                 ]);

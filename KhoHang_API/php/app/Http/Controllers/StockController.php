@@ -18,7 +18,7 @@ class StockController
     private const COMMON = [
         'date' => 'str',
         'note' => ['str', 'default' => ''],
-        'tax_rate' => ['float', 'default' => 0.0],
+        'tax_rate' => ['float', 'default' => 0.0, 'ge' => 0, 'le' => 100],
         'payment_method' => ['str', 'default' => 'tiền_mặt'],
         'payment_bank_account' => ['str', 'default' => ''],
         'payment_bank_name' => ['str', 'default' => ''],
@@ -75,9 +75,9 @@ class StockController
     public function createStockIn(Request $r)
     {
         $user = Auth::user($r);
-        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'supplier' => 'str'] + self::COMMON + ['items' => ['list', 'item' => ['fields' => [
-            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => 'int', 'unit' => 'str',
-            'price' => ['float', 'default' => 0.0],
+        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'supplier' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'item' => ['fields' => [
+            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
+            'price' => ['float', 'default' => 0.0, 'ge' => 0],
         ]]]]);
         $rec = InventoryService::withIdRetry(function () use ($data, $user) {
             $id = InventoryService::nextId('stock_in_records', 'PN', $data['warehouse_code'], $data['date']);
@@ -151,9 +151,9 @@ class StockController
     public function createStockOut(Request $r)
     {
         $user = Auth::user($r);
-        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'recipient' => 'str', 'purpose' => 'str'] + self::COMMON + ['items' => ['list', 'item' => ['fields' => [
-            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => 'int', 'unit' => 'str',
-            'sell_price' => ['?float', 'default' => null],
+        [$data] = Validate::body($r, ['warehouse_code' => 'str', 'recipient' => 'str', 'purpose' => 'str'] + self::COMMON + ['items' => ['list', 'min_items' => 1, 'item' => ['fields' => [
+            'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
+            'sell_price' => ['?float', 'default' => null, 'ge' => 0],
         ]]]]);
         $rec = InventoryService::withIdRetry(function () use ($data, $user) {
             $id = InventoryService::nextId('stock_out_records', 'PX', $data['warehouse_code'], $data['date']);

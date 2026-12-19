@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\InventoryService;
 use App\Support\Auth;
 use App\Support\Http;
 use App\Support\Legacy;
+use App\Support\Realtime;
 use App\Support\Serializers as S;
 use App\Support\Validate;
 use Illuminate\Http\Request;
@@ -336,12 +338,18 @@ class CatalogController
     {
         $user = Auth::user($r);
         [$tx] = Validate::body($r, [
-            'type' => 'str', 'item_id' => 'int', 'quantity' => 'int',
+            'type' => 'str', 'item_id' => 'int', 'quantity' => ['int', 'ge' => 1],
             'note' => ['?str', 'default' => null], 'warehouse_code' => ['?str', 'default' => null],
             'voucher_id' => ['?str', 'default' => null], 'actor_user_id' => ['?str', 'default' => null],
         ]);
+        if ($tx['voucher_id'] !== null && $tx['voucher_id'] !== '') {
+            Http::fail(400, 'voucher_id cannot be set manually');
+        }
 
-        return DB::transaction(function () use ($tx, $user) {
+        $created = DB::transaction(function () use ($tx, $user) {
+            if ($tx['warehouse_code'] !== null && $tx['warehouse_code'] !== '') {
+                InventoryService::ensureWarehouseExists($tx['warehouse_code']);
+            }
             $item = DB::table('items')->find($tx['item_id']);
             if (! $item) {
                 Http::fail(404, 'Không tìm thấy hàng hoá');
@@ -350,7 +358,10 @@ class CatalogController
             if ($tx['type'] === 'in') {
                 $new = $current + $tx['quantity'];
             } elseif ($tx['type'] === 'out') {
-                if ($current < $tx['quantity']) {
+                $available = ($tx['warehouse_code'] !== null && $tx['warehouse_code'] !== '')
+                    ? InventoryService::availableStockInWarehouse((int) $item->id, $tx['warehouse_code'], $current)
+                    : $current;
+                if ($available < $tx['quantity']) {
                     Http::fail(400, 'Không đủ tồn kho để xuất');
                 }
                 $new = $current - $tx['quantity'];
@@ -361,12 +372,17 @@ class CatalogController
             DB::table('items')->where('id', $item->id)->update(['quantity' => $new, 'updated_at' => $now]);
             $id = DB::table('stock_transactions')->insertGetId([
                 'type' => $tx['type'], 'item_id' => $tx['item_id'], 'quantity' => $tx['quantity'], 'note' => $tx['note'],
-                'timestamp' => $now, 'warehouse_code' => $tx['warehouse_code'], 'voucher_id' => $tx['voucher_id'],
+                'timestamp' => $now, 'warehouse_code' => $tx['warehouse_code'], 'voucher_id' => null,
                 'actor_user_id' => $user['id'],
             ]);
 
-            return Http::json(S::transaction(DB::table('stock_transactions')->find($id)));
+            return DB::table('stock_transactions')->find($id);
         });
+        Realtime::broadcastSystemEvent('inventory:updated', [
+            'type' => 'stock_transaction', 'transaction_id' => (int) $created->id, 'item_id' => (int) $created->item_id,
+        ]);
+
+        return Http::json(S::transaction($created));
     }
 
     // ---------------- DASHBOARD ----------------
