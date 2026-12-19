@@ -24,6 +24,24 @@ class StockController
         'payment_bank_name' => ['str', 'default' => ''],
     ];
 
+    private static function applyDateRange($query, ?string $dateFrom, ?string $dateTo): void
+    {
+        if ($dateFrom !== null && $dateFrom !== '') {
+            $query->where('date', '>=', $dateFrom);
+        }
+        if ($dateTo !== null && $dateTo !== '') {
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
+                $dt = Legacy::fromIso($dateTo);
+                if ($dt) {
+                    $query->where('date', '<', $dt->modify('+1 day')->format('Y-m-d'));
+
+                    return;
+                }
+            }
+            $query->where('date', '<=', $dateTo);
+        }
+    }
+
     // ---------------- STOCK IN ----------------
 
     public function stockIn(Request $r)
@@ -36,9 +54,9 @@ class StockController
         ]);
         $query = DB::table('stock_in_records');
         if (! $q['include_cancelled']) {
-            $query->where('status', '!=', 'cancelled');
+            $query->where(fn ($w) => $w->whereNull('status')->orWhere('status', '!=', 'cancelled'));
         }
-        if ($q['q']) {
+        if ($q['q'] !== null && $q['q'] !== '') {
             $term = $q['q'];
             $query->where(function ($w) use ($term) {
                 Http::whereLike($w, 'id', $term);
@@ -47,16 +65,11 @@ class StockController
             });
         }
         foreach (['warehouse_code', 'supplier'] as $f) {
-            if ($q[$f]) {
+            if ($q[$f] !== null && $q[$f] !== '') {
                 $query->where($f, $q[$f]);
             }
         }
-        if ($q['date_from']) {
-            $query->where('date', '>=', $q['date_from']);
-        }
-        if ($q['date_to']) {
-            $query->where('date', '<=', $q['date_to']);
-        }
+        self::applyDateRange($query, $q['date_from'], $q['date_to']);
         $query->orderByDesc('created_at');
 
         return Http::json(Http::paginate($query, $q['page'], $q['page_size'], [S::class, 'stockIn']));
@@ -107,9 +120,9 @@ class StockController
         ]);
         $query = DB::table('stock_out_records');
         if (! $q['include_cancelled']) {
-            $query->where('status', '!=', 'cancelled');
+            $query->where(fn ($w) => $w->whereNull('status')->orWhere('status', '!=', 'cancelled'));
         }
-        if ($q['q']) {
+        if ($q['q'] !== null && $q['q'] !== '') {
             $term = $q['q'];
             $query->where(function ($w) use ($term) {
                 Http::whereLike($w, 'id', $term);
@@ -118,16 +131,11 @@ class StockController
             });
         }
         foreach (['warehouse_code', 'recipient', 'purpose'] as $f) {
-            if ($q[$f]) {
+            if ($q[$f] !== null && $q[$f] !== '') {
                 $query->where($f, $q[$f]);
             }
         }
-        if ($q['date_from']) {
-            $query->where('date', '>=', $q['date_from']);
-        }
-        if ($q['date_to']) {
-            $query->where('date', '<=', $q['date_to']);
-        }
+        self::applyDateRange($query, $q['date_from'], $q['date_to']);
         $query->orderByDesc('created_at');
 
         return Http::json(Http::paginate($query, $q['page'], $q['page_size'], [S::class, 'stockOut']));
@@ -492,7 +500,9 @@ class StockController
     {
         $data = [];
         foreach (['stock_in_records' => 'import', 'stock_out_records' => 'export'] as $table => $key) {
-            foreach (DB::table($table)->get() as $rec) {
+            foreach (DB::table($table)
+                ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+                ->get() as $rec) {
                 $dt = Legacy::fromIso((string) $rec->date);
                 if (! $dt) {
                     continue;
@@ -520,10 +530,10 @@ class StockController
             $qty = (int) ($i->quantity ?: 0);
             $min = (int) ($i->min_stock ?: 10);
             if ($qty < $min) {
-                $out[] = ['name' => $i->name, 'stock' => $qty, 'min' => $min, 'status' => $qty == 0 ? 'danger' : 'warning'];
+                $out[] = ['name' => $i->name, 'stock' => $qty, 'min' => $min, 'status' => $qty <= 0 ? 'danger' : 'warning'];
             }
         }
-        usort($out, fn ($a, $b) => [$a['status'] === 'danger', $a['stock']] <=> [$b['status'] === 'danger', $b['stock']]);
+        usort($out, fn ($a, $b) => [$a['status'] !== 'danger', $a['stock']] <=> [$b['status'] !== 'danger', $b['stock']]);
 
         return Http::json($out);
     }

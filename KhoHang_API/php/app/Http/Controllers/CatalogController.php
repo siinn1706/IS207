@@ -9,6 +9,7 @@ use App\Support\Legacy;
 use App\Support\Realtime;
 use App\Support\Serializers as S;
 use App\Support\Validate;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -16,6 +17,24 @@ use Illuminate\Support\Facades\DB;
 class CatalogController
 {
     private const SUPPLIER_FIELDS = ['name', 'tax_id', 'address', 'phone', 'email', 'bank_account', 'bank_name', 'notes'];
+
+    private static function isUniqueViolation(QueryException $e): bool
+    {
+        return str_contains(strtolower($e->getMessage()), 'unique constraint failed');
+    }
+
+    private static function parseExpiryDate(?string $raw): ?string
+    {
+        if ($raw === null || trim($raw) === '') {
+            return null;
+        }
+        $dt = Legacy::fromIso($raw);
+        if (! $dt) {
+            Http::fail(400, 'Ngày hết hạn không hợp lệ (định dạng YYYY-MM-DD)');
+        }
+
+        return Legacy::toDb($dt);
+    }
 
     // ---------------- SUPPLIERS ----------------
 
@@ -27,7 +46,7 @@ class CatalogController
             'page_size' => ['?int', 'default' => null, 'ge' => 1, 'le' => 200],
         ]);
         $query = DB::table('suppliers');
-        if ($q['q']) {
+        if ($q['q'] !== null && $q['q'] !== '') {
             $term = $q['q'];
             $query->where(function ($w) use ($term) {
                 Http::whereLike($w, 'name', $term);
@@ -48,11 +67,21 @@ class CatalogController
             $spec[$f] = ['str', 'default' => ''];
         }
         [$data] = Validate::body($r, $spec);
+        if (trim($data['name']) === '') {
+            Http::fail(400, 'Tên nhà cung cấp không được để trống');
+        }
         if (DB::table('suppliers')->where('name', $data['name'])->exists()) {
             Http::fail(400, 'Nhà cung cấp đã tồn tại');
         }
         $now = Legacy::now();
-        $id = DB::table('suppliers')->insertGetId($data + ['outstanding_debt' => 0.0, 'created_at' => $now, 'updated_at' => $now]);
+        try {
+            $id = DB::table('suppliers')->insertGetId($data + ['outstanding_debt' => 0.0, 'created_at' => $now, 'updated_at' => $now]);
+        } catch (QueryException $e) {
+            if (self::isUniqueViolation($e)) {
+                Http::fail(400, 'Nhà cung cấp đã tồn tại');
+            }
+            throw $e;
+        }
 
         return Http::json(S::supplier(DB::table('suppliers')->find($id)));
     }
@@ -63,17 +92,39 @@ class CatalogController
         $spec = array_fill_keys(self::SUPPLIER_FIELDS, ['?str', 'default' => null]);
         [$data, $set] = Validate::body($r, $spec);
         $id = Http::pathInt($supplierId, 'supplier_id');
-        $row = DB::table('suppliers')->find($id);
-        if (! $row) {
-            Http::fail(404, 'Không tìm thấy nhà cung cấp');
-        }
         $update = array_intersect_key($data, $set);
-        if ($update) {
-            $update['updated_at'] = Legacy::now();
-            DB::table('suppliers')->where('id', $id)->update($update);
+        if (array_key_exists('name', $update) && ($update['name'] === null || trim($update['name']) === '')) {
+            Http::fail(400, 'Tên nhà cung cấp không được để trống');
+        }
+        try {
+            $updated = DB::transaction(function () use ($id, $update) {
+                $row = DB::table('suppliers')->find($id);
+                if (! $row) {
+                    Http::fail(404, 'Không tìm thấy nhà cung cấp');
+                }
+                if (array_key_exists('name', $update) && $update['name'] !== $row->name) {
+                    if (DB::table('suppliers')->where('name', $update['name'])->where('id', '!=', $id)->exists()) {
+                        Http::fail(400, 'Nhà cung cấp đã tồn tại');
+                    }
+                }
+                if ($update) {
+                    $update['updated_at'] = Legacy::now();
+                    DB::table('suppliers')->where('id', $id)->update($update);
+                    if (array_key_exists('name', $update) && $update['name'] !== $row->name) {
+                        DB::table('stock_in_records')->where('supplier', $row->name)->update(['supplier' => $update['name']]);
+                    }
+                }
+
+                return DB::table('suppliers')->find($id);
+            });
+        } catch (QueryException $e) {
+            if (self::isUniqueViolation($e)) {
+                Http::fail(400, 'Nhà cung cấp đã tồn tại');
+            }
+            throw $e;
         }
 
-        return Http::json(S::supplier(DB::table('suppliers')->find($id)));
+        return Http::json(S::supplier($updated));
     }
 
     public function deleteSupplier(Request $r, string $supplierId)
@@ -99,7 +150,12 @@ class CatalogController
         if (! $supplier) {
             Http::fail(404, 'Không tìm thấy nhà cung cấp');
         }
-        $records = DB::table('stock_in_records')->where('supplier', $supplier->name)->get()->map([S::class, 'stockIn'])->all();
+        $records = DB::table('stock_in_records')
+            ->where('supplier', $supplier->name)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->get()
+            ->map([S::class, 'stockIn'])
+            ->all();
 
         return Http::json([
             'stock_in' => $records,
@@ -123,14 +179,14 @@ class CatalogController
             'sort' => ['?str', 'default' => null],
         ]);
         $query = DB::table('items');
-        if ($q['q']) {
+        if ($q['q'] !== null && $q['q'] !== '') {
             $term = $q['q'];
             $query->where(function ($w) use ($term) {
                 Http::whereLike($w, 'name', $term);
                 Http::orWhereLike($w, 'sku', $term);
             });
         }
-        if ($q['category']) {
+        if ($q['category'] !== null && $q['category'] !== '') {
             $query->where('category', $q['category']);
         }
         if ($q['supplier_id'] !== null) {
@@ -154,16 +210,45 @@ class CatalogController
     {
         Auth::user($r);
         [$data] = Validate::body($r, [
-            'name' => 'str', 'sku' => 'str', 'unit' => 'str', 'price' => 'float', 'category' => 'str',
-            'supplier_id' => ['?int', 'default' => null], 'min_stock' => ['int', 'default' => 10],
+            'name' => 'str',
+            'sku' => 'str',
+            'unit' => 'str',
+            'price' => ['float', 'ge' => 0],
+            'category' => 'str',
+            'supplier_id' => ['?int', 'default' => null],
+            'min_stock' => ['int', 'default' => 10, 'ge' => 0],
+            'description' => ['?str', 'default' => ''],
+            'expiry_date' => ['?str', 'default' => null],
         ]);
+        if ($data['supplier_id'] !== null && ! DB::table('suppliers')->where('id', $data['supplier_id'])->exists()) {
+            Http::fail(400, 'Không tìm thấy nhà cung cấp');
+        }
+        $expiryDb = self::parseExpiryDate($data['expiry_date']);
         if (DB::table('items')->where('sku', $data['sku'])->exists()) {
             Http::fail(400, 'SKU đã tồn tại');
         }
         $now = Legacy::now();
-        $id = DB::table('items')->insertGetId($data + [
-            'quantity' => 0, 'description' => '', 'created_at' => $now, 'updated_at' => $now,
-        ]);
+        try {
+            $id = DB::table('items')->insertGetId([
+                'name' => $data['name'],
+                'sku' => $data['sku'],
+                'unit' => $data['unit'],
+                'price' => $data['price'],
+                'category' => $data['category'],
+                'supplier_id' => $data['supplier_id'],
+                'min_stock' => $data['min_stock'],
+                'quantity' => 0,
+                'description' => $data['description'] ?? '',
+                'expiry_date' => $expiryDb,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        } catch (QueryException $e) {
+            if (self::isUniqueViolation($e)) {
+                Http::fail(400, 'SKU đã tồn tại');
+            }
+            throw $e;
+        }
 
         return Http::json(S::item(DB::table('items')->find($id)));
     }
@@ -172,23 +257,48 @@ class CatalogController
     {
         Auth::user($r);
         [$data, $set] = Validate::body($r, [
-            'name' => ['?str', 'default' => null], 'sku' => ['?str', 'default' => null],
-            'quantity' => ['?int', 'default' => null], 'unit' => ['?str', 'default' => null],
-            'price' => ['?float', 'default' => null], 'category' => ['?str', 'default' => null],
+            'name' => ['?str', 'default' => null],
+            'sku' => ['?str', 'default' => null],
+            'quantity' => ['?int', 'default' => null, 'ge' => 0],
+            'unit' => ['?str', 'default' => null],
+            'price' => ['?float', 'default' => null, 'ge' => 0],
+            'category' => ['?str', 'default' => null],
             'supplier_id' => ['?int', 'default' => null],
+            'min_stock' => ['?int', 'default' => null, 'ge' => 0],
+            'description' => ['?str', 'default' => null],
+            'expiry_date' => ['?str', 'default' => null],
         ]);
         $id = Http::pathInt($itemId, 'item_id');
+        $update = array_intersect_key($data, $set);
+        foreach (['name', 'sku', 'unit', 'price', 'category'] as $notNullCol) {
+            if (array_key_exists($notNullCol, $update) && $update[$notNullCol] === null) {
+                Http::fail(400, "Trường '$notNullCol' không được để trống");
+            }
+        }
+        if (array_key_exists('supplier_id', $update) && $update['supplier_id'] !== null
+            && ! DB::table('suppliers')->where('id', $update['supplier_id'])->exists()) {
+            Http::fail(400, 'Không tìm thấy nhà cung cấp');
+        }
+        if (array_key_exists('expiry_date', $update)) {
+            $update['expiry_date'] = self::parseExpiryDate($update['expiry_date']);
+        }
         $item = DB::table('items')->find($id);
         if (! $item) {
             Http::fail(404, 'Không tìm thấy hàng hoá');
         }
-        $update = array_intersect_key($data, $set);
         if (array_key_exists('sku', $update) && $update['sku'] !== $item->sku
             && DB::table('items')->where('sku', $update['sku'])->exists()) {
             Http::fail(400, 'SKU đã tồn tại');
         }
         $update['updated_at'] = Legacy::now();
-        DB::table('items')->where('id', $id)->update($update);
+        try {
+            DB::table('items')->where('id', $id)->update($update);
+        } catch (QueryException $e) {
+            if (self::isUniqueViolation($e)) {
+                Http::fail(400, 'SKU đã tồn tại');
+            }
+            throw $e;
+        }
 
         return Http::json(S::item(DB::table('items')->find($id)));
     }
@@ -197,15 +307,17 @@ class CatalogController
     {
         Auth::passkey($r);
         $id = Http::pathInt($itemId, 'item_id');
-        if (! DB::table('items')->where('id', $id)->exists()) {
-            Http::fail(404, 'Không tìm thấy hàng hoá');
-        }
-        // FastAPI tried to NULL stock_transactions.item_id (NOT NULL) and crashed with 500,
-        // leaving the item in place. Same outcome, explicit status and message.
-        if (DB::table('stock_transactions')->where('item_id', $id)->exists()) {
-            Http::fail(409, 'Không thể xóa hàng hoá đã có giao dịch kho');
-        }
-        DB::table('items')->where('id', $id)->delete();
+        DB::transaction(function () use ($id) {
+            if (! DB::table('items')->where('id', $id)->exists()) {
+                Http::fail(404, 'Không tìm thấy hàng hoá');
+            }
+            // FastAPI tried to NULL stock_transactions.item_id (NOT NULL) and crashed with 500,
+            // leaving the item in place. Same outcome, explicit status and message.
+            if (DB::table('stock_transactions')->where('item_id', $id)->exists()) {
+                Http::fail(409, 'Không thể xóa hàng hoá đã có giao dịch kho');
+            }
+            DB::table('items')->where('id', $id)->delete();
+        });
 
         return Http::noContent();
     }
@@ -254,13 +366,15 @@ class CatalogController
     public function itemsMonthlyTrend()
     {
         $months = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12'];
-        $since = Legacy::toDb(Legacy::nowDt()->modify('-365 days'));
+        $since = Legacy::nowDt()->modify('-365 days');
         $data = array_fill_keys($months, 0);
-        $txs = DB::table('stock_transactions')->where('timestamp', '>=', $since)->where('type', 'in')->get();
-        foreach ($txs as $tx) {
-            $dt = Legacy::parse($tx->timestamp);
-            if ($dt) {
-                $data[$months[(int) $dt->format('n') - 1]] += (int) $tx->quantity;
+        $records = DB::table('stock_in_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->get(['date', 'created_at', 'total_quantity']);
+        foreach ($records as $rec) {
+            $dt = Legacy::fromIso((string) $rec->date) ?? Legacy::parse($rec->created_at);
+            if ($dt && $dt >= $since) {
+                $data[$months[(int) $dt->format('n') - 1]] += (int) ($rec->total_quantity ?: 0);
             }
         }
 
@@ -308,16 +422,20 @@ class CatalogController
             Http::orWhereLike($w, 'phone', $term);
             Http::orWhereLike($w, 'tax_id', $term);
         })->orderByDesc('updated_at')->limit($limit)->get();
-        $in = DB::table('stock_in_records')->where(function ($w) use ($term) {
-            Http::whereLike($w, 'id', $term);
-            Http::orWhereLike($w, 'supplier', $term);
-            Http::orWhereLike($w, 'note', $term);
-        })->orderByDesc('created_at')->limit($limit)->get();
-        $out = DB::table('stock_out_records')->where(function ($w) use ($term) {
-            Http::whereLike($w, 'id', $term);
-            Http::orWhereLike($w, 'recipient', $term);
-            Http::orWhereLike($w, 'note', $term);
-        })->orderByDesc('created_at')->limit($limit)->get();
+        $in = DB::table('stock_in_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->where(function ($w) use ($term) {
+                Http::whereLike($w, 'id', $term);
+                Http::orWhereLike($w, 'supplier', $term);
+                Http::orWhereLike($w, 'note', $term);
+            })->orderByDesc('created_at')->limit($limit)->get();
+        $out = DB::table('stock_out_records')
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->where(function ($w) use ($term) {
+                Http::whereLike($w, 'id', $term);
+                Http::orWhereLike($w, 'recipient', $term);
+                Http::orWhereLike($w, 'note', $term);
+            })->orderByDesc('created_at')->limit($limit)->get();
 
         return Http::json([
             'items' => $items->map(fn ($i) => ['id' => (int) $i->id, 'sku' => $i->sku, 'name' => $i->name, 'unit' => $i->unit, 'quantity' => (int) ($i->quantity ?: 0)])->all(),
