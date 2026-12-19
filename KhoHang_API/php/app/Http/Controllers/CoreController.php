@@ -14,6 +14,7 @@ use App\Support\ValidationFailed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\HeaderUtils;
 use Symfony\Component\Mime\MimeTypes;
@@ -249,9 +250,20 @@ class CoreController
 
     // ---------------- /ai ----------------
 
-    private function aiReply(Request $r): string
+    /** @return array{0: string, 1: string} */
+    private function aiReply(Request $r): array
     {
-        [$d] = Validate::body($r, ['prompt' => 'str', 'system_instruction' => ['?str', 'default' => null]]);
+        $rateKey = 'ai:'.($r->ip() ?: 'unknown');
+        if (RateLimiter::tooManyAttempts($rateKey, 10)) {
+            $retry = max(1, RateLimiter::availableIn($rateKey));
+            Http::fail(429, 'Quá nhiều yêu cầu AI, vui lòng thử lại sau', ['Retry-After' => (string) $retry]);
+        }
+        RateLimiter::hit($rateKey, 60);
+
+        [$d] = Validate::body($r, [
+            'prompt' => ['str', 'min' => 1, 'max' => 8000],
+            'system_instruction' => ['?str', 'default' => null, 'max' => 2000],
+        ]);
         if (! GeminiClient::configured()) {
             Http::fail(501, 'Gemini API chưa được cấu hình');
         }
@@ -267,12 +279,16 @@ class CoreController
 
     public function aiChat(Request $r)
     {
-        return Http::json(['reply' => $this->aiReply($r), 'model' => config('khohang.gemini_model')]);
+        [$reply, $model] = $this->aiReply($r);
+
+        return Http::json(['reply' => $reply, 'model' => $model]);
     }
 
     public function aiChatMarkdown(Request $r)
     {
-        return response($this->aiReply($r), 200, ['Content-Type' => 'text/markdown; charset=utf-8']);
+        [$reply] = $this->aiReply($r);
+
+        return response($reply, 200, ['Content-Type' => 'text/markdown; charset=utf-8']);
     }
 
     // ---------------- /export ----------------

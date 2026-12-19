@@ -19,14 +19,15 @@ class GeminiClient
 
     private static function generateWith(string $model, string $prompt, ?string $instruction): string
     {
-        $res = Http::timeout(120)
+        $res = Http::connectTimeout(5)
+            ->timeout(30)
             ->withHeaders(['x-goog-api-key' => config('khohang.gemini_api_key')])
             ->post("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent", [
                 'systemInstruction' => ['parts' => [['text' => $instruction ?: self::DEFAULT_INSTRUCTION]]],
                 'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
             ]);
         if (! $res->successful()) {
-            throw new \RuntimeException($res->status().' '.substr($res->body(), 0, 1000));
+            throw new \RuntimeException($res->status().' '.substr($res->body(), 0, 1000), $res->status());
         }
         $parts = $res->json('candidates.0.content.parts') ?? [];
         $text = trim(implode('', array_map(fn ($p) => $p['text'] ?? '', $parts)));
@@ -47,7 +48,10 @@ class GeminiClient
     private static function isQuota(\Throwable $e): array
     {
         $s = $e->getMessage();
-        foreach (['/quota.*exceeded/i', '/429/', '/rate.*limit/i', '/free.*tier/i', '/RESOURCE_EXHAUSTED/'] as $p) {
+        if ((int) $e->getCode() === 429) {
+            return [true, self::retryDelay($s) ?? 60.0];
+        }
+        foreach (['/quota.*exceeded/i', '/rate.*limit/i', '/free.*tier/i', '/RESOURCE_EXHAUSTED/'] as $p) {
             if (preg_match($p, $s)) {
                 return [true, self::retryDelay($s) ?? (str_contains($s, 'RESOURCE_EXHAUSTED') ? 60.0 : null)];
             }
@@ -58,22 +62,23 @@ class GeminiClient
 
     private static function isNotFound(\Throwable $e): bool
     {
-        return (bool) preg_match('/404|not found|is not found|not supported/i', $e->getMessage());
+        return (int) $e->getCode() === 404;
     }
 
-    public static function generateReply(string $prompt, ?string $instruction = null, int $maxRetries = 2): string
+    /** @return array{0: string, 1: string} [replyText, usedModel] */
+    public static function generateReply(string $prompt, ?string $instruction = null, int $maxRetries = 1): array
     {
         if (! self::configured()) {
             throw new \RuntimeException('Gemini client not configured. Set GEMINI_API_KEY.');
         }
-        $model = config('khohang.gemini_model');
-        $fallback = config('khohang.gemini_fallback_model');
+        $model = (string) config('khohang.gemini_model');
+        $fallback = (string) config('khohang.gemini_fallback_model');
         $last = null;
         $tryFallback = false;
         $delay = null;
         for ($attempt = 0; $attempt <= $maxRetries; $attempt++) {
             try {
-                return self::generateWith($model, $prompt, $instruction);
+                return [self::generateWith($model, $prompt, $instruction), $model];
             } catch (\Throwable $e) {
                 $last = $e;
                 [$quota, $delay] = self::isQuota($e);
@@ -82,17 +87,16 @@ class GeminiClient
                 }
                 if ($quota) {
                     $tryFallback = true;
-                    sleep(1);
                     break;
                 }
                 if ($attempt < $maxRetries) {
-                    sleep(($attempt + 1) * 2);
+                    sleep(1);
                 }
             }
         }
         if ($tryFallback) {
             try {
-                return self::generateWith($fallback, $prompt, $instruction);
+                return [self::generateWith($fallback, $prompt, $instruction), $fallback];
             } catch (\Throwable $e) {
                 [$quota2, $delay2] = self::isQuota($e);
                 if (self::isNotFound($e)) {
