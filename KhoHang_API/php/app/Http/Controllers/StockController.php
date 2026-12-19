@@ -39,8 +39,12 @@ class StockController
             $query->where('status', '!=', 'cancelled');
         }
         if ($q['q']) {
-            $p = Http::likeEscape($q['q']);
-            $query->where(fn ($w) => $w->where('id', 'like', $p)->orWhere('note', 'like', $p)->orWhere('supplier', 'like', $p));
+            $term = $q['q'];
+            $query->where(function ($w) use ($term) {
+                Http::whereLike($w, 'id', $term);
+                Http::orWhereLike($w, 'note', $term);
+                Http::orWhereLike($w, 'supplier', $term);
+            });
         }
         foreach (['warehouse_code', 'supplier'] as $f) {
             if ($q[$f]) {
@@ -111,8 +115,12 @@ class StockController
             $query->where('status', '!=', 'cancelled');
         }
         if ($q['q']) {
-            $p = Http::likeEscape($q['q']);
-            $query->where(fn ($w) => $w->where('id', 'like', $p)->orWhere('note', 'like', $p)->orWhere('recipient', 'like', $p));
+            $term = $q['q'];
+            $query->where(function ($w) use ($term) {
+                Http::whereLike($w, 'id', $term);
+                Http::orWhereLike($w, 'note', $term);
+                Http::orWhereLike($w, 'recipient', $term);
+            });
         }
         foreach (['warehouse_code', 'recipient', 'purpose'] as $f) {
             if ($q[$f]) {

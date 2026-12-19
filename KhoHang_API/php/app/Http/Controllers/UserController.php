@@ -27,9 +27,13 @@ class UserController
         if (! $q['search']) {
             return Http::json(['users' => []]);
         }
-        $p = '%'.mb_strtolower($q['search']).'%';
+        $term = mb_strtolower($q['search']);
         $users = DB::table('users')
-            ->where(fn ($w) => $w->where('email', 'like', $p)->orWhere('display_name', 'like', $p)->orWhere('username', 'like', $p))
+            ->where(function ($w) use ($term) {
+                Http::whereLike($w, 'email', $term);
+                Http::orWhereLike($w, 'display_name', $term);
+                Http::orWhereLike($w, 'username', $term);
+            })
             ->limit($q['limit'])->get();
 
         return Http::json(['users' => $users->map(fn ($u) => [

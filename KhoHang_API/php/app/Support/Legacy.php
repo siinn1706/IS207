@@ -112,7 +112,7 @@ class Legacy
     /** Encode for a SQLAlchemy JSON column (None is stored as JSON 'null'). */
     public static function toJson(mixed $value): string
     {
-        return json_encode($value, JSON_PRESERVE_ZERO_FRACTION);
+        return json_encode($value, JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
     }
 
     public static function uuid4(): string
@@ -144,7 +144,7 @@ class Legacy
     /** Python str() of a float, e.g. 100.0, 0.5 */
     public static function pyFloat(float $v): string
     {
-        $s = json_encode($v, JSON_PRESERVE_ZERO_FRACTION);
+        $s = json_encode($v, JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
 
         return $s;
     }

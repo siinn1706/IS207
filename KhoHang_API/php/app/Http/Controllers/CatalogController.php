@@ -26,8 +26,12 @@ class CatalogController
         ]);
         $query = DB::table('suppliers');
         if ($q['q']) {
-            $p = Http::likeEscape($q['q']);
-            $query->where(fn ($w) => $w->where('name', 'like', $p)->orWhere('phone', 'like', $p)->orWhere('tax_id', 'like', $p));
+            $term = $q['q'];
+            $query->where(function ($w) use ($term) {
+                Http::whereLike($w, 'name', $term);
+                Http::orWhereLike($w, 'phone', $term);
+                Http::orWhereLike($w, 'tax_id', $term);
+            });
         }
         $query->orderByDesc('updated_at');
 
@@ -118,8 +122,11 @@ class CatalogController
         ]);
         $query = DB::table('items');
         if ($q['q']) {
-            $p = Http::likeEscape($q['q']);
-            $query->where(fn ($w) => $w->where('name', 'like', $p)->orWhere('sku', 'like', $p));
+            $term = $q['q'];
+            $query->where(function ($w) use ($term) {
+                Http::whereLike($w, 'name', $term);
+                Http::orWhereLike($w, 'sku', $term);
+            });
         }
         if ($q['category']) {
             $query->where('category', $q['category']);
@@ -287,17 +294,28 @@ class CatalogController
             'q' => ['str', 'min' => 1],
             'limit' => ['int', 'default' => 5, 'ge' => 1, 'le' => 50],
         ]);
-        $p = Http::likeEscape($q['q']);
+        $term = $q['q'];
         $limit = $q['limit'];
 
-        $items = DB::table('items')->where(fn ($w) => $w->where('name', 'like', $p)->orWhere('sku', 'like', $p))
-            ->orderByDesc('updated_at')->limit($limit)->get();
-        $suppliers = DB::table('suppliers')->where(fn ($w) => $w->where('name', 'like', $p)->orWhere('phone', 'like', $p)->orWhere('tax_id', 'like', $p))
-            ->orderByDesc('updated_at')->limit($limit)->get();
-        $in = DB::table('stock_in_records')->where(fn ($w) => $w->where('id', 'like', $p)->orWhere('supplier', 'like', $p)->orWhere('note', 'like', $p))
-            ->orderByDesc('created_at')->limit($limit)->get();
-        $out = DB::table('stock_out_records')->where(fn ($w) => $w->where('id', 'like', $p)->orWhere('recipient', 'like', $p)->orWhere('note', 'like', $p))
-            ->orderByDesc('created_at')->limit($limit)->get();
+        $items = DB::table('items')->where(function ($w) use ($term) {
+            Http::whereLike($w, 'name', $term);
+            Http::orWhereLike($w, 'sku', $term);
+        })->orderByDesc('updated_at')->limit($limit)->get();
+        $suppliers = DB::table('suppliers')->where(function ($w) use ($term) {
+            Http::whereLike($w, 'name', $term);
+            Http::orWhereLike($w, 'phone', $term);
+            Http::orWhereLike($w, 'tax_id', $term);
+        })->orderByDesc('updated_at')->limit($limit)->get();
+        $in = DB::table('stock_in_records')->where(function ($w) use ($term) {
+            Http::whereLike($w, 'id', $term);
+            Http::orWhereLike($w, 'supplier', $term);
+            Http::orWhereLike($w, 'note', $term);
+        })->orderByDesc('created_at')->limit($limit)->get();
+        $out = DB::table('stock_out_records')->where(function ($w) use ($term) {
+            Http::whereLike($w, 'id', $term);
+            Http::orWhereLike($w, 'recipient', $term);
+            Http::orWhereLike($w, 'note', $term);
+        })->orderByDesc('created_at')->limit($limit)->get();
 
         return Http::json([
             'items' => $items->map(fn ($i) => ['id' => (int) $i->id, 'sku' => $i->sku, 'name' => $i->name, 'unit' => $i->unit, 'quantity' => (int) ($i->quantity ?: 0)])->all(),
