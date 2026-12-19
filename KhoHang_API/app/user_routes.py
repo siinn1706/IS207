@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from .database import get_db, UserModel, get_datadir
 from .auth_middleware import get_current_user
 from .rbac import ROLES, has_permission, require_min_role
-from .security import verify_password
+from .security import verify_password, rate_limiter
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -120,6 +120,14 @@ def search_users(
     Search users by email or display_name
     GET /users?search=query&limit=10
     """
+    allowed, retry_after = rate_limiter.check_and_hit(f"users-search:{current_user['id']}", 30, 60)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Quá nhiều yêu cầu tìm kiếm người dùng, vui lòng thử lại sau",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     if all:
         if not has_permission(current_user.get("role", ""), "admin"):
             raise HTTPException(status_code=403, detail="Chỉ admin mới được xem toàn bộ danh sách người dùng")
@@ -172,11 +180,21 @@ def update_user_role(
     """Update a verified user's role (admin + X-Passkey required)."""
     if not header_passkey:
         raise HTTPException(status_code=400, detail="Thiếu passkey (X-Passkey)")
+    passkey_rate_key = f"passkey:{current_user['id']}"
+    limited, retry_after = rate_limiter.is_limited(passkey_rate_key, 5, 300)
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Nhập sai passkey quá nhiều lần. Vui lòng thử lại sau {retry_after} giây",
+            headers={"Retry-After": str(retry_after)},
+        )
     actor = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
     if not actor or not actor.passkey_hash:
         raise HTTPException(status_code=403, detail="User chưa thiết lập passkey")
     if len(header_passkey.encode("utf-8")) > 72 or not verify_password(header_passkey, actor.passkey_hash):
+        rate_limiter.hit(passkey_rate_key, 300)
         raise HTTPException(status_code=403, detail="Passkey không hợp lệ")
+    rate_limiter.reset(passkey_rate_key)
 
     new_role = data.role.strip().lower()
     if new_role not in ("staff", "manager", "admin"):

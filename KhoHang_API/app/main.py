@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from . import schemas
-from .config import GEMINI_API_KEY  # Removed FIREBASE imports
+from .config import GEMINI_API_KEY, CORS_ALLOWED_ORIGINS
 from .enums import TransactionType, RecordStatus
 from .gemini_client import generate_reply, is_configured as gemini_ready, MODEL_NAME, QuotaExceededError
 from .export_service import VoucherExportRequest, export_to_excel, export_to_pdf
@@ -40,7 +40,7 @@ from .inventory_service import (
     cancel_stock_out_record,
 )
 from .search_service import paginate_query, global_search
-from .security import verify_password
+from .security import verify_password, rate_limiter
 from .auth_middleware import get_current_user, get_current_user_optional, security as bearer_security
 from .rbac import has_permission, require_min_role
 
@@ -61,13 +61,24 @@ def _verify_user_passkey(
     if not header_passkey:
         raise HTTPException(status_code=400, detail="Thiếu passkey (X-Passkey)")
 
+    rate_key = f"passkey:{current_user['id']}"
+    limited, retry_after = rate_limiter.is_limited(rate_key, 5, 300)
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Nhập sai passkey quá nhiều lần. Vui lòng thử lại sau {retry_after} giây",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
     if not user or not user.passkey_hash:
         raise HTTPException(status_code=403, detail="User chưa thiết lập passkey")
 
     if len(header_passkey.encode("utf-8")) > 72 or not verify_password(header_passkey, user.passkey_hash):
+        rate_limiter.hit(rate_key, 300)
         raise HTTPException(status_code=403, detail="Passkey không hợp lệ")
 
+    rate_limiter.reset(rate_key)
     return current_user
 
 
@@ -302,8 +313,8 @@ def serve_upload_file(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -404,12 +415,12 @@ def get_suppliers(
 ):
     query = db.query(SupplierModel)
     if q:
-        pattern = f"%{q}%"
+        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                SupplierModel.name.ilike(pattern),
-                SupplierModel.phone.ilike(pattern),
-                SupplierModel.tax_id.ilike(pattern),
+                SupplierModel.name.ilike(pattern, escape="\\"),
+                SupplierModel.phone.ilike(pattern, escape="\\"),
+                SupplierModel.tax_id.ilike(pattern, escape="\\"),
             )
         )
 
@@ -529,8 +540,13 @@ def get_items(
 ):
     query = db.query(ItemModel)
     if q:
-        pattern = f"%{q}%"
-        query = query.filter(or_(ItemModel.name.ilike(pattern), ItemModel.sku.ilike(pattern)))
+        pattern = _like_escape(q)
+        query = query.filter(
+            or_(
+                ItemModel.name.ilike(pattern, escape="\\"),
+                ItemModel.sku.ilike(pattern, escape="\\"),
+            )
+        )
     if category:
         query = query.filter(ItemModel.category == category)
     if supplier_id is not None:
@@ -1000,12 +1016,12 @@ def get_stock_in_records(
     if not include_cancelled:
         query = query.filter(StockInRecordModel.status != RecordStatus.CANCELLED.value)
     if q:
-        pattern = f"%{q}%"
+        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                StockInRecordModel.id.ilike(pattern),
-                StockInRecordModel.note.ilike(pattern),
-                StockInRecordModel.supplier.ilike(pattern),
+                StockInRecordModel.id.ilike(pattern, escape="\\"),
+                StockInRecordModel.note.ilike(pattern, escape="\\"),
+                StockInRecordModel.supplier.ilike(pattern, escape="\\"),
             )
         )
     if warehouse_code:
@@ -1132,12 +1148,12 @@ def get_stock_out_records(
     if not include_cancelled:
         query = query.filter(StockOutRecordModel.status != RecordStatus.CANCELLED.value)
     if q:
-        pattern = f"%{q}%"
+        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                StockOutRecordModel.id.ilike(pattern),
-                StockOutRecordModel.note.ilike(pattern),
-                StockOutRecordModel.recipient.ilike(pattern),
+                StockOutRecordModel.id.ilike(pattern, escape="\\"),
+                StockOutRecordModel.note.ilike(pattern, escape="\\"),
+                StockOutRecordModel.recipient.ilike(pattern, escape="\\"),
             )
         )
     if warehouse_code:

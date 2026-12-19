@@ -20,12 +20,22 @@ def paginate_query(query: Any, page: Optional[int], page_size: Optional[int], ma
     return list(items), int(total), int(page), int(page_size), True
 
 
+def _escape_like(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[str, object]]]:
-    pattern = f"%{q}%"
+    pattern = _escape_like(q)
 
     items = (
         db.query(ItemModel)
-        .filter(or_(ItemModel.name.ilike(pattern), ItemModel.sku.ilike(pattern)))
+        .filter(
+            or_(
+                ItemModel.name.ilike(pattern, escape="\\"),
+                ItemModel.sku.ilike(pattern, escape="\\"),
+            )
+        )
         .order_by(ItemModel.updated_at.desc())
         .limit(limit)
         .all()
@@ -34,9 +44,9 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
         db.query(SupplierModel)
         .filter(
             or_(
-                SupplierModel.name.ilike(pattern),
-                SupplierModel.phone.ilike(pattern),
-                SupplierModel.tax_id.ilike(pattern),
+                SupplierModel.name.ilike(pattern, escape="\\"),
+                SupplierModel.phone.ilike(pattern, escape="\\"),
+                SupplierModel.tax_id.ilike(pattern, escape="\\"),
             )
         )
         .order_by(SupplierModel.updated_at.desc())
@@ -46,11 +56,12 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
     stock_in = (
         db.query(StockInRecordModel)
         .filter(
+            or_(StockInRecordModel.status.is_(None), StockInRecordModel.status != "cancelled"),
             or_(
-                StockInRecordModel.id.ilike(pattern),
-                StockInRecordModel.supplier.ilike(pattern),
-                StockInRecordModel.note.ilike(pattern),
-            )
+                StockInRecordModel.id.ilike(pattern, escape="\\"),
+                StockInRecordModel.supplier.ilike(pattern, escape="\\"),
+                StockInRecordModel.note.ilike(pattern, escape="\\"),
+            ),
         )
         .order_by(StockInRecordModel.created_at.desc())
         .limit(limit)
@@ -59,11 +70,12 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
     stock_out = (
         db.query(StockOutRecordModel)
         .filter(
+            or_(StockOutRecordModel.status.is_(None), StockOutRecordModel.status != "cancelled"),
             or_(
-                StockOutRecordModel.id.ilike(pattern),
-                StockOutRecordModel.recipient.ilike(pattern),
-                StockOutRecordModel.note.ilike(pattern),
-            )
+                StockOutRecordModel.id.ilike(pattern, escape="\\"),
+                StockOutRecordModel.recipient.ilike(pattern, escape="\\"),
+                StockOutRecordModel.note.ilike(pattern, escape="\\"),
+            ),
         )
         .order_by(StockOutRecordModel.created_at.desc())
         .limit(limit)
