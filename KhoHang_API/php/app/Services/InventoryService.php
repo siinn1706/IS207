@@ -18,21 +18,38 @@ class InventoryService
 
     public static function nextId(string $table, string $kind, string $warehouseCode, string $date): string
     {
+        if (! in_array($table, ['stock_in_records', 'stock_out_records'], true)) {
+            throw new \InvalidArgumentException("Unsupported voucher table: $table");
+        }
         $dt = Legacy::fromIso($date) ?? new \DateTimeImmutable('now');
         $prefix = "{$warehouseCode}_{$kind}_".$dt->format('my').'_';
-        $max = DB::table($table)->where('id', 'like', $prefix.'%')->orderByDesc('id')->value('id');
-        $next = 1;
-        if ($max !== null) {
-            $rest = str_replace($prefix, '', $max);
-            if (preg_match('/^\s*[+-]?\d+\s*$/', $rest)) {
-                $next = (int) trim($rest) + 1;
-            }
-        }
+        $prefixLen = mb_strlen($prefix, 'UTF-8');
+        $upper = substr($prefix, 0, -1).chr(ord(substr($prefix, -1)) + 1);
+        $startPos = $prefixLen + 1;
+
+        $row = DB::selectOne(
+            "SELECT MAX(CAST(substr(id, ?) AS INTEGER)) AS max_seq
+             FROM $table
+             WHERE id >= ? AND id < ? AND length(id) > ? AND substr(id, ?) NOT GLOB '*[^0-9]*'",
+            [$startPos, $prefix, $upper, $prefixLen, $startPos]
+        );
+        $next = ($row && $row->max_seq !== null) ? ((int) $row->max_seq + 1) : 1;
 
         return $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
     }
 
-    /** Retry wrapper of main.create_stock_in / create_stock_out (IntegrityError/OperationalError). */
+    private static function isRetryableIdError(QueryException $e): bool
+    {
+        $msg = strtolower($e->getMessage());
+
+        return str_contains($msg, 'unique constraint failed')
+            || str_contains($msg, 'primary key')
+            || str_contains($msg, 'database is locked')
+            || str_contains($msg, 'database table is locked')
+            || str_contains($msg, 'busy');
+    }
+
+    /** Retry wrapper of main.create_stock_in / create_stock_out (SQLite lock/PK contention only). */
     public static function withIdRetry(callable $attempt, string $label): mixed
     {
         $max = 5;
@@ -40,6 +57,9 @@ class InventoryService
             try {
                 return $attempt();
             } catch (QueryException $e) {
+                if (! self::isRetryableIdError($e)) {
+                    throw $e;
+                }
                 if ($i === $max - 1) {
                     Http::fail(409, "Không thể tạo $label sau $max lần thử. Vui lòng thử lại.");
                 }
@@ -337,11 +357,12 @@ class InventoryService
 
     // ---------- create ----------
 
-    public static function createStockIn(array $data, string $recordId, array $user): object
+    public static function createStockIn(array $data, array $user): object
     {
         $now = Legacy::now();
-        $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
+        $record = DB::transaction(function () use ($data, $user, $now) {
             self::ensureWarehouseExists($data['warehouse_code']);
+            $recordId = self::nextId('stock_in_records', 'PN', $data['warehouse_code'], $data['date']);
             $payload = [];
             foreach (self::sortItems($data['items']) as $it) {
                 $item = self::resolveItem($it['item_id'], $it['item_code']);
@@ -379,16 +400,17 @@ class InventoryService
 
             return DB::table('stock_in_records')->find($recordId);
         });
-        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_in', 'record_id' => $recordId]);
+        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_in', 'record_id' => $record->id]);
 
         return $record;
     }
 
-    public static function createStockOut(array $data, string $recordId, array $user): object
+    public static function createStockOut(array $data, array $user): object
     {
         $now = Legacy::now();
-        $record = DB::transaction(function () use ($data, $recordId, $user, $now) {
+        $record = DB::transaction(function () use ($data, $user, $now) {
             self::ensureWarehouseExists($data['warehouse_code']);
+            $recordId = self::nextId('stock_out_records', 'PX', $data['warehouse_code'], $data['date']);
             $payload = [];
             $audit = [];
             $linesByWarehouse = []; // cached voucher lines per warehouse for this tx
@@ -456,7 +478,7 @@ class InventoryService
 
             return DB::table('stock_out_records')->find($recordId);
         });
-        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_out', 'record_id' => $recordId]);
+        Realtime::broadcastSystemEvent('inventory:updated', ['type' => 'stock_out', 'record_id' => $record->id]);
 
         return $record;
     }

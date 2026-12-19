@@ -79,11 +79,10 @@ class StockController
             'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
             'price' => ['float', 'default' => 0.0, 'ge' => 0],
         ]]]]);
-        $rec = InventoryService::withIdRetry(function () use ($data, $user) {
-            $id = InventoryService::nextId('stock_in_records', 'PN', $data['warehouse_code'], $data['date']);
-
-            return InventoryService::createStockIn($data, $id, $user);
-        }, 'phiếu nhập');
+        $rec = InventoryService::withIdRetry(
+            fn () => InventoryService::createStockIn($data, $user),
+            'phiếu nhập'
+        );
 
         return Http::json(S::stockIn($rec), 201);
     }
@@ -151,11 +150,10 @@ class StockController
             'item_id' => 'str', 'item_code' => 'str', 'item_name' => 'str', 'quantity' => ['int', 'ge' => 1], 'unit' => 'str',
             'sell_price' => ['?float', 'default' => null, 'ge' => 0],
         ]]]]);
-        $rec = InventoryService::withIdRetry(function () use ($data, $user) {
-            $id = InventoryService::nextId('stock_out_records', 'PX', $data['warehouse_code'], $data['date']);
-
-            return InventoryService::createStockOut($data, $id, $user);
-        }, 'phiếu xuất');
+        $rec = InventoryService::withIdRetry(
+            fn () => InventoryService::createStockOut($data, $user),
+            'phiếu xuất'
+        );
 
         return Http::json(S::stockOut($rec), 201);
     }
@@ -312,21 +310,34 @@ class StockController
             'notes' => ['?str', 'default' => null],
         ]);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
-        $w = DB::table('warehouses')->find($id);
-        if (! $w) {
-            Http::fail(404, 'Không tìm thấy kho');
+        if ($data['code'] !== null && trim($data['code']) === '') {
+            Http::fail(400, 'Mã kho không được để trống');
         }
-        if ($data['code'] && $data['code'] !== $w->code
-            && DB::table('warehouses')->where('code', $data['code'])->where('id', '!=', $id)->exists()) {
-            Http::fail(400, "Mã kho '{$data['code']}' đã tồn tại");
-        }
-        $update = array_filter(array_intersect_key($data, $set), fn ($v) => $v !== null);
-        if (isset($update['managers'])) {
-            $update['managers'] = Legacy::toJson($update['managers']);
-        }
-        DB::table('warehouses')->where('id', $id)->update($update + ['updated_at' => Legacy::now()]);
+        $updated = DB::transaction(function () use ($id, $data, $set) {
+            $w = DB::table('warehouses')->find($id);
+            if (! $w) {
+                Http::fail(404, 'Không tìm thấy kho');
+            }
+            $newCode = $data['code'];
+            if ($newCode !== null && $newCode !== '' && $newCode !== $w->code
+                && DB::table('warehouses')->where('code', $newCode)->where('id', '!=', $id)->exists()) {
+                Http::fail(400, "Mã kho '$newCode' đã tồn tại");
+            }
+            $update = array_filter(array_intersect_key($data, $set), fn ($v) => $v !== null);
+            if (isset($update['managers'])) {
+                $update['managers'] = Legacy::toJson($update['managers']);
+            }
+            DB::table('warehouses')->where('id', $id)->update($update + ['updated_at' => Legacy::now()]);
+            if ($newCode !== null && $newCode !== '' && $newCode !== $w->code) {
+                DB::table('stock_in_records')->where('warehouse_code', $w->code)->update(['warehouse_code' => $newCode]);
+                DB::table('stock_out_records')->where('warehouse_code', $w->code)->update(['warehouse_code' => $newCode]);
+                DB::table('stock_transactions')->where('warehouse_code', $w->code)->update(['warehouse_code' => $newCode]);
+            }
 
-        return Http::json(S::warehouse(DB::table('warehouses')->find($id)));
+            return DB::table('warehouses')->find($id);
+        });
+
+        return Http::json(S::warehouse($updated));
     }
 
     /** Approved security change: requires the caller's real passkey in X-Passkey. */
@@ -334,11 +345,17 @@ class StockController
     {
         Auth::passkey($r, allowQuery: false);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
-        $w = DB::table('warehouses')->find($id);
-        if (! $w) {
-            Http::fail(404, 'Không tìm thấy kho');
-        }
-        DB::transaction(function () use ($w, $id) {
+        DB::transaction(function () use ($id) {
+            $w = DB::table('warehouses')->find($id);
+            if (! $w) {
+                Http::fail(404, 'Không tìm thấy kho');
+            }
+            $inUse = DB::table('stock_in_records')->where('warehouse_code', $w->code)->exists()
+                || DB::table('stock_out_records')->where('warehouse_code', $w->code)->exists()
+                || DB::table('stock_transactions')->where('warehouse_code', $w->code)->exists();
+            if ($inUse) {
+                Http::fail(409, "Không thể xóa kho '{$w->code}' vì vẫn còn phiếu hoặc giao dịch liên quan");
+            }
             DB::table('warehouses')->where('id', $id)->delete();
             if ($w->is_active) {
                 $first = DB::table('warehouses')->orderBy('id')->first();
@@ -380,26 +397,37 @@ class StockController
             'damaged' => 0, 'missing' => 0, 'min_stock' => $min, 'status' => 'normal',
         ];
         $inLines = [];
-        foreach (DB::table('stock_in_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get(['items']) as $rec) {
+        foreach (DB::table('stock_in_records')
+            ->where('warehouse_code', $w->code)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->get(['items']) as $rec) {
             array_push($inLines, ...(Legacy::json($rec->items) ?: []));
         }
-        // one query for every item's min_stock instead of one per item
-        $ids = array_values(array_unique(array_map(fn ($it) => (int) $it['item_id'], $inLines)));
+        $outLines = [];
+        foreach (DB::table('stock_out_records')
+            ->where('warehouse_code', $w->code)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->get(['items']) as $rec) {
+            array_push($outLines, ...(Legacy::json($rec->items) ?: []));
+        }
+        // One query for every item's min_stock across both stock-in and stock-out lines.
+        $ids = array_values(array_unique(array_map(fn ($it) => (int) $it['item_id'], array_merge($inLines, $outLines))));
         $minStock = $ids ? DB::table('items')->whereIn('id', $ids)->pluck('min_stock', 'id')->all() : [];
         foreach ($inLines as $it) {
             $key = (string) $it['item_id'];
             if (! isset($stats[$key])) {
-                $id = (int) $key;
-                $stats[$key] = $blank($it, array_key_exists($id, $minStock) ? (int) $minStock[$id] : 10);
+                $itemId = (int) $key;
+                $stats[$key] = $blank($it, (int) (($minStock[$itemId] ?? null) ?: 10));
             }
             $stats[$key]['total_in'] += (int) $it['quantity'];
         }
-        foreach (DB::table('stock_out_records')->where('warehouse_code', $w->code)->where('status', '!=', 'cancelled')->get(['items']) as $rec) {
-            foreach (Legacy::json($rec->items) ?: [] as $it) {
-                $key = (string) $it['item_id'];
-                $stats[$key] ??= $blank($it, 10);
-                $stats[$key]['total_out'] += (int) $it['quantity'];
+        foreach ($outLines as $it) {
+            $key = (string) $it['item_id'];
+            if (! isset($stats[$key])) {
+                $itemId = (int) $key;
+                $stats[$key] = $blank($it, (int) (($minStock[$itemId] ?? null) ?: 10));
             }
+            $stats[$key]['total_out'] += (int) $it['quantity'];
         }
         $c = ['in' => 0, 'low' => 0, 'out' => 0, 'missing' => 0, 'qty' => 0, 'total_missing' => 0];
         foreach ($stats as &$s) {
@@ -424,7 +452,7 @@ class StockController
         unset($s);
 
         return Http::json([
-            'warehouse_id' => $id,
+            'warehouse_id' => (int) $w->id,
             'warehouse_code' => $w->code,
             'warehouse_name' => $w->name,
             'total_items' => count($stats),
