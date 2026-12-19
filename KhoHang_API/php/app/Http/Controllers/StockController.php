@@ -91,12 +91,8 @@ class StockController
     public function deleteStockIn(Request $r, string $recordId)
     {
         $user = Auth::passkey($r);
-        $rec = DB::table('stock_in_records')->find($recordId);
-        if (! $rec) {
-            Http::fail(404, 'Không tìm thấy phiếu nhập kho');
-        }
 
-        return Http::json(S::stockIn(InventoryService::cancelStockIn($rec, $user['id'])));
+        return Http::json(S::stockIn(InventoryService::cancelStockIn($recordId, $user['id'])));
     }
 
     // ---------------- STOCK OUT ----------------
@@ -167,12 +163,8 @@ class StockController
     public function deleteStockOut(Request $r, string $recordId)
     {
         $user = Auth::passkey($r);
-        $rec = DB::table('stock_out_records')->find($recordId);
-        if (! $rec) {
-            Http::fail(404, 'Không tìm thấy phiếu xuất kho');
-        }
 
-        return Http::json(S::stockOut(InventoryService::cancelStockOut($rec, $user['id'])));
+        return Http::json(S::stockOut(InventoryService::cancelStockOut($recordId, $user['id'])));
     }
 
     // ---------------- COMPANY ----------------
