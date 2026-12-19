@@ -10,7 +10,7 @@ from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr, Field
 
-from .database import get_db, UserModel, EmailOtpModel, ensure_utc
+from .database import get_db, UserModel, EmailOtpModel, ensure_utc, immediate_transaction
 from .security import (
     hash_password,
     verify_password,
@@ -24,7 +24,8 @@ from .security import (
     rate_limiter,
 )
 from .email_service import send_otp_email, send_welcome_email
-from .auth_middleware import get_current_user, security as bearer_security
+from .auth_middleware import get_current_user, normalize_role, security as bearer_security
+from .rt_chat_ws import manager
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -104,24 +105,18 @@ def _ensure_bcrypt_limit(secret: str, label: str = "Password") -> None:
 
 
 def _get_user_token_version(db: Session, user_id: str) -> int:
-    try:
-        row = db.execute(
-            text("SELECT token_version FROM users WHERE id = :uid"),
-            {"uid": user_id},
-        ).fetchone()
-        return int(row[0]) if (row and row[0] is not None) else 1
-    except Exception:
-        return 1
+    row = db.execute(
+        text("SELECT token_version FROM users WHERE id = :uid"),
+        {"uid": user_id},
+    ).fetchone()
+    return int(row[0]) if (row and row[0] is not None) else 1
 
 
 def _bump_user_token_version(db: Session, user_id: str) -> None:
-    try:
-        db.execute(
-            text("UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = :uid"),
-            {"uid": user_id},
-        )
-    except Exception:
-        pass
+    db.execute(
+        text("UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = :uid"),
+        {"uid": user_id},
+    )
 
 
 def _issue_token(db: Session, user: UserModel) -> str:
@@ -320,39 +315,39 @@ def register_request_otp(
     password_hash = hash_password(data.password)
     created_new_user_id: Optional[str] = None
 
-    if pending:
-        pending.username = username
-        pending.display_name = data.display_name
-        pending.avatar_url = avatar_url
-        pending.password_hash = password_hash
-        pending.updated_at = now
-    else:
-        created_new_user_id = str(uuid.uuid4())
-        new_user = UserModel(
-            id=created_new_user_id,
-            username=username,
-            email=email,
-            display_name=data.display_name,
-            avatar_url=avatar_url,
-            password_hash=password_hash,
-            role="staff",
-            is_verified=False,
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(new_user)
+    with immediate_transaction(db):
+        if pending:
+            pending.username = username
+            pending.display_name = data.display_name
+            pending.avatar_url = avatar_url
+            pending.password_hash = password_hash
+            pending.updated_at = now
+        else:
+            created_new_user_id = str(uuid.uuid4())
+            new_user = UserModel(
+                id=created_new_user_id,
+                username=username,
+                email=email,
+                display_name=data.display_name,
+                avatar_url=avatar_url,
+                password_hash=password_hash,
+                role="staff",
+                is_verified=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_user)
 
-    otp_code, otp_id = store_otp(db, email, "register")
-    db.commit()
+        otp_code, otp_id = store_otp(db, email, "register")
 
     if not send_otp_email(email, otp_code, "register"):
-        db.query(EmailOtpModel).filter(EmailOtpModel.id == otp_id).delete(synchronize_session=False)
-        if created_new_user_id:
-            db.query(UserModel).filter(
-                UserModel.id == created_new_user_id,
-                UserModel.is_verified == False,
-            ).delete(synchronize_session=False)
-        db.commit()
+        with immediate_transaction(db):
+            db.query(EmailOtpModel).filter(EmailOtpModel.id == otp_id).delete(synchronize_session=False)
+            if created_new_user_id:
+                db.query(UserModel).filter(
+                    UserModel.id == created_new_user_id,
+                    UserModel.is_verified == False,
+                ).delete(synchronize_session=False)
         raise HTTPException(status_code=500, detail="Failed to send OTP email")
 
     return {"message": "OTP sent to email", "email": email}
@@ -375,11 +370,11 @@ def register_confirm(
     if user.is_verified:
         raise HTTPException(status_code=400, detail="Account already verified")
 
-    consume_otp(db, email, "register", data.otp)
-
-    user.is_verified = True
-    user.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    with immediate_transaction(db):
+        consume_otp(db, email, "register", data.otp)
+        user.is_verified = True
+        user.updated_at = datetime.now(timezone.utc)
+        db.flush()
     rate_limiter.reset(confirm_key)
 
     send_welcome_email(email, user.username)
@@ -396,7 +391,7 @@ def register_confirm(
             "email": user.email,
             "display_name": user.display_name,
             "avatar_url": user.avatar_url,
-            "role": user.role,
+            "role": normalize_role(user.role),
         },
     }
 
@@ -440,7 +435,7 @@ def login(
             "email": user.email,
             "display_name": user.display_name,
             "avatar_url": user.avatar_url,
-            "role": user.role,
+            "role": normalize_role(user.role),
             "is_verified": user.is_verified,
             "has_passkey": bool(user.passkey_hash),
         },
@@ -464,7 +459,7 @@ def get_me(current_user: dict = Depends(get_current_user), db: Session = Depends
         "email": user.email,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
-        "role": user.role,
+        "role": normalize_role(user.role),
         "is_verified": user.is_verified,
         "has_passkey": bool(user.passkey_hash),
     }
@@ -489,21 +484,21 @@ def password_reset_request_otp(
 
     existing_otp = get_valid_otp(db, user.email, "reset_password")
     if _resend_wait_seconds(existing_otp) is not None:
-        raise HTTPException(status_code=429, detail="Please wait before requesting a new OTP")
+        return {"message": "If the account exists, an OTP has been sent to the registered email"}
 
-    otp_code, otp_id = store_otp(db, user.email, "reset_password")
-    db.commit()
+    with immediate_transaction(db):
+        otp_code, otp_id = store_otp(db, user.email, "reset_password")
 
     if not send_otp_email(user.email, otp_code, "reset_password"):
-        db.query(EmailOtpModel).filter(EmailOtpModel.id == otp_id).delete(synchronize_session=False)
-        db.commit()
+        with immediate_transaction(db):
+            db.query(EmailOtpModel).filter(EmailOtpModel.id == otp_id).delete(synchronize_session=False)
         raise HTTPException(status_code=500, detail="Failed to send OTP email")
 
     return {"message": "If the account exists, an OTP has been sent to the registered email"}
 
 
 @router.post("/password/confirm")
-def password_reset_confirm(
+async def password_reset_confirm(
     data: PasswordResetConfirm,
     request: Request,
     db: Session = Depends(get_db),
@@ -526,12 +521,15 @@ def password_reset_confirm(
     if not user or not user.is_verified:
         raise HTTPException(status_code=400, detail="OTP expired or not found")
 
-    consume_otp(db, user.email, "reset_password", data.otp)
+    kicked_uid = str(user.id)
+    with immediate_transaction(db):
+        consume_otp(db, user.email, "reset_password", data.otp)
+        user.password_hash = hash_password(data.new_password)
+        user.updated_at = datetime.now(timezone.utc)
+        _bump_user_token_version(db, kicked_uid)
+        db.flush()
 
-    user.password_hash = hash_password(data.new_password)
-    user.updated_at = datetime.now(timezone.utc)
-    _bump_user_token_version(db, user.id)
-    db.commit()
+    await manager.kick_user(kicked_uid)
     rate_limiter.reset(confirm_key)
 
     return {"message": "Password reset successfully"}
@@ -561,12 +559,12 @@ def passkey_change_request_otp(
     if _resend_wait_seconds(existing_otp) is not None:
         raise HTTPException(status_code=429, detail="Please wait before requesting a new OTP")
 
-    otp_code, otp_id = store_otp(db, user.email, "change_passkey")
-    db.commit()
+    with immediate_transaction(db):
+        otp_code, otp_id = store_otp(db, user.email, "change_passkey")
 
     if not send_otp_email(user.email, otp_code, "change_passkey"):
-        db.query(EmailOtpModel).filter(EmailOtpModel.id == otp_id).delete(synchronize_session=False)
-        db.commit()
+        with immediate_transaction(db):
+            db.query(EmailOtpModel).filter(EmailOtpModel.id == otp_id).delete(synchronize_session=False)
         raise HTTPException(status_code=500, detail="Failed to send OTP email")
 
     return {"message": "OTP sent to your email"}
@@ -588,11 +586,11 @@ def passkey_change_confirm(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    consume_otp(db, user.email, "change_passkey", data.otp)
-
-    user.passkey_hash = hash_password(data.new_passkey)
-    user.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    with immediate_transaction(db):
+        consume_otp(db, user.email, "change_passkey", data.otp)
+        user.passkey_hash = hash_password(data.new_passkey)
+        user.updated_at = datetime.now(timezone.utc)
+        db.flush()
     rate_limiter.reset(confirm_key)
 
     return {"message": "Passkey updated successfully"}
@@ -603,7 +601,7 @@ def passkey_change_confirm(
 # ============================================
 
 @router.post("/change-password")
-def change_password(
+async def change_password(
     data: ChangePasswordRequest,
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -624,24 +622,31 @@ def change_password(
     if data.old_password == data.new_password:
         raise HTTPException(status_code=400, detail="Mật khẩu mới phải khác mật khẩu cũ")
 
-    user.password_hash = hash_password(data.new_password)
-    user.updated_at = datetime.now(timezone.utc)
-    _bump_user_token_version(db, user.id)
-    db.commit()
+    kicked_uid = str(user.id)
+    with immediate_transaction(db):
+        user.password_hash = hash_password(data.new_password)
+        user.updated_at = datetime.now(timezone.utc)
+        _bump_user_token_version(db, kicked_uid)
+        db.flush()
+
+    await manager.kick_user(kicked_uid)
     rate_limiter.reset(change_key)
 
     return {"message": "Password changed successfully"}
 
 
 @router.post("/logout")
-def logout(
+async def logout(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_security),
     db: Session = Depends(get_db),
 ):
     """Revoke active tokens for the authenticated caller by incrementing token_version."""
     if credentials is not None:
         current_user = get_current_user(credentials, db)
-        _bump_user_token_version(db, current_user["id"])
-        db.commit()
+        kicked_uid = str(current_user["id"])
+        with immediate_transaction(db):
+            _bump_user_token_version(db, kicked_uid)
+            db.flush()
+        await manager.kick_user(kicked_uid)
 
     return {"message": "Logged out"}

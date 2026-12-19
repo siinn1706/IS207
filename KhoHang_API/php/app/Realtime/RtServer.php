@@ -47,6 +47,9 @@ class RtServer
     private array $connExp = [];
 
     /** @var array<int, int> */
+    private array $connTv = [];
+
+    /** @var array<int, int> */
     private array $lastPong = [];
 
     private static function isUniqueError(QueryException $e): bool
@@ -192,11 +195,11 @@ class RtServer
             $payload = is_string($token) && $token !== '' ? Jwt::decode($token) : null;
             $userId = is_array($payload) && is_string($payload['sub'] ?? null) ? $payload['sub'] : null;
             $exp = is_array($payload) && isset($payload['exp']) && is_numeric($payload['exp']) ? (int) $payload['exp'] : 0;
-            $tv = is_array($payload) && isset($payload['tv']) && is_numeric($payload['tv']) ? (int) $payload['tv'] : -1;
+            $tv = is_array($payload) && array_key_exists('tv', $payload) && is_int($payload['tv']) ? $payload['tv'] : -1;
             $user = ($userId !== null && $userId !== '')
                 ? self::withDbReconnect(static fn () => DB::table('users')->where('id', $userId)->first())
                 : null;
-            $userTv = $user && isset($user->token_version) ? (int) $user->token_version : 1;
+            $userTv = ($user && isset($user->token_version) && $user->token_version !== null) ? (int) $user->token_version : 1;
             if (! $user || ! $user->is_verified || $tv !== $userTv || $exp <= time()) {
                 // Starlette rejected the handshake (HTTP 403) when the token was invalid.
                 $conn->send("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", true);
@@ -209,6 +212,7 @@ class RtServer
             $this->connUser[$conn->id] = $userId;
             $this->connRooms[$conn->id] = [];
             $this->connExp[$conn->id] = $exp;
+            $this->connTv[$conn->id] = $tv;
             $this->lastPong[$conn->id] = time();
         } catch (\Throwable $e) {
             Worker::safeEcho('[WS] handshake error: '.$e->getMessage()."\n");
@@ -219,7 +223,7 @@ class RtServer
     public function disconnect(TcpConnection $conn): void
     {
         try {
-            unset($this->connExp[$conn->id], $this->lastPong[$conn->id]);
+            unset($this->connExp[$conn->id], $this->connTv[$conn->id], $this->lastPong[$conn->id]);
             $uid = $this->connUser[$conn->id] ?? null;
             if ($uid === null) {
                 return;
@@ -244,13 +248,35 @@ class RtServer
         }
     }
 
+    private function isSessionValid(TcpConnection $c, ?object $user, int $now): bool
+    {
+        if ($now >= ($this->connExp[$c->id] ?? 0)) {
+            return false;
+        }
+        if ($user === null || ! $user->is_verified) {
+            return false;
+        }
+        $userTv = (isset($user->token_version) && $user->token_version !== null) ? (int) $user->token_version : 1;
+
+        return $userTv === ($this->connTv[$c->id] ?? -1);
+    }
+
     private function heartbeat(): void
     {
         try {
             $now = time();
-            foreach ($this->userConnections as $conns) {
+            $activeUserIds = array_map('strval', array_keys($this->userConnections));
+            $usersById = $activeUserIds
+                ? self::withDbReconnect(static fn () => DB::table('users')
+                    ->whereIn('id', $activeUserIds)
+                    ->get(['id', 'is_verified', 'token_version'])
+                    ->keyBy('id')
+                    ->all())
+                : [];
+            foreach ($this->userConnections as $uid => $conns) {
+                $userRow = $usersById[(string) $uid] ?? null;
                 foreach (array_values($conns) as $c) {
-                    if ($now >= ($this->connExp[$c->id] ?? 0)) {
+                    if (! $this->isSessionValid($c, $userRow, $now)) {
                         $this->closeUnauthorized($c);
 
                         continue;
@@ -365,7 +391,10 @@ class RtServer
             return;
         }
         $now = time();
-        if ($now >= ($this->connExp[$c->id] ?? 0)) {
+        $userRow = self::withDbReconnect(static fn () => DB::table('users')
+            ->where('id', $uid)
+            ->first(['id', 'is_verified', 'token_version']));
+        if (! $this->isSessionValid($c, $userRow, $now)) {
             $this->closeUnauthorized($c);
 
             return;

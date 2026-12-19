@@ -30,6 +30,12 @@ ROLE_PERMISSIONS = {
 }
 
 
+def normalize_role(role: Optional[str]) -> str:
+    """Normalize persisted user role values into the canonical role set."""
+    norm = (role or "").strip().lower()
+    return norm if norm in ROLE_PERMISSIONS else "staff"
+
+
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db)
@@ -75,43 +81,20 @@ def get_current_user(
             detail="Account not verified"
         )
 
-    try:
-        tv_row = db.execute(
-            text("SELECT token_version FROM users WHERE id = :uid"),
-            {"uid": user.id},
-        ).fetchone()
-        db_tv = int(tv_row[0]) if (tv_row and tv_row[0] is not None) else 1
-    except Exception:
-        db_tv = 1
-
+    db_tv = int(user.token_version) if user.token_version is not None else 1
     token_tv = payload.get("tv")
-    if token_tv is None:
-        if db_tv > 1:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token has been revoked",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-    else:
-        try:
-            if int(token_tv) != db_tv:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Token has been revoked",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-        except (TypeError, ValueError):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token payload",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-    
+    if type(token_tv) is not int or token_tv != db_tv:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     return {
         "id": user.id,
         "username": user.username,
         "email": user.email,
-        "role": user.role
+        "role": normalize_role(user.role),
     }
 
 

@@ -6,7 +6,7 @@ from fastapi import HTTPException, status, Depends
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from .database import UserModel, get_db
-from .auth_middleware import get_current_user
+from .auth_middleware import get_current_user, normalize_role
 
 # Role hierarchy: admin > manager > staff
 ROLES = {
@@ -73,8 +73,8 @@ def require_role(allowed_roles: List[str]):
 
 def has_permission(user_role: str, required_role: str) -> bool:
     """Check if user role has permission (considering hierarchy)"""
-    user_level = ROLES.get((user_role or "").lower(), 0)
-    required_level = ROLES.get((required_role or "").lower(), 999)
+    user_level = ROLES.get(normalize_role(user_role), 0)
+    required_level = ROLES.get((required_role or "").strip().lower(), 999)
     return user_level >= required_level
 
 def get_user_role(user_id: str, db: Session) -> Optional[str]:

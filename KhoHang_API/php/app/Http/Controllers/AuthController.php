@@ -292,7 +292,7 @@ class AuthController
             'token_type' => 'bearer',
             'user' => [
                 'id' => $user->id, 'username' => $user->username, 'email' => $user->email,
-                'display_name' => $user->display_name, 'avatar_url' => $user->avatar_url, 'role' => $user->role,
+                'display_name' => $user->display_name, 'avatar_url' => $user->avatar_url, 'role' => Auth::normalizeRole($user->role ?? null),
             ],
         ]);
     }
@@ -329,7 +329,7 @@ class AuthController
     {
         return [
             'id' => $u->id, 'username' => $u->username, 'email' => $u->email,
-            'display_name' => $u->display_name, 'avatar_url' => $u->avatar_url, 'role' => $u->role,
+            'display_name' => $u->display_name, 'avatar_url' => $u->avatar_url, 'role' => Auth::normalizeRole($u->role ?? null),
             'is_verified' => (bool) $u->is_verified, 'has_passkey' => (bool) $u->passkey_hash,
         ];
     }
@@ -356,7 +356,7 @@ class AuthController
             return Http::json(['message' => 'If the account exists, an OTP has been sent to the registered email']);
         }
         if (self::resendWait(self::validOtp($user->email, 'reset_password')) !== null) {
-            Http::fail(429, 'Please wait before requesting a new OTP');
+            return Http::json(['message' => 'If the account exists, an OTP has been sent to the registered email']);
         }
         [$code, $otpId] = self::storeOtp($user->email, 'reset_password');
         if (! OtpMailer::sendOtp($user->email, $code, 'reset_password')) {

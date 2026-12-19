@@ -8,14 +8,16 @@ from typing import Optional, List
 from io import BytesIO
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Query, Header
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 from pydantic import BaseModel, Field
 from PIL import Image
 from datetime import datetime, timezone
 
-from .database import get_db, UserModel, get_datadir
-from .auth_middleware import get_current_user
+from .database import get_db, UserModel, get_datadir, immediate_transaction
+from .auth_middleware import get_current_user, normalize_role
 from .rbac import ROLES, has_permission, require_min_role
+from .rt_chat_ws import manager
+from .search_service import unicode_ilike
 from .security import verify_password, rate_limiter
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -170,7 +172,7 @@ def search_users(
 
 
 @router.patch("/{user_id}/role")
-def update_user_role(
+async def update_user_role(
     user_id: str,
     data: UpdateRoleRequest,
     header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
@@ -200,43 +202,53 @@ def update_user_role(
     if new_role not in ("staff", "manager", "admin"):
         raise HTTPException(status_code=400, detail="Vai trò không hợp lệ (chỉ chấp nhận 'staff', 'manager', 'admin')")
 
-    target = db.query(UserModel).filter(UserModel.id == user_id).first()
-    if not target:
-        raise HTTPException(status_code=404, detail="User not found")
-    if not target.is_verified:
-        raise HTTPException(status_code=400, detail="Cannot change role of an unverified user")
+    demoted = False
+    target_id = ""
+    response_user: dict = {}
+    with immediate_transaction(db):
+        target = db.query(UserModel).filter(UserModel.id == user_id).first()
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found")
+        if not target.is_verified:
+            raise HTTPException(status_code=400, detail="Cannot change role of an unverified user")
 
-    old_role = (target.role or "staff").lower()
-    if old_role == "admin" and new_role != "admin":
-        admin_count = db.query(UserModel).filter(UserModel.role == "admin", UserModel.is_verified == True).count()
-        if admin_count <= 1:
-            raise HTTPException(status_code=400, detail="Không thể hạ quyền admin duy nhất cuối cùng")
+        old_role = normalize_role(target.role)
+        if old_role == "admin" and new_role != "admin":
+            admin_count = (
+                db.query(UserModel)
+                .filter(func.lower(func.trim(UserModel.role)) == "admin", UserModel.is_verified == True)
+                .count()
+            )
+            if admin_count <= 1:
+                raise HTTPException(status_code=400, detail="Không thể hạ quyền admin duy nhất cuối cùng")
 
-    old_level = ROLES.get(old_role, 0)
-    new_level = ROLES.get(new_role, 0)
-    target.role = new_role
-    target.updated_at = datetime.now(timezone.utc)
-    if new_level < old_level:
-        try:
+        old_level = ROLES.get(old_role, 0)
+        new_level = ROLES.get(new_role, 0)
+        target.role = new_role
+        target.updated_at = datetime.now(timezone.utc)
+        target_id = str(target.id)
+        if new_level < old_level:
             db.execute(
                 text("UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = :uid"),
-                {"uid": target.id},
+                {"uid": target_id},
             )
-        except Exception:
-            pass
-    db.commit()
-    db.refresh(target)
-
-    return {
-        "message": "Role updated successfully",
-        "user": {
+            demoted = True
+        db.flush()
+        response_user = {
             "id": target.id,
             "username": target.username,
             "email": target.email,
             "display_name": target.display_name,
             "avatar_url": target.avatar_url,
-            "role": target.role,
-        },
+            "role": normalize_role(target.role),
+        }
+
+    if demoted:
+        await manager.kick_user(target_id)
+
+    return {
+        "message": "Role updated successfully",
+        "user": response_user,
     }
 
 

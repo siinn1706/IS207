@@ -21,10 +21,17 @@ class Auth
 
     private const PASSKEY_LOCK_SECONDS = 300;
 
+    public static function normalizeRole(?string $role): string
+    {
+        $norm = strtolower(trim((string) $role));
+
+        return isset(self::ROLE_LEVEL[$norm]) ? $norm : 'staff';
+    }
+
     public static function hasRole(?string $role, string $minRole): bool
     {
-        $have = self::ROLE_LEVEL[strtolower((string) $role)] ?? 0;
-        $need = self::ROLE_LEVEL[strtolower($minRole)] ?? PHP_INT_MAX;
+        $have = self::ROLE_LEVEL[self::normalizeRole($role)] ?? 0;
+        $need = self::ROLE_LEVEL[strtolower(trim($minRole))] ?? PHP_INT_MAX;
 
         return $have >= $need;
     }
@@ -68,10 +75,10 @@ class Auth
             Http::fail(403, 'Account not verified');
         }
         $tokenVersion = isset($user->token_version) ? (int) $user->token_version : 1;
-        if (! isset($payload['tv']) || ! is_numeric($payload['tv']) || (int) $payload['tv'] !== $tokenVersion) {
+        if (! array_key_exists('tv', $payload) || ! is_int($payload['tv']) || $payload['tv'] !== $tokenVersion) {
             Http::fail(401, 'Token has been revoked', ['WWW-Authenticate' => 'Bearer']);
         }
-        $u = ['id' => $user->id, 'username' => $user->username, 'email' => $user->email, 'role' => $user->role];
+        $u = ['id' => $user->id, 'username' => $user->username, 'email' => $user->email, 'role' => self::normalizeRole($user->role ?? null)];
         $request->attributes->set('khohang.user', $u);
 
         return $u;

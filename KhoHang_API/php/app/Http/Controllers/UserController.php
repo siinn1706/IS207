@@ -82,9 +82,12 @@ class UserController
             if (! $target->is_verified) {
                 Http::fail(400, 'Cannot change role of an unverified user');
             }
-            $oldRole = strtolower((string) ($target->role ?: 'staff'));
+            $oldRole = Auth::normalizeRole($target->role ?? null);
             if ($oldRole === 'admin' && $newRole !== 'admin') {
-                $adminCount = DB::table('users')->where('role', 'admin')->where('is_verified', true)->count();
+                $adminCount = DB::table('users')
+                    ->whereRaw("LOWER(TRIM(role)) = 'admin'")
+                    ->where('is_verified', true)
+                    ->count();
                 if ($adminCount <= 1) {
                     Http::fail(400, 'Không thể hạ quyền admin duy nhất cuối cùng');
                 }
@@ -116,7 +119,7 @@ class UserController
                 'email' => $updated->email,
                 'display_name' => $updated->display_name,
                 'avatar_url' => $updated->avatar_url,
-                'role' => $updated->role,
+                'role' => Auth::normalizeRole($updated->role ?? null),
             ],
         ]);
     }

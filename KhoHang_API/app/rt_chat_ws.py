@@ -53,17 +53,15 @@ def _is_conversation_member(db: Session, conversation_id: str, user_id: str) -> 
     )
 
 
-def _validate_ws_session(db: Session, user_id: str, token_tv: Optional[int], token_exp: float) -> bool:
-    """Verify JWT expiry, DB user existence, verification flag, and token_version."""
-    if time() >= token_exp:
+def _validate_ws_session(db: Session, user_id: str, token_tv: object, token_exp: float) -> bool:
+    """Verify JWT expiry, DB user existence, verification flag, and strict integer token_version."""
+    if time() >= token_exp or type(token_tv) is not int:
         return False
     user = db.query(UserModel).filter(UserModel.id == user_id).first()
     if not user or not user.is_verified:
         return False
-    db_tv = int(getattr(user, "token_version", 1) or 1)
-    if token_tv is None:
-        return db_tv <= 1
-    return int(token_tv) == db_tv
+    db_tv = int(user.token_version) if user.token_version is not None else 1
+    return token_tv == db_tv
 
 
 def _user_can_use_rt_attachment(db: Session, user_id: str, url: str) -> bool:
@@ -1273,11 +1271,10 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
             return
         token_exp = float(exp_val)
         raw_tv = payload.get("tv")
-        try:
-            token_tv = int(raw_tv) if raw_tv is not None else None
-        except (TypeError, ValueError):
+        if type(raw_tv) is not int:
             await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Invalid token")
             return
+        token_tv = raw_tv
 
         db = SessionLocal()
         try:
