@@ -5,14 +5,17 @@ import uuid
 from pathlib import Path
 from typing import Optional, List
 from io import BytesIO
-from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Query
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Query, Header
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from pydantic import BaseModel, Field
 from PIL import Image
+from datetime import datetime, timezone
 
 from .database import get_db, UserModel, get_datadir
 from .auth_middleware import get_current_user
+from .rbac import ROLES, has_permission, require_min_role
+from .security import verify_password
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -34,6 +37,10 @@ class UpdateProfileRequest(BaseModel):
     avatar_url: Optional[str] = None
 
 
+class UpdateRoleRequest(BaseModel):
+    role: str
+
+
 class UserSearchResult(BaseModel):
     id: int
     username: str
@@ -50,6 +57,7 @@ class UserSearchResult(BaseModel):
 def search_users(
     search: str = Query(None, min_length=1, description="Search by email or display_name"),
     limit: int = Query(10, ge=1, le=50),
+    all: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
@@ -57,19 +65,31 @@ def search_users(
     Search users by email or display_name
     GET /users?search=query&limit=10
     """
-    if not search:
-        return {"users": []}
-    
-    search_term = f"%{search.lower()}%"
-    
-    users = db.query(UserModel).filter(
-        or_(
-            UserModel.email.ilike(search_term),
-            UserModel.display_name.ilike(search_term),
-            UserModel.username.ilike(search_term)
+    if all:
+        if not has_permission(current_user.get("role", ""), "admin"):
+            raise HTTPException(status_code=403, detail="Chỉ admin mới được xem toàn bộ danh sách người dùng")
+        users = (
+            db.query(UserModel)
+            .filter(UserModel.is_verified == True)
+            .order_by(UserModel.username.asc())
+            .limit(limit)
+            .all()
         )
-    ).limit(limit).all()
-    
+    else:
+        if not search:
+            return {"users": []}
+
+        escaped = search.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        search_term = f"%{escaped}%"
+
+        users = db.query(UserModel).filter(
+            or_(
+                UserModel.email.ilike(search_term, escape="\\"),
+                UserModel.display_name.ilike(search_term, escape="\\"),
+                UserModel.username.ilike(search_term, escape="\\")
+            )
+        ).limit(limit).all()
+
     return {
         "users": [
             {
@@ -77,10 +97,73 @@ def search_users(
                 "username": u.username,
                 "email": u.email,
                 "display_name": u.display_name,
-                "avatar_url": u.avatar_url
+                "avatar_url": u.avatar_url,
+                "role": u.role,
+                "is_verified": bool(u.is_verified),
             }
             for u in users
         ]
+    }
+
+
+@router.patch("/{user_id}/role")
+def update_user_role(
+    user_id: str,
+    data: UpdateRoleRequest,
+    header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
+    current_user: dict = Depends(require_min_role("admin")),
+    db: Session = Depends(get_db),
+):
+    """Update a verified user's role (admin + X-Passkey required)."""
+    if not header_passkey:
+        raise HTTPException(status_code=400, detail="Thiếu passkey (X-Passkey)")
+    actor = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+    if not actor or not actor.passkey_hash:
+        raise HTTPException(status_code=403, detail="User chưa thiết lập passkey")
+    if len(header_passkey.encode("utf-8")) > 72 or not verify_password(header_passkey, actor.passkey_hash):
+        raise HTTPException(status_code=403, detail="Passkey không hợp lệ")
+
+    new_role = data.role.strip().lower()
+    if new_role not in ("staff", "manager", "admin"):
+        raise HTTPException(status_code=400, detail="Vai trò không hợp lệ (chỉ chấp nhận 'staff', 'manager', 'admin')")
+
+    target = db.query(UserModel).filter(UserModel.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not target.is_verified:
+        raise HTTPException(status_code=400, detail="Cannot change role of an unverified user")
+
+    old_role = (target.role or "staff").lower()
+    if old_role == "admin" and new_role != "admin":
+        admin_count = db.query(UserModel).filter(UserModel.role == "admin", UserModel.is_verified == True).count()
+        if admin_count <= 1:
+            raise HTTPException(status_code=400, detail="Không thể hạ quyền admin duy nhất cuối cùng")
+
+    old_level = ROLES.get(old_role, 0)
+    new_level = ROLES.get(new_role, 0)
+    target.role = new_role
+    target.updated_at = datetime.now(timezone.utc)
+    if new_level < old_level:
+        try:
+            db.execute(
+                text("UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = :uid"),
+                {"uid": target.id},
+            )
+        except Exception:
+            pass
+    db.commit()
+    db.refresh(target)
+
+    return {
+        "message": "Role updated successfully",
+        "user": {
+            "id": target.id,
+            "username": target.username,
+            "email": target.email,
+            "display_name": target.display_name,
+            "avatar_url": target.avatar_url,
+            "role": target.role,
+        },
     }
 
 

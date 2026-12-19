@@ -2,9 +2,11 @@
 """API endpoints cho cấu hình chatbot"""
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from pathlib import Path
 from PIL import Image
+from datetime import datetime, timezone
 import io
 import uuid
 import aiofiles
@@ -12,6 +14,7 @@ from typing import Optional
 
 from app.database import get_db, ChatbotConfigModel, get_datadir
 from app.auth_middleware import get_current_user
+from app.rbac import require_min_role
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/chatbot", tags=["chatbot"])
@@ -61,13 +64,9 @@ def get_chatbot_config(db: Session = Depends(get_db)):
 async def upload_chatbot_avatar(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_min_role("admin"))
 ):
-    """Upload avatar cho chatbot (chỉ admin) - lưu file gốc không convert"""
-    
-    # Kiểm tra quyền admin
-    if current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Only admin can change chatbot avatar")
+    """Upload avatar cho chatbot (chỉ admin)"""
     
     # Validate file type
     if not file.content_type or not file.content_type.startswith("image/"):
@@ -123,13 +122,9 @@ def update_chatbot_config(
     bot_name: Optional[str] = None,
     bot_description: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_min_role("admin"))
 ):
     """Cập nhật tên và mô tả chatbot (chỉ admin)"""
-    
-    # Kiểm tra quyền admin
-    if current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Only admin can change chatbot config")
     
     config = db.query(ChatbotConfigModel).first()
     if not config:
@@ -162,6 +157,7 @@ class FileUploadResponse(BaseModel):
 @router.post("/files", response_model=FileUploadResponse)
 async def upload_chatbot_file(
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -198,7 +194,35 @@ async def upload_chatbot_file(
             await f.write(chunk)
     
     print(f"[Chatbot Upload] File saved: {file_path} (exists: {file_path.exists()})")
-    
+
+    try:
+        db.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS uploaded_files ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "folder VARCHAR(32) NOT NULL, "
+                "filename VARCHAR(255) NOT NULL, "
+                "owner_user_id VARCHAR(36) NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        db.execute(
+            text(
+                "INSERT OR REPLACE INTO uploaded_files (folder, filename, owner_user_id, created_at) "
+                "VALUES (:folder, :filename, :owner, :created_at)"
+            ),
+            {
+                "folder": "chat_files",
+                "filename": safe_filename,
+                "owner": str(current_user["id"]),
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f"),
+            },
+        )
+        db.commit()
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
     url = f"/uploads/chat_files/{safe_filename}"
     
     return FileUploadResponse(

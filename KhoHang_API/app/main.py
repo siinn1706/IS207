@@ -1,5 +1,7 @@
 # app/main.py
 from typing import List, Any, Dict, Optional
+import json
+import os
 import shutil
 from pathlib import Path
 import re
@@ -10,12 +12,12 @@ import asyncio
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, status, File, UploadFile, Depends, Query, Header
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPAuthorizationCredentials
 import requests
 from PIL import Image
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -36,13 +38,38 @@ from .inventory_service import (
 )
 from .search_service import paginate_query, global_search
 from .security import verify_password
-from .auth_middleware import get_current_user, get_current_user_optional
+from .auth_middleware import get_current_user, get_current_user_optional, security as bearer_security
+from .rbac import has_permission, require_min_role
 
 # Type alias for authenticated user payload returned by auth_middleware
 AuthUserModel = Dict[str, Any]
 
 # Backwards-compatible dependency name (was require_auth with Firebase)
 require_auth = get_current_user
+require_manager = require_min_role("manager")
+require_admin = require_min_role("admin")
+
+
+def _verify_user_passkey(
+    current_user: AuthUserModel,
+    db: Session,
+    header_passkey: Optional[str],
+    passkey: Optional[str],
+    allow_query: bool = True,
+) -> AuthUserModel:
+    provided = header_passkey or (passkey if allow_query else None)
+    if not provided:
+        detail = "Thiếu passkey (X-Passkey hoặc ?passkey=)" if allow_query else "Thiếu passkey (X-Passkey)"
+        raise HTTPException(status_code=400, detail=detail)
+
+    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+    if not user or not user.passkey_hash:
+        raise HTTPException(status_code=403, detail="User chưa thiết lập passkey")
+
+    if len(provided.encode("utf-8")) > 72 or not verify_password(provided, user.passkey_hash):
+        raise HTTPException(status_code=403, detail="Passkey không hợp lệ")
+
+    return current_user
 
 
 def require_passkey(
@@ -51,22 +78,26 @@ def require_passkey(
     header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
     passkey: Optional[str] = Query(None),
 ) -> AuthUserModel:
-    """Validate user's passkey for destructive operations.
+    """Validate user's passkey for destructive operations."""
+    return _verify_user_passkey(current_user, db, header_passkey, passkey, allow_query=True)
 
-    Accepts either header "X-Passkey" or query param "passkey".
-    """
-    provided = header_passkey or passkey
-    if not provided:
-        raise HTTPException(status_code=400, detail="Thiếu passkey (X-Passkey hoặc ?passkey=)")
 
-    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
-    if not user or not user.passkey_hash:
-        raise HTTPException(status_code=403, detail="User chưa thiết lập passkey")
+def require_manager_passkey(
+    current_user: AuthUserModel = Depends(require_manager),
+    db: Session = Depends(get_db),
+    header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
+    passkey: Optional[str] = Query(None),
+) -> AuthUserModel:
+    return _verify_user_passkey(current_user, db, header_passkey, passkey, allow_query=True)
 
-    if not verify_password(provided, user.passkey_hash):
-        raise HTTPException(status_code=403, detail="Passkey không hợp lệ")
 
-    return current_user
+def require_admin_passkey(
+    current_user: AuthUserModel = Depends(require_admin),
+    db: Session = Depends(get_db),
+    header_passkey: Optional[str] = Header(None, alias="X-Passkey"),
+    passkey: Optional[str] = Query(None),
+) -> AuthUserModel:
+    return _verify_user_passkey(current_user, db, header_passkey, passkey, allow_query=False)
 from .db_helpers import (
     supplier_model_to_schema, supplier_schema_to_dict,
     item_model_to_schema, item_schema_to_dict,
@@ -186,7 +217,97 @@ print(f"[Startup] Directories created successfully")
 
 app = FastAPI(title="N3T KhoHang API", version="0.1.0")
 
-app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
+PUBLIC_UPLOAD_FOLDERS = {"logos", "chatbot", "avatars", "items"}
+PRIVATE_UPLOAD_FOLDERS = {"rt_files", "chat_files"}
+ALL_UPLOAD_FOLDERS = PUBLIC_UPLOAD_FOLDERS | PRIVATE_UPLOAD_FOLDERS
+
+
+def _like_escape(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _resolve_upload_file(folder: str, filename: str) -> Path:
+    if folder not in ALL_UPLOAD_FOLDERS:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise HTTPException(status_code=404, detail="Not Found")
+    base = (UPLOADS_DIR / folder).resolve()
+    target = UPLOADS_DIR / folder / filename
+    if target.is_symlink():
+        raise HTTPException(status_code=404, detail="Not Found")
+    try:
+        resolved = target.resolve()
+    except OSError:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if resolved.parent != base or not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Not Found")
+    return resolved
+
+
+def _assert_private_file_access(db: Session, current_user: dict, folder: str, filename: str) -> None:
+    uid = str(current_user["id"])
+    try:
+        owner = db.execute(
+            text(
+                "SELECT 1 FROM uploaded_files "
+                "WHERE folder = :folder AND filename = :filename AND owner_user_id = :uid LIMIT 1"
+            ),
+            {"folder": folder, "filename": filename, "uid": uid},
+        ).fetchone()
+        if owner:
+            return
+    except Exception:
+        pass
+
+    if folder == "rt_files":
+        expected_url = f"/uploads/rt_files/{filename}"
+        rows = db.execute(
+            text(
+                "SELECT m.attachments_json "
+                "FROM rt_messages m "
+                "JOIN rt_conversation_members cm ON cm.conversation_id = m.conversation_id "
+                "WHERE cm.user_id = :uid AND m.deleted_at IS NULL "
+                "AND m.attachments_json LIKE :pat ESCAPE '\\'"
+            ),
+            {"uid": uid, "pat": _like_escape(filename)},
+        ).fetchall()
+        for (raw_att,) in rows:
+            try:
+                att_list = json.loads(raw_att) if isinstance(raw_att, str) else raw_att
+            except Exception:
+                continue
+            if isinstance(att_list, list):
+                for att in att_list:
+                    if isinstance(att, dict) and att.get("url") == expected_url:
+                        return
+
+    raise HTTPException(status_code=403, detail="Access denied to this file")
+
+
+@app.get("/uploads/{folder}/{filename}")
+def serve_upload_file(
+    folder: str,
+    filename: str,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_security),
+    db: Session = Depends(get_db),
+):
+    if folder not in ALL_UPLOAD_FOLDERS:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if folder in PRIVATE_UPLOAD_FOLDERS:
+        current_user = get_current_user(credentials, db)
+        _assert_private_file_access(db, current_user, folder, filename)
+    file_path = _resolve_upload_file(folder, filename)
+    import mimetypes
+    media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -213,8 +334,10 @@ def root():
     return {"message": "N3T KhoHang API is running with JWT Auth"}
 
 @app.get("/debug/paths")
-def debug_paths():
-    """Debug endpoint to check upload directories"""
+def debug_paths(current_user: dict = Depends(require_admin)):
+    """Debug endpoint to check upload directories (debug mode + admin only)"""
+    if os.getenv("APP_DEBUG", "false").lower() != "true":
+        raise HTTPException(status_code=404, detail="Not Found")
     return {
         "DATA_DIR": str(DATA_DIR),
         "UPLOADS_DIR": str(UPLOADS_DIR),
@@ -228,37 +351,40 @@ def debug_paths():
     }
 
 @app.get("/download/{folder}/{filename}")
-async def download_file(folder: str, filename: str):
+async def download_file(
+    folder: str,
+    filename: str,
+    current_user: dict = Depends(require_auth),
+    db: Session = Depends(get_db),
+):
     """
     Force download endpoint with Content-Disposition header.
-    Supports folders: rt_files, chat_files, chatbot, logos, avatars
+    Supports folders: rt_files, chat_files, chatbot, logos, avatars, items
     """
-    # Validate folder to prevent directory traversal
     allowed_folders = ["rt_files", "chat_files", "chatbot", "logos", "avatars", "items"]
     if folder not in allowed_folders:
         raise HTTPException(status_code=400, detail="Invalid folder")
-    
-    file_path = UPLOADS_DIR / folder / filename
-    
-    if not file_path.exists() or not file_path.is_file():
+    if folder in PRIVATE_UPLOAD_FOLDERS:
+        _assert_private_file_access(db, current_user, folder, filename)
+
+    try:
+        file_path = _resolve_upload_file(folder, filename)
+    except HTTPException:
         raise HTTPException(status_code=404, detail="File not found")
-    
-    # Read file content
-    with open(file_path, "rb") as f:
-        content = f.read()
-    
-    # Determine media type
+
     import mimetypes
     media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-    
-    # Return with Content-Disposition header to force download
-    return StreamingResponse(
-        io.BytesIO(content),
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", file_path.name) or "download"
+
+    return FileResponse(
+        path=str(file_path),
         media_type=media_type,
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Access-Control-Expose-Headers": "Content-Disposition"
-        }
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
     )
 
 # -------------------------------------------------
@@ -283,6 +409,7 @@ def get_suppliers(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=200),
     db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
 ):
     query = db.query(SupplierModel)
     if q:
@@ -313,7 +440,7 @@ def get_suppliers(
 def create_supplier(
     supplier: schemas.SupplierCreate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_manager)
 ):
     # Chủ kho và Trưởng kho có quyền thêm NCC
     # current_user is a dict from JWT payload
@@ -335,7 +462,7 @@ def update_supplier(
     supplier_id: int, 
     supplier: schemas.SupplierUpdate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_manager)
 ):
     # Chủ kho và Trưởng kho có quyền cập nhật NCC
     pass  # No role restriction for now - any authenticated user can update suppliers
@@ -357,7 +484,7 @@ def update_supplier(
 def delete_supplier(
     supplier_id: int, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_passkey)
+    current_user: dict = Depends(require_manager_passkey)
 ):
     # Chủ kho và Trưởng kho có quyền xóa NCC (cần passkey)
     pass  # No role restriction for now - any authenticated user with passkey can delete suppliers
@@ -372,7 +499,11 @@ def delete_supplier(
 
 
 @app.get("/suppliers/{supplier_id}/transactions")
-def get_supplier_transactions(supplier_id: int, db: Session = Depends(get_db)):
+def get_supplier_transactions(
+    supplier_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
+):
     supplier = db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
     if not supplier:
         raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
@@ -403,6 +534,7 @@ def get_items(
     page_size: Optional[int] = Query(None, ge=1, le=200),
     sort: Optional[str] = Query(None, description="name,name_desc,quantity,quantity_desc,created_at,created_at_desc"),
     db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
 ):
     query = db.query(ItemModel)
     if q:
@@ -444,7 +576,7 @@ def get_items(
 def create_item(
     item: schemas.ItemCreate, 
     db: Session = Depends(get_db),
-    current_user: AuthUserModel = Depends(require_auth) 
+    current_user: AuthUserModel = Depends(require_manager) 
 ):
     if not math.isfinite(item.price) or item.price < 0:
         raise HTTPException(status_code=400, detail="Giá bán không hợp lệ")
@@ -472,7 +604,7 @@ def create_item(
 @app.post("/items/upload-image")
 async def upload_item_image(
     file: UploadFile = File(...),
-    current_user: AuthUserModel = Depends(require_auth),
+    current_user: AuthUserModel = Depends(require_manager),
 ):
     contents = await file.read(MAX_ITEM_IMAGE_BYTES + 1)
     filename = f"{uuid.uuid4()}.webp"
@@ -489,7 +621,7 @@ async def upload_item_image_for_item(
     item_id: int,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: AuthUserModel = Depends(require_auth),
+    current_user: AuthUserModel = Depends(require_manager),
 ):
     db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
     if not db_item:
@@ -522,13 +654,20 @@ def update_item(
     item_id: int, 
     item: schemas.ItemUpdate, 
     db: Session = Depends(get_db),
-    current_user: AuthUserModel = Depends(require_auth)
+    current_user: AuthUserModel = Depends(require_manager)
 ):
     db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
     if not db_item:
         raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
     
     update_data = item.model_dump(exclude_unset=True)
+    if (
+        "quantity" in update_data
+        and update_data["quantity"] is not None
+        and int(update_data["quantity"]) != int(db_item.quantity or 0)
+        and not has_permission(current_user.get("role", ""), "admin")
+    ):
+        raise HTTPException(status_code=403, detail="Chỉ admin mới được điều chỉnh trực tiếp số lượng tồn kho")
     for col in ("name", "sku", "unit", "price", "category"):
         if col in update_data and update_data[col] is None:
             raise HTTPException(status_code=400, detail=f"Trường '{col}' không được để trống")
@@ -565,7 +704,7 @@ def update_item(
 def delete_item(
     item_id: int, 
     db: Session = Depends(get_db),
-    current_user: AuthUserModel = Depends(require_passkey)
+    current_user: AuthUserModel = Depends(require_manager_passkey)
 ):
     db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
     if not db_item:
@@ -577,7 +716,7 @@ def delete_item(
 
 
 @app.get("/items/alerts", response_model=List[schemas.ItemAlert])
-def get_items_alerts(db: Session = Depends(get_db)):
+def get_items_alerts(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     """Lấy danh sách cảnh báo tồn kho"""
     items = db.query(ItemModel).all()
     alerts = []
@@ -615,13 +754,13 @@ def get_items_alerts(db: Session = Depends(get_db)):
 
 
 @app.get("/items/top-items", response_model=List[schemas.TopItem])
-def get_top_items(db: Session = Depends(get_db)):
+def get_top_items(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     items = db.query(ItemModel).order_by(ItemModel.quantity.desc()).limit(10).all()
     return [schemas.TopItem(name=item.name, value=item.quantity or 0) for item in items]
 
 
 @app.get("/items/monthly-trend", response_model=List[schemas.MonthlyTrend])
-def get_monthly_trend(db: Session = Depends(get_db)):
+def get_monthly_trend(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     from datetime import timedelta
     month_names = ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"]
     twelve_months_ago = datetime.now(timezone.utc) - timedelta(days=365)
@@ -641,7 +780,7 @@ def get_monthly_trend(db: Session = Depends(get_db)):
 
 
 @app.get("/items/category-distribution", response_model=List[schemas.CategoryDistribution])
-def get_category_distribution(db: Session = Depends(get_db)):
+def get_category_distribution(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     items = db.query(ItemModel).all()
     category_data = {}
     colors = ["#00BCD4", "#4CAF50", "#FF9800", "#F44336", "#9C27B0", "#2196F3", "#FFC107", "#795548", "#607D8B", "#E91E63"]
@@ -670,6 +809,7 @@ def search_global(
     q: str = Query(..., min_length=1, description="Từ khóa tìm kiếm toàn hệ thống"),
     limit: int = Query(5, ge=1, le=50, description="Số kết quả tối đa mỗi danh mục"),
     db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
 ):
     results = global_search(db, q, limit)
     return schemas.GlobalSearchResponse(**results)
@@ -680,7 +820,7 @@ def search_global(
 # -------------------------------------------------
 
 @app.get("/stock/transactions", response_model=List[schemas.StockTransaction])
-def get_transactions(db: Session = Depends(get_db)):
+def get_transactions(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     transactions = db.query(StockTransactionModel).order_by(StockTransactionModel.timestamp.desc()).all()
     return [stock_transaction_model_to_schema(t) for t in transactions]
 
@@ -689,7 +829,7 @@ def get_transactions(db: Session = Depends(get_db)):
 def create_transaction(
     tx: schemas.StockTransactionCreate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_admin)
 ):
     # Any authenticated user can create transactions
     db_item = db.query(ItemModel).filter(ItemModel.id == tx.item_id).first()
@@ -730,7 +870,7 @@ def create_transaction(
 # -------------------------------------------------
 
 @app.get("/dashboard/stats", response_model=schemas.DashboardStats)
-def get_dashboard_stats(db: Session = Depends(get_db)):
+def get_dashboard_stats(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     items = db.query(ItemModel).all()
     total_items = len(items)
     low_stock_count = sum(1 for i in items if (i.quantity or 0) < (i.min_stock or 10))
@@ -753,7 +893,7 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
 # -------------------------------------------------
 
 @app.post("/ai/chat", response_model=schemas.AIChatResponse)
-def ai_chat(req: schemas.AIChatRequest):
+def ai_chat(req: schemas.AIChatRequest, current_user: dict = Depends(require_auth)):
     if not gemini_ready():
         raise HTTPException(status_code=501, detail="Gemini API chưa được cấu hình")
     try:
@@ -773,7 +913,7 @@ def ai_chat(req: schemas.AIChatRequest):
     response_class=PlainTextResponse,
     responses={200: {"content": {"text/markdown": {}}}},
 )
-def ai_chat_markdown(req: schemas.AIChatRequest):
+def ai_chat_markdown(req: schemas.AIChatRequest, current_user: dict = Depends(require_auth)):
     if not gemini_ready():
         raise HTTPException(status_code=501, detail="Gemini API chưa được cấu hình")
     try:
@@ -830,6 +970,7 @@ def get_stock_in_records(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=200),
     db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
 ):
     query = db.query(StockInRecordModel)
     if not include_cancelled:
@@ -866,7 +1007,7 @@ def get_stock_in_records(
 
 
 @app.get("/stock/in/{record_id}", response_model=schemas.StockInRecord)
-def get_stock_in_record(record_id: str, db: Session = Depends(get_db)):
+def get_stock_in_record(record_id: str, db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     record = db.query(StockInRecordModel).filter(StockInRecordModel.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiếu nhập kho")
@@ -907,7 +1048,7 @@ async def create_stock_in(
 async def delete_stock_in(
     record_id: str, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_passkey)
+    current_user: dict = Depends(require_manager_passkey)
 ):
     # Requires passkey - any authenticated user with passkey can delete
     record = db.query(StockInRecordModel).filter(StockInRecordModel.id == record_id).first()
@@ -961,6 +1102,7 @@ def get_stock_out_records(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=200),
     db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
 ):
     query = db.query(StockOutRecordModel)
     if not include_cancelled:
@@ -999,7 +1141,7 @@ def get_stock_out_records(
 
 
 @app.get("/stock/out/{record_id}", response_model=schemas.StockOutRecord)
-def get_stock_out_record(record_id: str, db: Session = Depends(get_db)):
+def get_stock_out_record(record_id: str, db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     record = db.query(StockOutRecordModel).filter(StockOutRecordModel.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiếu xuất kho")
@@ -1040,7 +1182,7 @@ async def create_stock_out(
 async def delete_stock_out(
     record_id: str, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_passkey)
+    current_user: dict = Depends(require_manager_passkey)
 ):
     # Requires passkey - any authenticated user with passkey can delete
     record = db.query(StockOutRecordModel).filter(StockOutRecordModel.id == record_id).first()
@@ -1056,7 +1198,7 @@ async def delete_stock_out(
 # -------------------------------------------------
 
 @app.post("/export/excel")
-def export_voucher_excel(data: VoucherExportRequest):
+def export_voucher_excel(data: VoucherExportRequest, current_user: dict = Depends(require_auth)):
     try:
         if len(data.items) > 18:
             raise HTTPException(status_code=400, detail="Template chỉ hỗ trợ tối đa 18 dòng hàng hóa")
@@ -1077,7 +1219,7 @@ def export_voucher_excel(data: VoucherExportRequest):
 
 
 @app.post("/export/pdf")
-def export_voucher_pdf(data: VoucherExportRequest):
+def export_voucher_pdf(data: VoucherExportRequest, current_user: dict = Depends(require_auth)):
     try:
         if len(data.items) > 18:
             raise HTTPException(status_code=400, detail="Template chỉ hỗ trợ tối đa 18 dòng hàng hóa")
@@ -1100,7 +1242,7 @@ def export_voucher_pdf(data: VoucherExportRequest):
 # -------------------------------------------------
 
 @app.post("/company/upload-logo")
-async def upload_company_logo(file: UploadFile = File(...)):
+async def upload_company_logo(file: UploadFile = File(...), current_user: dict = Depends(require_admin)):
     try:
         MAX_SIZE = 10 * 1024 * 1024
         contents = await file.read()
@@ -1139,7 +1281,7 @@ async def upload_company_logo(file: UploadFile = File(...)):
 
 
 @app.get("/company", response_model=schemas.CompanyInfo | None)
-def get_company_info(db: Session = Depends(get_db)):
+def get_company_info(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     company = db.query(CompanyInfoModel).first()
     if not company:
         return None
@@ -1150,9 +1292,8 @@ def get_company_info(db: Session = Depends(get_db)):
 def create_or_update_company_info(
     data: schemas.CompanyInfoCreate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_admin)
 ):
-    # Any authenticated user can update company info
     company = db.query(CompanyInfoModel).first()
     if company is None:
         company = CompanyInfoModel(**data.model_dump())
@@ -1171,7 +1312,7 @@ def create_or_update_company_info(
 def update_company_info(
     data: schemas.CompanyInfoUpdate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_admin)
 ):
     # Any authenticated user can update company info
     company = db.query(CompanyInfoModel).first()
@@ -1193,7 +1334,7 @@ def update_company_info(
 # -------------------------------------------------
 
 @app.get("/warehouses", response_model=List[schemas.Warehouse])
-def get_warehouses(db: Session = Depends(get_db)):
+def get_warehouses(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     warehouses = db.query(WarehouseModel).all()
     active_warehouse = db.query(WarehouseModel).filter(WarehouseModel.is_active == True).first()
     active_id = active_warehouse.id if active_warehouse else None
@@ -1207,7 +1348,7 @@ def get_warehouses(db: Session = Depends(get_db)):
 
 
 @app.get("/warehouses/active", response_model=schemas.Warehouse | None)
-def get_active_warehouse(db: Session = Depends(get_db)):
+def get_active_warehouse(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     active_warehouse = db.query(WarehouseModel).filter(WarehouseModel.is_active == True).first()
     if not active_warehouse:
         return None
@@ -1218,7 +1359,7 @@ def get_active_warehouse(db: Session = Depends(get_db)):
 def create_warehouse(
     data: schemas.WarehouseCreate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_admin)
 ):
     # Tất cả user đã đăng nhập đều có quyền tạo kho
     existing = db.query(WarehouseModel).filter(WarehouseModel.code == data.code).first()
@@ -1242,7 +1383,7 @@ def update_warehouse(
     warehouse_id: int, 
     data: schemas.WarehouseUpdate, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_manager_passkey)
 ):
     # Any authenticated user can update warehouse
     db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
@@ -1275,7 +1416,7 @@ def update_warehouse(
 def delete_warehouse(
     warehouse_id: int, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_admin_passkey)
 ):
     # Any authenticated user can delete warehouse
     db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
@@ -1299,7 +1440,7 @@ def delete_warehouse(
 def set_active_warehouse(
     warehouse_id: int, 
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_auth)
+    current_user: dict = Depends(require_manager)
 ):
     # Any authenticated user can set active warehouse
     db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
@@ -1314,7 +1455,11 @@ def set_active_warehouse(
 
 
 @app.get("/warehouses/{warehouse_id}/inventory", response_model=schemas.WarehouseInventoryStats)
-def get_warehouse_inventory(warehouse_id: int, db: Session = Depends(get_db)):
+def get_warehouse_inventory(
+    warehouse_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_auth),
+):
     warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
     if not warehouse:
         raise HTTPException(status_code=404, detail="Không tìm thấy kho")
@@ -1422,7 +1567,7 @@ def get_warehouse_inventory(warehouse_id: int, db: Session = Depends(get_db)):
 # -------------------------------------------------
 
 @app.get("/reports/inventory-by-category")
-def get_inventory_by_category(db: Session = Depends(get_db)):
+def get_inventory_by_category(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     items = db.query(ItemModel).all()
     category_stats: Dict[str, float] = {}
     category_colors = ["#00BCD4", "#4CAF50", "#FF9800", "#9C27B0", "#F44336", "#2196F3", "#FFC107", "#795548", "#607D8B", "#E91E63"]
@@ -1445,7 +1590,7 @@ def get_inventory_by_category(db: Session = Depends(get_db)):
 
 
 @app.get("/reports/monthly-trend")
-def get_monthly_trend_report(db: Session = Depends(get_db)):
+def get_monthly_trend_report(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     db_stock_in_records = db.query(StockInRecordModel).all()
     db_stock_out_records = db.query(StockOutRecordModel).all()
     
@@ -1485,7 +1630,7 @@ def get_monthly_trend_report(db: Session = Depends(get_db)):
 
 
 @app.get("/reports/low-stock-items")
-def get_low_stock_items(db: Session = Depends(get_db)):
+def get_low_stock_items(db: Session = Depends(get_db), current_user: dict = Depends(require_auth)):
     items = db.query(ItemModel).all()
     result = []
     for item in items:

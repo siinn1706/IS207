@@ -3,6 +3,7 @@
 from typing import Optional, List
 from fastapi import HTTPException, status, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .database import get_db, UserModel
@@ -73,6 +74,38 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account not verified"
         )
+
+    try:
+        tv_row = db.execute(
+            text("SELECT token_version FROM users WHERE id = :uid"),
+            {"uid": user.id},
+        ).fetchone()
+        db_tv = int(tv_row[0]) if (tv_row and tv_row[0] is not None) else 1
+    except Exception:
+        db_tv = 1
+
+    token_tv = payload.get("tv")
+    if token_tv is None:
+        if db_tv > 1:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    else:
+        try:
+            if int(token_tv) != db_tv:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has been revoked",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token payload",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     
     return {
         "id": user.id,
