@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import { useThemeStore } from "../../theme/themeStore";
 import { useRTChatStore, MessageUI } from "../../state/rt_chat_store";
 import { useAuthStore } from "../../state/auth_store";
-import { BASE_URL } from "../../app/api_client";
+import { apiFetch, BASE_URL, throwApiError } from "../../app/api_client";
 import Icon from "../ui/Icon";
 import ConfirmDialog from "../ui/ConfirmDialog";
 import { resolveMediaUrl, getInitials } from "../../utils/mediaUrl";
@@ -49,25 +49,19 @@ export default function PendingConversationPreviewModal({
     setError(null);
 
     try {
-      const token = useAuthStore.getState().token;
-      const response = await fetch(
-        `${BASE_URL}/rt/conversations/${conversationId}/messages?limit=20`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
+      const response = await apiFetch(
+        `${BASE_URL}/rt/conversations/${conversationId}/messages?limit=20`
       );
 
       if (!response.ok) {
-        throw new Error("Failed to load messages");
+        await throwApiError(response, "Không thể tải tin nhắn");
       }
 
       const data = await response.json();
       setMessages(data.messages || []);
-    } catch (e) {
+    } catch (e: any) {
       console.error("[PendingPreview] Load error:", e);
-      setError("Không thể tải tin nhắn");
+      setError(e?.message || "Không thể tải tin nhắn");
     } finally {
       setIsLoading(false);
     }

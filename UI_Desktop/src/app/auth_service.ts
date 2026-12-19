@@ -13,8 +13,7 @@ import { useThemeStore } from '../theme/themeStore';
 import { useCompanyStore } from '../state/company_store';
 import { clearProductCache } from './product_lookup';
 import { clearSearchCache } from '../hooks/useGlobalSearch';
-
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+import { apiFetch, ApiError, BASE_URL, throwApiError } from './api_client';
 
 export interface User {
   id: string;
@@ -69,14 +68,6 @@ export function resetUserSession(): void {
   useNotificationsStore.persist.clearStorage();
 }
 
-function createAuthError(message: string, status?: number): Error & { status?: number } {
-  const err = new Error(message) as Error & { status?: number };
-  if (status !== undefined) {
-    err.status = status;
-  }
-  return err;
-}
-
 class AuthService {
   // Read token exclusively from Zustand auth store
   getToken(): string | null {
@@ -110,9 +101,8 @@ class AuthService {
     password: string,
     avatar_url?: string
   ): Promise<{ message: string }> {
-    const response = await fetch(`${API_BASE_URL}/auth/register/request-otp`, {
+    const response = await apiFetch(`${BASE_URL}/auth/register/request-otp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         username,
         email,
@@ -123,8 +113,7 @@ class AuthService {
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to request OTP', response.status);
+      await throwApiError(response, 'Không thể gửi mã OTP đăng ký');
     }
 
     return response.json();
@@ -134,15 +123,13 @@ class AuthService {
     email: string,
     otp: string
   ): Promise<AuthResponse> {
-    const response = await fetch(`${API_BASE_URL}/auth/register/confirm`, {
+    const response = await apiFetch(`${BASE_URL}/auth/register/confirm`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, otp }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to confirm registration', response.status);
+      await throwApiError(response, 'Không thể xác nhận đăng ký');
     }
 
     const result: AuthResponse = await response.json();
@@ -158,15 +145,13 @@ class AuthService {
   // ==================================
 
   async login(username_or_email: string, password: string): Promise<AuthResponse> {
-    const response = await fetch(`${API_BASE_URL}/auth/login`, {
+    const response = await apiFetch(`${BASE_URL}/auth/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username_or_email, password }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Invalid credentials', response.status);
+      await throwApiError(response, 'Thông tin đăng nhập không đúng');
     }
 
     const result: AuthResponse = await response.json();
@@ -191,20 +176,15 @@ class AuthService {
 
   async getCurrentUser(): Promise<User> {
     const token = this.getToken();
-    if (!token) throw createAuthError('Not authenticated', 401);
+    if (!token) throw new ApiError('Chưa đăng nhập', 401);
 
-    const response = await fetch(`${API_BASE_URL}/auth/me`, {
-      headers: {
-        'Authorization': `Bearer ${token}`,
-      },
-    });
+    const response = await apiFetch(`${BASE_URL}/auth/me`);
 
     if (!response.ok) {
       if (response.status === 401) {
-        throw createAuthError('Session expired', 401);
+        throw new ApiError('Session expired', 401);
       }
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to get user info', response.status);
+      await throwApiError(response, 'Không thể lấy thông tin người dùng');
     }
 
     return await response.json();
@@ -215,15 +195,13 @@ class AuthService {
   // ==================================
 
   async passwordResetRequestOTP(username_or_email: string): Promise<{ message: string; email?: string }> {
-    const response = await fetch(`${API_BASE_URL}/auth/password/request-otp`, {
+    const response = await apiFetch(`${BASE_URL}/auth/password/request-otp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username_or_email }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to request password reset OTP', response.status);
+      await throwApiError(response, 'Không thể gửi mã OTP khôi phục mật khẩu');
     }
 
     return response.json();
@@ -234,15 +212,13 @@ class AuthService {
     otp: string,
     new_password: string
   ): Promise<{ message: string }> {
-    const response = await fetch(`${API_BASE_URL}/auth/password/confirm`, {
+    const response = await apiFetch(`${BASE_URL}/auth/password/confirm`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: username_or_email, username_or_email, otp, new_password }),
+      body: JSON.stringify({ username_or_email, otp, new_password }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to reset password', response.status);
+      await throwApiError(response, 'Không thể đặt lại mật khẩu');
     }
 
     return response.json();
@@ -254,20 +230,15 @@ class AuthService {
 
   async passkeyRequestOTP(password: string): Promise<{ message: string }> {
     const token = this.getToken();
-    if (!token) throw createAuthError('Not authenticated', 401);
+    if (!token) throw new ApiError('Chưa đăng nhập', 401);
 
-    const response = await fetch(`${API_BASE_URL}/auth/passkey/request-otp`, {
+    const response = await apiFetch(`${BASE_URL}/auth/passkey/request-otp`, {
       method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify({ password }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to request passkey OTP', response.status);
+      await throwApiError(response, 'Không thể gửi mã OTP đổi passkey');
     }
 
     return response.json();
@@ -278,20 +249,15 @@ class AuthService {
     new_passkey: string
   ): Promise<{ message: string }> {
     const token = this.getToken();
-    if (!token) throw createAuthError('Not authenticated', 401);
+    if (!token) throw new ApiError('Chưa đăng nhập', 401);
 
-    const response = await fetch(`${API_BASE_URL}/auth/passkey/confirm`, {
+    const response = await apiFetch(`${BASE_URL}/auth/passkey/confirm`, {
       method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify({ otp, new_passkey }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to update passkey', response.status);
+      await throwApiError(response, 'Không thể cập nhật passkey');
     }
 
     return response.json();
@@ -306,20 +272,15 @@ class AuthService {
     avatar_url?: string;
   }): Promise<{ message: string; user: User }> {
     const token = this.getToken();
-    if (!token) throw createAuthError('Not authenticated', 401);
+    if (!token) throw new ApiError('Chưa đăng nhập', 401);
 
-    const response = await fetch(`${API_BASE_URL}/users/me`, {
+    const response = await apiFetch(`${BASE_URL}/users/me`, {
       method: 'PATCH',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify(data),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to update profile', response.status);
+      await throwApiError(response, 'Không thể cập nhật hồ sơ');
     }
 
     const result = await response.json();
@@ -329,22 +290,18 @@ class AuthService {
 
   async uploadAvatar(file: File): Promise<{ message: string; avatar_url: string }> {
     const token = this.getToken();
-    if (!token) throw createAuthError('Not authenticated', 401);
+    if (!token) throw new ApiError('Chưa đăng nhập', 401);
 
     const formData = new FormData();
     formData.append('file', file);
 
-    const response = await fetch(`${API_BASE_URL}/users/me/avatar`, {
+    const response = await apiFetch(`${BASE_URL}/users/me/avatar`, {
       method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-      },
       body: formData,
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to upload avatar', response.status);
+      await throwApiError(response, 'Không thể tải ảnh đại diện lên');
     }
 
     const result = await response.json();
@@ -357,18 +314,14 @@ class AuthService {
 
   async deleteAvatar(): Promise<{ message: string }> {
     const token = this.getToken();
-    if (!token) throw createAuthError('Not authenticated', 401);
+    if (!token) throw new ApiError('Chưa đăng nhập', 401);
 
-    const response = await fetch(`${API_BASE_URL}/users/me/avatar`, {
+    const response = await apiFetch(`${BASE_URL}/users/me/avatar`, {
       method: 'DELETE',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-      },
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw createAuthError(error.detail || 'Failed to delete avatar', response.status);
+      await throwApiError(response, 'Không thể xóa ảnh đại diện');
     }
 
     const currentUser = useAuthStore.getState().user;

@@ -65,22 +65,32 @@ function mapToSearchResults(response: GlobalSearchResponse): SearchResult[] {
   
   // Map stock_in records
   response.stock_in?.forEach(record => {
+    const subtitleParts = [
+      record.supplier,
+      record.warehouse_code ? `Kho ${record.warehouse_code}` : null,
+      record.date,
+    ].filter(Boolean);
     results.push({
       type: 'stock_in',
       id: record.id,
       title: `Phiếu nhập: ${record.id}`,
-      subtitle: `${record.supplier} | ${record.total_quantity} sản phẩm`,
+      subtitle: subtitleParts.join(' | '),
       route: '/stock/in',
     });
   });
   
   // Map stock_out records
   response.stock_out?.forEach(record => {
+    const subtitleParts = [
+      record.recipient,
+      record.warehouse_code ? `Kho ${record.warehouse_code}` : null,
+      record.date,
+    ].filter(Boolean);
     results.push({
       type: 'stock_out',
       id: record.id,
       title: `Phiếu xuất: ${record.id}`,
-      subtitle: `${record.recipient} | ${record.purpose}`,
+      subtitle: subtitleParts.join(' | '),
       route: '/stock/out',
     });
   });
@@ -136,11 +146,13 @@ export function useGlobalSearch() {
     setIsSearching(true);
 
     // Debounced search
-    debounceTimerRef.current = setTimeout(async () => {
-      abortControllerRef.current = new AbortController();
+    debounceTimerRef.current = window.setTimeout(async () => {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       
       try {
-        const response = await apiGlobalSearch(trimmedQuery, 20);
+        const response = await apiGlobalSearch(trimmedQuery, 20, controller.signal);
+        if (controller.signal.aborted) return;
         const mappedResults = mapToSearchResults(response);
         
         // Update cache
@@ -166,7 +178,9 @@ export function useGlobalSearch() {
         console.error('Global search error:', error);
         setResults([]);
       } finally {
-        setIsSearching(false);
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
       }
     }, DEBOUNCE_DELAY);
   }, []);
