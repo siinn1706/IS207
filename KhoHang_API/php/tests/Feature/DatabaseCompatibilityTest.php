@@ -68,4 +68,50 @@ class DatabaseCompatibilityTest extends TestCase
         $this->expectException(QueryException::class);
         DB::table('rt_messages')->insert(['id' => '2'] + $row);
     }
+
+    public function test_additive_tables_columns_and_report_indexes_exist_and_are_idempotent(): void
+    {
+        $tables = array_column(DB::select("select name from sqlite_master where type='table'"), 'name');
+        $this->assertContains('uploaded_files', $tables);
+
+        $userCols = array_column(DB::select('PRAGMA table_info(users)'), 'name');
+        $this->assertContains('token_version', $userCols);
+
+        $itemCols = array_column(DB::select('PRAGMA table_info(items)'), 'name');
+        $this->assertContains('purchase_price', $itemCols);
+        $this->assertContains('image_url', $itemCols);
+
+        $indexes = array_column(DB::select("select name from sqlite_master where type='index'"), 'name');
+        foreach ([
+            'ix_stock_in_records_wh_status',
+            'ix_stock_out_records_wh_status',
+            'ix_stock_in_records_supplier',
+            'ix_stock_transactions_type_timestamp',
+            'ix_uploaded_files_folder_filename',
+        ] as $ix) {
+            $this->assertContains($ix, $indexes);
+        }
+
+        // Re-running additive migrations twice keeps existing data intact
+        foreach ([
+            'migrations/2026_12_19_000000_add_inventory_report_indexes.php',
+            'migrations/2026_12_19_000050_add_user_token_version.php',
+            'migrations/2026_12_19_000080_add_uploaded_files_table.php',
+            'migrations/2026_12_19_000100_add_item_purchase_price_and_image.php',
+        ] as $rel) {
+            $migration = require database_path($rel);
+            $migration->up();
+            $migration->up();
+        }
+
+        // uploaded_files enforces unique (folder, filename)
+        $now = '2026-01-01 00:00:00.000000';
+        DB::table('uploaded_files')->insert([
+            'folder' => 'rt_files', 'filename' => 'file-1.txt', 'owner_user_id' => 'u1', 'created_at' => $now,
+        ]);
+        $this->expectException(QueryException::class);
+        DB::table('uploaded_files')->insert([
+            'folder' => 'rt_files', 'filename' => 'file-1.txt', 'owner_user_id' => 'u2', 'created_at' => $now,
+        ]);
+    }
 }

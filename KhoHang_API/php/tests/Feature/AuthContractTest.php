@@ -3,9 +3,12 @@
 namespace Tests\Feature;
 
 use App\Support\Jwt;
+use App\Support\Legacy;
 use App\Support\Passwords;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
 use Tests\TestCase;
 
 class AuthContractTest extends TestCase
@@ -28,9 +31,52 @@ class AuthContractTest extends TestCase
         DB::table('warehouses')->insert(['id' => 1, 'name' => 'K', 'code' => 'K1', 'managers' => '[]', 'is_active' => 1, 'created_at' => $now, 'updated_at' => $now]);
     }
 
-    private function token(string $sub = 'u1'): array
+    private function token(string $sub = 'u1', int $tv = 1): array
     {
-        return ['Authorization' => 'Bearer '.Jwt::encode(['sub' => $sub, 'username' => 'x'])];
+        return ['Authorization' => 'Bearer '.Jwt::encode(['sub' => $sub, 'username' => 'x', 'tv' => $tv])];
+    }
+
+    private function hashOtp(string $email, string $purpose, string $code): string
+    {
+        $otpKey = hash_hmac('sha256', 'otp-v1', Jwt::secret(), true);
+
+        return hash_hmac('sha256', "$email|$purpose|$code", $otpKey);
+    }
+
+    private function seedOtp(string $email, string $purpose, string $code, int $attemptsLeft = 5): int
+    {
+        $now = Legacy::nowDt();
+
+        return (int) DB::table('email_otps')->insertGetId([
+            'email' => $email,
+            'purpose' => $purpose,
+            'code_hash' => $this->hashOtp($email, $purpose, $code),
+            'expires_at' => Legacy::toDb($now->modify('+10 minutes')),
+            'attempts_left' => $attemptsLeft,
+            'consumed_at' => null,
+            'created_at' => Legacy::toDb($now),
+        ]);
+    }
+
+    private function makePngBytes(int $width = 16, int $height = 16): string
+    {
+        $img = imagecreatetruecolor($width, $height);
+        $color = imagecolorallocate($img, 30, 144, 255);
+        imagefill($img, 0, 0, $color);
+        ob_start();
+        imagepng($img);
+
+        return (string) ob_get_clean();
+    }
+
+    /** @return array{0: UploadedFile, 1: string} */
+    private function makeUploadedFile(string $originalName, string $content, string $clientMime): array
+    {
+        $tmp = tempnam(sys_get_temp_dir(), 'kh_up_');
+        $this->assertIsString($tmp);
+        file_put_contents($tmp, $content);
+
+        return [new UploadedFile($tmp, $originalName, $clientMime, null, true), $tmp];
     }
 
     public function test_login_returns_legacy_shape(): void
@@ -95,5 +141,289 @@ class AuthContractTest extends TestCase
             ->assertJsonPath('detail.0.type', 'missing')
             ->assertJsonPath('detail.0.loc', ['body', 'password'])
             ->assertJsonPath('detail.0.msg', 'Field required');
+    }
+
+    public function test_otp_is_consumed_atomically_and_blocks_replay_and_resurrection(): void
+    {
+        $otpId = $this->seedOtp('admin@example.com', 'reset_password', '654321');
+        $this->postJson('/auth/password/confirm', [
+            'username_or_email' => 'admin',
+            'otp' => '654321',
+            'new_password' => 'ResetPass1',
+        ])->assertOk()->assertExactJson(['message' => 'Password reset successfully']);
+
+        $this->assertNotNull(DB::table('email_otps')->where('id', $otpId)->value('consumed_at'));
+
+        // Replaying the consumed OTP is rejected
+        $this->postJson('/auth/password/confirm', [
+            'username_or_email' => 'admin',
+            'otp' => '654321',
+            'new_password' => 'ResetPass2',
+        ])->assertStatus(400)->assertExactJson(['detail' => 'OTP expired or not found']);
+
+        // Exhausted attempt counter blocks subsequent valid OTP submission
+        $this->seedOtp('admin@example.com', 'reset_password', '111222', 1);
+        $this->postJson('/auth/password/confirm', [
+            'username_or_email' => 'admin',
+            'otp' => '000000',
+            'new_password' => 'ResetPass3',
+        ])->assertStatus(400)->assertExactJson(['detail' => 'Invalid OTP. 0 attempts remaining']);
+        $this->postJson('/auth/password/confirm', [
+            'username_or_email' => 'admin',
+            'otp' => '111222',
+            'new_password' => 'ResetPass3',
+        ])->assertStatus(400)->assertExactJson(['detail' => 'Too many failed attempts']);
+
+        // Verified account cannot be resurrected or confirmed again via registration OTP
+        $now = Legacy::now();
+        DB::table('users')->insert([
+            'id' => 'u-pending', 'username' => 'pendinguser', 'email' => 'pending@example.com',
+            'display_name' => 'Pending', 'password_hash' => Passwords::hash('secret1'),
+            'role' => 'staff', 'is_verified' => 0, 'token_version' => 1,
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $this->seedOtp('pending@example.com', 'register', '222333');
+        $this->postJson('/auth/register/confirm', [
+            'email' => 'pending@example.com',
+            'otp' => '222333',
+        ])->assertOk()->assertJsonPath('user.username', 'pendinguser');
+
+        // Even with another unconsumed OTP row, confirming an already verified user is blocked
+        $this->seedOtp('pending@example.com', 'register', '444555');
+        $this->postJson('/auth/register/confirm', [
+            'email' => 'pending@example.com',
+            'otp' => '444555',
+        ])->assertStatus(400)->assertExactJson(['detail' => 'Account already verified']);
+
+        // Requesting registration OTP for an already verified email cannot overwrite the account
+        $this->postJson('/auth/register/request-otp', [
+            'username' => 'othername',
+            'email' => 'pending@example.com',
+            'display_name' => 'Hijack',
+            'password' => 'secret2',
+        ])->assertStatus(400)->assertExactJson(['detail' => 'Email already exists']);
+    }
+
+    public function test_login_whitespace_variants_share_rate_limit_bucket(): void
+    {
+        for ($i = 0; $i < 5; $i++) {
+            $this->postJson('/auth/login', ['username_or_email' => 'admin', 'password' => 'bad'])->assertStatus(401);
+        }
+        for ($i = 0; $i < 5; $i++) {
+            $this->postJson('/auth/login', ['username_or_email' => '  ADMIN  ', 'password' => 'bad'])->assertStatus(401);
+        }
+        $this->postJson('/auth/login', ['username_or_email' => ' admin', 'password' => 'admin123'])
+            ->assertStatus(429)
+            ->assertHeader('Retry-After');
+    }
+
+    public function test_passkey_request_otp_is_rate_limited(): void
+    {
+        $h = $this->token('u1');
+        for ($i = 0; $i < 5; $i++) {
+            $this->postJson('/auth/passkey/request-otp', ['password' => 'wrong'], $h)->assertStatus(401);
+        }
+        $this->postJson('/auth/passkey/request-otp', ['password' => 'admin123'], $h)
+            ->assertStatus(429)
+            ->assertHeader('Retry-After');
+    }
+
+    public function test_password_change_reset_and_logout_revoke_same_second_tokens(): void
+    {
+        // Same-second token issued at current timestamp (iat == T, tv == 1)
+        $login1 = $this->postJson('/auth/login', ['username_or_email' => 'admin', 'password' => 'admin123'])->assertOk();
+        $tok1 = ['Authorization' => 'Bearer '.$login1->json('access_token')];
+        $this->getJson('/auth/me', $tok1)->assertOk();
+
+        // 1. Change password bumps token_version -> immediate revocation
+        $this->postJson('/auth/change-password', [
+            'email' => 'admin@example.com',
+            'old_password' => 'admin123',
+            'new_password' => 'changed123',
+        ], $tok1)->assertOk();
+        $this->assertSame(2, (int) DB::table('users')->where('id', 'u1')->value('token_version'));
+        $this->getJson('/auth/me', $tok1)->assertStatus(401)->assertExactJson(['detail' => 'Token has been revoked']);
+
+        // 2. Password reset bumps token_version -> immediate revocation
+        $login2 = $this->postJson('/auth/login', ['username_or_email' => 'admin', 'password' => 'changed123'])->assertOk();
+        $tok2 = ['Authorization' => 'Bearer '.$login2->json('access_token')];
+        $this->getJson('/auth/me', $tok2)->assertOk();
+        $this->seedOtp('admin@example.com', 'reset_password', '777888');
+        $this->postJson('/auth/password/confirm', [
+            'username_or_email' => 'admin',
+            'otp' => '777888',
+            'new_password' => 'resetAgain123',
+        ])->assertOk();
+        $this->assertSame(3, (int) DB::table('users')->where('id', 'u1')->value('token_version'));
+        $this->getJson('/auth/me', $tok2)->assertStatus(401)->assertExactJson(['detail' => 'Token has been revoked']);
+
+        // 3. Logout bumps token_version -> immediate revocation
+        $login3 = $this->postJson('/auth/login', ['username_or_email' => 'nopk', 'password' => 'secret1'])->assertOk();
+        $tok3 = ['Authorization' => 'Bearer '.$login3->json('access_token')];
+        $this->getJson('/auth/me', $tok3)->assertOk();
+        $this->postJson('/auth/logout', [], $tok3)->assertOk()->assertExactJson(['message' => 'Logged out']);
+        $this->assertSame(2, (int) DB::table('users')->where('id', 'u2')->value('token_version'));
+        $this->getJson('/auth/me', $tok3)->assertStatus(401)->assertExactJson(['detail' => 'Token has been revoked']);
+    }
+
+    public function test_password_request_otp_does_not_leak_email_address(): void
+    {
+        config([
+            'khohang.smtp.host' => 'smtp.example.test',
+            'khohang.smtp.port' => 587,
+            'khohang.smtp.user' => 'noreply@example.test',
+            'khohang.smtp.pass' => 'secret-pass',
+            'khohang.smtp.from' => 'noreply@example.test',
+        ]);
+        $mailer = \Mockery::mock();
+        $mailer->shouldReceive('html')->once()->andReturnNull();
+        Mail::shouldReceive('purge')->once()->with('khohang_smtp');
+        Mail::shouldReceive('mailer')->once()->with('khohang_smtp')->andReturn($mailer);
+
+        $expected = ['message' => 'If the account exists, an OTP has been sent to the registered email'];
+
+        $this->postJson('/auth/password/request-otp', ['username_or_email' => 'admin'])
+            ->assertOk()
+            ->assertExactJson($expected)
+            ->assertJsonMissingPath('email');
+
+        $this->postJson('/auth/password/request-otp', ['username_or_email' => 'nonexistent_user'])
+            ->assertOk()
+            ->assertExactJson($expected)
+            ->assertJsonMissingPath('email');
+    }
+
+    public function test_register_rejects_local_upload_avatar_url(): void
+    {
+        foreach ([
+            '/uploads/avatars/victim.webp',
+            'javascript:alert(1)',
+            'data:image/png;base64,AAAA',
+        ] as $badAvatar) {
+            $this->postJson('/auth/register/request-otp', [
+                'username' => 'freshuser',
+                'email' => 'fresh@example.com',
+                'display_name' => 'Fresh',
+                'password' => 'secret123',
+                'avatar_url' => $badAvatar,
+            ])->assertStatus(400)->assertExactJson(['detail' => 'Invalid avatar_url: only http(s) URLs are allowed']);
+        }
+    }
+
+    public function test_user_controller_blocks_chatbot_message_and_avatar_idor(): void
+    {
+        $h1 = $this->token('u1');
+        $h2 = $this->token('u2');
+
+        // 1. Chatbot message IDOR: u2 cannot read, collide on ID, react to, or clear u1's bot history
+        $this->postJson('/chat/messages', [
+            'id' => 'bot-secret-1',
+            'conversation_id' => 'bot_u1',
+            'sender' => 'user',
+            'text' => 'confidential note',
+        ], $h1)->assertCreated();
+
+        $this->postJson('/chat/messages', [
+            'id' => 'bot-secret-1',
+            'conversation_id' => 'bot_u2',
+            'sender' => 'user',
+            'text' => 'probe collision',
+        ], $h2)->assertForbidden()->assertExactJson(['detail' => 'Access denied to this conversation']);
+
+        $this->getJson('/chat/messages/bot_u1', $h2)->assertForbidden();
+        $this->putJson('/chat/messages/bot-secret-1/reactions', ['reactions' => ['👍']], $h2)->assertForbidden();
+        $this->deleteJson('/chat/messages/bot_u1', [], $h2)->assertForbidden();
+
+        // 2. Avatar IDOR: u2 cannot hijack or delete u1's uploaded avatar file
+        [$avatarUpload, $avatarTmp] = $this->makeUploadedFile('avatar.png', $this->makePngBytes(), 'image/png');
+        $diskPath = null;
+        try {
+            $upload = $this->post('/users/me/avatar', ['file' => $avatarUpload], $h1)->assertOk();
+            $u1AvatarUrl = (string) $upload->json('avatar_url');
+            $diskPath = config('khohang.uploads_dir').'/avatars/'.basename($u1AvatarUrl);
+            $this->assertFileExists($diskPath);
+
+            $this->patchJson('/users/me', ['avatar_url' => $u1AvatarUrl], $h2)
+                ->assertStatus(400)
+                ->assertExactJson(['detail' => 'Invalid avatar_url: only http(s) URLs are allowed']);
+            $this->assertFileExists($diskPath);
+
+            // Even if another row pointed to the same path, refcount prevents unlinking u1's file
+            DB::table('users')->where('id', 'u2')->update(['avatar_url' => $u1AvatarUrl]);
+            $this->deleteJson('/users/me/avatar', [], $h2)->assertOk();
+            $this->assertFileExists($diskPath);
+        } finally {
+            @unlink($avatarTmp);
+            if ($diskPath !== null) {
+                @unlink($diskPath);
+            }
+        }
+    }
+
+    public function test_array_passkey_query_param_does_not_throw_500(): void
+    {
+        $h = $this->token('u1');
+        $this->putJson('/warehouses/1?passkey[]=1', ['name' => 'No500'], $h)
+            ->assertStatus(400)
+            ->assertExactJson(['detail' => 'Thiếu passkey (X-Passkey)']);
+        $this->deleteJson('/warehouses/1?passkey[]=1', [], $h)
+            ->assertStatus(400)
+            ->assertExactJson(['detail' => 'Thiếu passkey (X-Passkey)']);
+    }
+
+    public function test_polyglot_html_uploads_are_rejected_or_forced_to_safe_raster(): void
+    {
+        $h = $this->token('u1');
+        $createdFiles = [];
+        $tmpFiles = [];
+
+        try {
+            // Raw HTML payload rejected across upload endpoints
+            $htmlPayload = '<html><body><script>alert(1)</script></body></html>';
+            [$html1, $t1] = $this->makeUploadedFile('evil.html', $htmlPayload, 'text/html');
+            [$html2, $t2] = $this->makeUploadedFile('evil.html', $htmlPayload, 'text/html');
+            [$html3, $t3] = $this->makeUploadedFile('evil.html', $htmlPayload, 'text/html');
+            array_push($tmpFiles, $t1, $t2, $t3);
+
+            $this->post('/users/me/avatar', ['file' => $html1], $h)->assertStatus(400);
+            $this->post('/company/upload-logo', ['file' => $html2], $h)->assertStatus(400);
+            $this->post('/api/chatbot/files', ['file' => $html3], $h)->assertStatus(400);
+
+            // PNG + trailing HTML polyglot named evil.html is re-encoded to .webp on avatar upload
+            $polyglot = $this->makePngBytes(16, 16).'<script>alert(1)</script>';
+            [$polyAvatar, $t4] = $this->makeUploadedFile('evil.html', $polyglot, 'image/png');
+            $tmpFiles[] = $t4;
+            $avatarRes = $this->post('/users/me/avatar', ['file' => $polyAvatar], $h)->assertOk();
+            $avatarUrl = (string) $avatarRes->json('avatar_url');
+            $this->assertMatchesRegularExpression('#^/uploads/avatars/[0-9a-f-]{36}\.webp$#i', $avatarUrl);
+            $createdFiles[] = config('khohang.uploads_dir').'/avatars/'.basename($avatarUrl);
+
+            $served = $this->get($avatarUrl)->assertOk();
+            $served->assertHeader('X-Content-Type-Options', 'nosniff');
+            $served->assertHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+
+            // Square PNG polyglot named evil.html on company logo is forced to .png extension
+            [$polyLogo, $t5] = $this->makeUploadedFile('evil.html', $polyglot, 'image/png');
+            $tmpFiles[] = $t5;
+            $logoRes = $this->post('/company/upload-logo', ['file' => $polyLogo], $h)->assertOk();
+            $logoUrl = (string) $logoRes->json('logo_url');
+            $this->assertMatchesRegularExpression('#^/uploads/logos/[0-9a-f-]{36}\.png$#i', $logoUrl);
+            $createdFiles[] = config('khohang.uploads_dir').'/logos/'.basename($logoUrl);
+        } finally {
+            foreach (array_merge($createdFiles, $tmpFiles) as $path) {
+                @unlink($path);
+            }
+        }
+    }
+
+    public function test_user_search_escapes_sql_like_wildcards(): void
+    {
+        $h = $this->token('u1');
+        $this->getJson('/users?search=%', $h)->assertOk()->assertExactJson(['users' => []]);
+        $this->getJson('/users?search=_', $h)->assertOk()->assertExactJson(['users' => []]);
+        $this->getJson('/users?search=adm', $h)
+            ->assertOk()
+            ->assertJsonCount(1, 'users')
+            ->assertJsonPath('users.0.username', 'admin');
     }
 }
