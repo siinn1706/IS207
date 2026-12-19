@@ -13,6 +13,7 @@ use App\Support\Validate;
 use App\Support\ValidationFailed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\HeaderUtils;
 use Symfony\Component\Mime\MimeTypes;
@@ -29,6 +30,9 @@ class CoreController
 
     public function debugPaths()
     {
+        if (! config('app.debug')) {
+            Http::fail(404, 'Not Found');
+        }
         $data = config('khohang.data_dir');
         $up = config('khohang.uploads_dir');
         $count = fn ($d) => is_dir($d) ? count(array_diff(scandir($d), ['.', '..'])) : 0;
@@ -163,7 +167,8 @@ class CoreController
             DB::table('chatbot_config')->where('id', $c->id)->update(['avatar_url' => $url, 'updated_at' => Legacy::now()]);
         } catch (\Throwable $e) {
             @unlink($target);
-            Http::fail(500, 'Error uploading avatar: '.$e->getMessage());
+            Log::error('Failed to update chatbot avatar', ['exception' => $e]);
+            Http::fail(500, config('app.debug') ? 'Error uploading avatar: '.$e->getMessage() : 'Error uploading avatar');
         }
 
         if ($oldUrl) {
@@ -255,7 +260,8 @@ class CoreController
         } catch (QuotaExceeded $e) {
             Http::fail(429, $e->getMessage(), $e->retryAfter ? ['Retry-After' => (string) (int) $e->retryAfter] : []);
         } catch (\Throwable $e) {
-            Http::fail(500, 'Gemini error: '.$e->getMessage());
+            Log::error('Gemini chat request failed', ['exception' => $e]);
+            Http::fail(500, config('app.debug') ? 'Gemini error: '.$e->getMessage() : 'Gemini service error');
         }
     }
 
@@ -303,7 +309,8 @@ class CoreController
         try {
             [$content, $filename] = ExportService::excel($d);
         } catch (\Throwable $e) {
-            Http::fail(500, 'Export Excel error: '.$e->getMessage());
+            Log::error('Export Excel failed', ['exception' => $e]);
+            Http::fail(500, config('app.debug') ? 'Export Excel error: '.$e->getMessage() : 'Export Excel error');
         }
 
         return $this->exportResponse($content, $filename, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -318,7 +325,8 @@ class CoreController
         try {
             [$content, $filename] = ExportService::pdf($d);
         } catch (\Throwable $e) {
-            Http::fail(500, 'Export PDF error: '.$e->getMessage());
+            Log::error('Export PDF failed', ['exception' => $e]);
+            Http::fail(500, config('app.debug') ? 'Export PDF error: '.$e->getMessage() : 'Export PDF error');
         }
 
         return $this->exportResponse($content, $filename, 'application/pdf');

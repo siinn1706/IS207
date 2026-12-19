@@ -33,10 +33,27 @@ $get = function (string $key, $default = null) use ($legacyEnv) {
 
 $dataDir = $get('KHOHANG_DATA_DIR', dirname(__DIR__, 2).'/data');
 
+$defaultCorsOrigins = [
+    'http://localhost:5173',
+    'http://localhost:5174',
+    'http://localhost:4173',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:5174',
+    'http://127.0.0.1:4173',
+    'http://tauri.localhost',
+    'tauri://localhost',
+];
+$rawCorsOrigins = (string) $get('CORS_ALLOWED_ORIGINS', '');
+$parsedCorsOrigins = array_values(array_filter(
+    array_map('trim', explode(',', $rawCorsOrigins)),
+    static fn (string $o): bool => $o !== ''
+));
+
 return [
     'data_dir' => $dataDir,
     'uploads_dir' => $dataDir.'/uploads',
     'templates_dir' => $get('KHOHANG_TEMPLATES_DIR', dirname(__DIR__, 2).'/templates'),
+    'cors_allowed_origins' => $parsedCorsOrigins ?: $defaultCorsOrigins,
 
     'jwt_secret' => (string) $get('JWT_SECRET', ''),
     'jwt_exp_days' => max(1, (int) $get('JWT_EXP_DAYS', 7)),
