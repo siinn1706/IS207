@@ -4,6 +4,7 @@ namespace App\Realtime;
 
 use App\Support\Jwt;
 use App\Support\Legacy;
+use App\Support\Realtime;
 use Illuminate\Support\Facades\DB;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request;
@@ -22,6 +23,10 @@ use Workerman\Worker;
  */
 class RtServer
 {
+    private const INTERNAL_EVENT_ALLOWLIST = ['inventory:updated', 'user:kick'];
+
+    private const INTERNAL_REPLAY_WINDOW_SECONDS = 30;
+
     /** @var array<string, array<int, TcpConnection>> */
     private array $userConnections = [];
 
@@ -44,24 +49,80 @@ class RtServer
         $worker = new Worker("websocket://$host:$port");
         $worker->name = 'khohang-rt';
         $worker->count = 1;
+        $worker->onConnect = static function (TcpConnection $c): void {
+            $c->maxPackageSize = 262144;
+        };
         $worker->onWebSocketConnect = fn ($c, $r) => $self->onHandshake($c, $r);
         $worker->onMessage = fn ($c, $data) => $self->onMessage($c, (string) $data);
         $worker->onClose = fn ($c) => $self->disconnect($c);
         $worker->onWorkerStart = function () use ($self, $internalPort) {
             // HTTP app -> WS bridge (loopback only), same process => same registry.
             $inner = new Worker("text://127.0.0.1:$internalPort");
-            $inner->onMessage = function (TcpConnection $c, $line) use ($self) {
-                $msg = json_decode((string) $line, true);
-                if (is_array($msg) && isset($msg['type'])) {
-                    $self->broadcastSystemEvent((string) $msg['type'], (array) ($msg['data'] ?? []));
+            $inner->onConnect = static function (TcpConnection $c): void {
+                $c->maxPackageSize = 65536;
+            };
+            $inner->onMessage = function (TcpConnection $c, $line) use ($self): void {
+                try {
+                    $self->handleInternalMessage((string) $line);
+                } catch (\Throwable $e) {
+                    Worker::safeEcho('[WS] internal bridge error: '.$e->getMessage()."\n");
+                } finally {
+                    $c->close();
                 }
-                $c->close();
             };
             $inner->listen();
-            Timer::add(30, fn () => $self->heartbeat());
+            Timer::add(30, function () use ($self): void {
+                try {
+                    $self->heartbeat();
+                } catch (\Throwable $e) {
+                    Worker::safeEcho('[WS] heartbeat error: '.$e->getMessage()."\n");
+                }
+            });
         };
 
         return $worker;
+    }
+
+    private function handleInternalMessage(string $line): void
+    {
+        $outer = json_decode($line, true);
+        if (! is_array($outer) || ! is_string($outer['payload'] ?? null) || ! is_string($outer['sig'] ?? null)) {
+            return;
+        }
+        $expected = hash_hmac('sha256', $outer['payload'], Realtime::bridgeKey());
+        if (! hash_equals($expected, $outer['sig'])) {
+            return;
+        }
+        $msg = json_decode($outer['payload'], true);
+        if (! is_array($msg)) {
+            return;
+        }
+        $ts = $msg['ts'] ?? null;
+        if (! is_int($ts) || abs(time() - $ts) > self::INTERNAL_REPLAY_WINDOW_SECONDS) {
+            return;
+        }
+        $type = $msg['type'] ?? null;
+        $data = $msg['data'] ?? null;
+        if (! is_string($type) || ! is_array($data) || ! in_array($type, self::INTERNAL_EVENT_ALLOWLIST, true)) {
+            return;
+        }
+        if ($type === 'user:kick') {
+            $uid = $data['userId'] ?? null;
+            if (is_string($uid) && $uid !== '') {
+                $this->kickUser($uid);
+            }
+
+            return;
+        }
+        $this->broadcastSystemEvent($type, $data);
+    }
+
+    public function kickUser(string $userId): void
+    {
+        foreach ($this->userConnections[$userId] ?? [] as $c) {
+            $this->disconnect($c);
+            $c->close();
+        }
     }
 
     // ------------------------------------------------------------------ connection
@@ -98,38 +159,53 @@ class RtServer
 
     public function disconnect(TcpConnection $conn): void
     {
-        $uid = $this->connUser[$conn->id] ?? null;
-        if ($uid === null) {
-            return;
-        }
-        unset($this->userConnections[$uid][$conn->id]);
-        if (empty($this->userConnections[$uid])) {
-            unset($this->userConnections[$uid]);
-            $this->presence[$uid] = ['is_online' => false, 'last_seen_at' => Legacy::isoOffsetDt(Legacy::nowDt())];
-        }
-        foreach (array_keys($this->connRooms[$conn->id] ?? []) as $room) {
-            unset($this->roomConnections[$room][$conn->id]);
-            if (empty($this->roomConnections[$room])) {
-                unset($this->roomConnections[$room]);
+        try {
+            $uid = $this->connUser[$conn->id] ?? null;
+            if ($uid === null) {
+                return;
             }
+            unset($this->userConnections[$uid][$conn->id]);
+            if (empty($this->userConnections[$uid])) {
+                unset($this->userConnections[$uid]);
+                $this->presence[$uid] = ['is_online' => false, 'last_seen_at' => Legacy::isoOffsetDt(Legacy::nowDt())];
+            }
+            foreach (array_keys($this->connRooms[$conn->id] ?? []) as $room) {
+                unset($this->roomConnections[$room][$conn->id]);
+                if (empty($this->roomConnections[$room])) {
+                    unset($this->roomConnections[$room]);
+                }
+            }
+            unset($this->connUser[$conn->id], $this->connRooms[$conn->id]);
+        } catch (\Throwable $e) {
+            Worker::safeEcho('[WS] disconnect error: '.$e->getMessage()."\n");
         }
-        unset($this->connUser[$conn->id], $this->connRooms[$conn->id]);
     }
 
     private function heartbeat(): void
     {
-        foreach ($this->userConnections as $conns) {
-            foreach ($conns as $c) {
-                $this->toSocket($c, ['type' => 'ping']);
+        try {
+            foreach ($this->userConnections as $conns) {
+                foreach ($conns as $c) {
+                    $this->toSocket($c, ['type' => 'ping']);
+                }
             }
+        } catch (\Throwable $e) {
+            Worker::safeEcho('[WS] heartbeat error: '.$e->getMessage()."\n");
         }
     }
 
     // ------------------------------------------------------------------ sending
 
-    private static function encode(array $msg): string
+    private static function encode(array $msg): ?string
     {
-        return json_encode($msg, JSON_PRESERVE_ZERO_FRACTION);
+        $json = json_encode($msg, JSON_PRESERVE_ZERO_FRACTION);
+        if ($json === false) {
+            Worker::safeEcho('[WS] JSON encode error: '.json_last_error_msg()."\n");
+
+            return null;
+        }
+
+        return $json;
     }
 
     private function toSocket(TcpConnection $c, array $msg): void
@@ -139,7 +215,10 @@ class RtServer
 
             return;
         }
-        $c->send(self::encode($msg));
+        $encoded = self::encode($msg);
+        if ($encoded !== null) {
+            $c->send($encoded);
+        }
     }
 
     private function toUser(string $userId, array $msg): void

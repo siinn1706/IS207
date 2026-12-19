@@ -71,7 +71,7 @@ return [
     'gemini_fallback_model' => 'gemini-2.5-flash',
 
     // Realtime (Workerman) server
-    'ws_host' => $get('RT_WS_HOST', '0.0.0.0'),
+    'ws_host' => $get('RT_WS_HOST', '127.0.0.1'),
     'ws_port' => (int) $get('RT_WS_PORT', 8001),
     // Loopback-only port the HTTP app uses to push system events into the WS process
     'ws_internal_port' => (int) $get('RT_INTERNAL_PORT', 8002),
