@@ -93,7 +93,8 @@ class CatalogController
             $spec[$f] = ['str', 'default' => ''];
         }
         [$data] = Validate::body($r, $spec);
-        if (trim($data['name']) === '') {
+        $data['name'] = trim($data['name']);
+        if ($data['name'] === '') {
             Http::fail(400, 'Tên nhà cung cấp không được để trống');
         }
         if (DB::table('suppliers')->where('name', $data['name'])->exists()) {
@@ -119,8 +120,11 @@ class CatalogController
         [$data, $set] = Validate::body($r, $spec);
         $id = Http::pathInt($supplierId, 'supplier_id');
         $update = array_intersect_key($data, $set);
-        if (array_key_exists('name', $update) && ($update['name'] === null || trim($update['name']) === '')) {
-            Http::fail(400, 'Tên nhà cung cấp không được để trống');
+        if (array_key_exists('name', $update)) {
+            if ($update['name'] === null || trim($update['name']) === '') {
+                Http::fail(400, 'Tên nhà cung cấp không được để trống');
+            }
+            $update['name'] = trim($update['name']);
         }
         try {
             $updated = DB::transaction(function () use ($id, $update) {

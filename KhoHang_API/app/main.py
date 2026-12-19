@@ -443,76 +443,85 @@ def get_suppliers(
 
 @app.post("/suppliers", response_model=schemas.Supplier)
 def create_supplier(
-    supplier: schemas.SupplierCreate, 
+    supplier: schemas.SupplierCreate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager)
 ):
-    # Chủ kho và Trưởng kho có quyền thêm NCC
-    # current_user is a dict from JWT payload
-    pass  # No role restriction for now - any authenticated user can create suppliers
-    
-    existing = db.query(SupplierModel).filter(SupplierModel.name == supplier.name).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Nhà cung cấp đã tồn tại")
-    
-    db_supplier = SupplierModel(**supplier_schema_to_dict(supplier))
-    db.add(db_supplier)
-    db.commit()
-    db.refresh(db_supplier)
-    return supplier_model_to_schema(db_supplier)
+    trimmed_name = (supplier.name or "").strip()
+    if not trimmed_name:
+        raise HTTPException(status_code=400, detail="Tên nhà cung cấp không được để trống")
+
+    payload = supplier_schema_to_dict(supplier)
+    payload["name"] = trimmed_name
+
+    with immediate_transaction(db):
+        existing = db.query(SupplierModel).filter(SupplierModel.name == trimmed_name).first()
+        if existing:
+            raise HTTPException(status_code=400, detail="Nhà cung cấp đã tồn tại")
+
+        db_supplier = SupplierModel(**payload)
+        db.add(db_supplier)
+        db.flush()
+        result = supplier_model_to_schema(db_supplier)
+    return result
 
 
 @app.put("/suppliers/{supplier_id}", response_model=schemas.Supplier)
 def update_supplier(
-    supplier_id: int, 
-    supplier: schemas.SupplierUpdate, 
+    supplier_id: int,
+    supplier: schemas.SupplierUpdate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager)
 ):
-    db_supplier = db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
-    if not db_supplier:
-        raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
-
     update_data = supplier.model_dump(exclude_unset=True)
-    old_name = db_supplier.name
-    if "name" in update_data and update_data["name"] is not None and update_data["name"] != old_name:
-        dup = db.query(SupplierModel).filter(
-            SupplierModel.name == update_data["name"],
-            SupplierModel.id != supplier_id,
-        ).first()
-        if dup:
-            raise HTTPException(status_code=400, detail="Nhà cung cấp đã tồn tại")
+    if "name" in update_data:
+        raw_name = update_data["name"]
+        if raw_name is None or not str(raw_name).strip():
+            raise HTTPException(status_code=400, detail="Tên nhà cung cấp không được để trống")
+        update_data["name"] = str(raw_name).strip()
 
-    for key, value in update_data.items():
-        setattr(db_supplier, key, value)
-    db_supplier.updated_at = datetime.now(timezone.utc)
+    with immediate_transaction(db):
+        db_supplier = db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
+        if not db_supplier:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
 
-    if "name" in update_data and update_data["name"] is not None and update_data["name"] != old_name:
-        db.query(StockInRecordModel).filter(StockInRecordModel.supplier == old_name).update(
-            {StockInRecordModel.supplier: update_data["name"]},
-            synchronize_session=False,
-        )
+        old_name = db_supplier.name
+        if "name" in update_data and update_data["name"] != old_name:
+            dup = db.query(SupplierModel).filter(
+                SupplierModel.name == update_data["name"],
+                SupplierModel.id != supplier_id,
+            ).first()
+            if dup:
+                raise HTTPException(status_code=400, detail="Nhà cung cấp đã tồn tại")
 
-    db.commit()
-    db.refresh(db_supplier)
-    return supplier_model_to_schema(db_supplier)
+        for key, value in update_data.items():
+            setattr(db_supplier, key, value)
+        db_supplier.updated_at = datetime.now(timezone.utc)
+
+        if "name" in update_data and update_data["name"] != old_name:
+            db.query(StockInRecordModel).filter(StockInRecordModel.supplier == old_name).update(
+                {StockInRecordModel.supplier: update_data["name"]},
+                synchronize_session=False,
+            )
+
+        db.flush()
+        result = supplier_model_to_schema(db_supplier)
+    return result
 
 
 @app.delete("/suppliers/{supplier_id}", status_code=204)
 def delete_supplier(
-    supplier_id: int, 
+    supplier_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager_passkey)
 ):
-    # Chủ kho và Trưởng kho có quyền xóa NCC (cần passkey)
-    pass  # No role restriction for now - any authenticated user with passkey can delete suppliers
-    
-    db_supplier = db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
-    if not db_supplier:
-        raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
-    
-    db.delete(db_supplier)
-    db.commit()
+    with immediate_transaction(db):
+        db_supplier = db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
+        if not db_supplier:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhà cung cấp")
+
+        db.delete(db_supplier)
+        db.flush()
     return None
 
 
@@ -1450,125 +1459,150 @@ def get_active_warehouse(db: Session = Depends(get_db), current_user: dict = Dep
 
 @app.post("/warehouses", response_model=schemas.Warehouse)
 def create_warehouse(
-    data: schemas.WarehouseCreate, 
+    data: schemas.WarehouseCreate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
-    # Tất cả user đã đăng nhập đều có quyền tạo kho
-    existing = db.query(WarehouseModel).filter(WarehouseModel.code == data.code).first()
-    if existing:
-        raise HTTPException(status_code=400, detail=f"Mã kho '{data.code}' đã tồn tại")
-    
-    db_warehouse = WarehouseModel(**warehouse_schema_to_dict(data))
-    
-    active_count = db.query(WarehouseModel).filter(WarehouseModel.is_active == True).count()
-    if active_count == 0:
-        db_warehouse.is_active = True
-    
-    db.add(db_warehouse)
-    db.commit()
-    db.refresh(db_warehouse)
-    return warehouse_model_to_schema(db_warehouse)
+    trimmed_name = (data.name or "").strip()
+    trimmed_code = (data.code or "").strip()
+    if not trimmed_name:
+        raise HTTPException(status_code=400, detail="Tên kho không được để trống")
+    if not trimmed_code:
+        raise HTTPException(status_code=400, detail="Mã kho không được để trống")
+
+    payload = warehouse_schema_to_dict(data)
+    payload["name"] = trimmed_name
+    payload["code"] = trimmed_code
+
+    with immediate_transaction(db):
+        existing = db.query(WarehouseModel).filter(WarehouseModel.code == trimmed_code).first()
+        if existing:
+            raise HTTPException(status_code=400, detail=f"Mã kho '{trimmed_code}' đã tồn tại")
+
+        db_warehouse = WarehouseModel(**payload)
+
+        active_count = db.query(WarehouseModel).filter(WarehouseModel.is_active == True).count()
+        if active_count == 0:
+            db_warehouse.is_active = True
+
+        db.add(db_warehouse)
+        db.flush()
+        result = warehouse_model_to_schema(db_warehouse)
+    return result
 
 
 @app.put("/warehouses/{warehouse_id}", response_model=schemas.Warehouse)
 def update_warehouse(
-    warehouse_id: int, 
-    data: schemas.WarehouseUpdate, 
+    warehouse_id: int,
+    data: schemas.WarehouseUpdate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager_passkey)
 ):
-    db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
-    if not db_warehouse:
-        raise HTTPException(status_code=404, detail="Không tìm thấy kho")
-
-    old_code = db_warehouse.code
-    if data.code and data.code != old_code:
-        existing = db.query(WarehouseModel).filter(
-            WarehouseModel.code == data.code,
-            WarehouseModel.id != warehouse_id
-        ).first()
-        if existing:
-            raise HTTPException(status_code=400, detail=f"Mã kho '{data.code}' đã tồn tại")
-
     update_data = data.model_dump(exclude_unset=True)
-    if 'managers' in update_data and update_data['managers'] is not None:
-        update_data['managers'] = [m if isinstance(m, dict) else m.model_dump() for m in update_data['managers']]
+    if "name" in update_data:
+        raw_name = update_data["name"]
+        if raw_name is None or not str(raw_name).strip():
+            raise HTTPException(status_code=400, detail="Tên kho không được để trống")
+        update_data["name"] = str(raw_name).strip()
+    if "code" in update_data:
+        raw_code = update_data["code"]
+        if raw_code is None or not str(raw_code).strip():
+            raise HTTPException(status_code=400, detail="Mã kho không được để trống")
+        update_data["code"] = str(raw_code).strip()
 
-    for key, value in update_data.items():
-        if value is not None:
-            setattr(db_warehouse, key, value)
+    with immediate_transaction(db):
+        db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
+        if not db_warehouse:
+            raise HTTPException(status_code=404, detail="Không tìm thấy kho")
 
-    if data.code and data.code != old_code:
-        db.query(StockInRecordModel).filter(StockInRecordModel.warehouse_code == old_code).update(
-            {StockInRecordModel.warehouse_code: data.code},
-            synchronize_session=False,
-        )
-        db.query(StockOutRecordModel).filter(StockOutRecordModel.warehouse_code == old_code).update(
-            {StockOutRecordModel.warehouse_code: data.code},
-            synchronize_session=False,
-        )
-        db.query(StockTransactionModel).filter(StockTransactionModel.warehouse_code == old_code).update(
-            {StockTransactionModel.warehouse_code: data.code},
-            synchronize_session=False,
-        )
+        old_code = db_warehouse.code
+        new_code = update_data.get("code")
+        if new_code is not None and new_code != old_code:
+            existing = db.query(WarehouseModel).filter(
+                WarehouseModel.code == new_code,
+                WarehouseModel.id != warehouse_id
+            ).first()
+            if existing:
+                raise HTTPException(status_code=400, detail=f"Mã kho '{new_code}' đã tồn tại")
 
-    db_warehouse.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(db_warehouse)
-    return warehouse_model_to_schema(db_warehouse)
+        if 'managers' in update_data and update_data['managers'] is not None:
+            update_data['managers'] = [m if isinstance(m, dict) else m.model_dump() for m in update_data['managers']]
+
+        for key, value in update_data.items():
+            if value is not None:
+                setattr(db_warehouse, key, value)
+
+        if new_code is not None and new_code != old_code:
+            db.query(StockInRecordModel).filter(StockInRecordModel.warehouse_code == old_code).update(
+                {StockInRecordModel.warehouse_code: new_code},
+                synchronize_session=False,
+            )
+            db.query(StockOutRecordModel).filter(StockOutRecordModel.warehouse_code == old_code).update(
+                {StockOutRecordModel.warehouse_code: new_code},
+                synchronize_session=False,
+            )
+            db.query(StockTransactionModel).filter(StockTransactionModel.warehouse_code == old_code).update(
+                {StockTransactionModel.warehouse_code: new_code},
+                synchronize_session=False,
+            )
+
+        db_warehouse.updated_at = datetime.now(timezone.utc)
+        db.flush()
+        result = warehouse_model_to_schema(db_warehouse)
+    return result
 
 
 @app.delete("/warehouses/{warehouse_id}")
 def delete_warehouse(
-    warehouse_id: int, 
+    warehouse_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin_passkey)
 ):
-    db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
-    if not db_warehouse:
-        raise HTTPException(status_code=404, detail="Không tìm thấy kho")
+    with immediate_transaction(db):
+        db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
+        if not db_warehouse:
+            raise HTTPException(status_code=404, detail="Không tìm thấy kho")
 
-    wh_code = db_warehouse.code
-    has_refs = (
-        db.query(StockInRecordModel).filter(StockInRecordModel.warehouse_code == wh_code).first()
-        or db.query(StockOutRecordModel).filter(StockOutRecordModel.warehouse_code == wh_code).first()
-        or db.query(StockTransactionModel).filter(StockTransactionModel.warehouse_code == wh_code).first()
-    )
-    if has_refs:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Không thể xóa kho '{wh_code}' vì vẫn còn phiếu hoặc giao dịch liên quan",
+        wh_code = db_warehouse.code
+        has_refs = (
+            db.query(StockInRecordModel).filter(StockInRecordModel.warehouse_code == wh_code).first()
+            or db.query(StockOutRecordModel).filter(StockOutRecordModel.warehouse_code == wh_code).first()
+            or db.query(StockTransactionModel).filter(StockTransactionModel.warehouse_code == wh_code).first()
         )
+        if has_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Không thể xóa kho '{wh_code}' vì vẫn còn phiếu hoặc giao dịch liên quan",
+            )
 
-    was_active = db_warehouse.is_active
-    db.delete(db_warehouse)
-    db.flush()
+        was_active = db_warehouse.is_active
+        db.delete(db_warehouse)
+        db.flush()
 
-    if was_active:
-        first_warehouse = db.query(WarehouseModel).first()
-        if first_warehouse:
-            first_warehouse.is_active = True
+        if was_active:
+            first_warehouse = db.query(WarehouseModel).first()
+            if first_warehouse:
+                first_warehouse.is_active = True
+        db.flush()
 
-    db.commit()
     return {"message": "Đã xóa kho"}
 
 
 @app.put("/warehouses/{warehouse_id}/set-active")
 def set_active_warehouse(
-    warehouse_id: int, 
+    warehouse_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_manager)
 ):
-    # Any authenticated user can set active warehouse
-    db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
-    if not db_warehouse:
-        raise HTTPException(status_code=404, detail="Không tìm thấy kho")
-    
-    db.query(WarehouseModel).update({WarehouseModel.is_active: False})
-    db_warehouse.is_active = True
-    db.commit()
-    
+    with immediate_transaction(db):
+        db_warehouse = db.query(WarehouseModel).filter(WarehouseModel.id == warehouse_id).first()
+        if not db_warehouse:
+            raise HTTPException(status_code=404, detail="Không tìm thấy kho")
+
+        db.query(WarehouseModel).update({WarehouseModel.is_active: False})
+        db_warehouse.is_active = True
+        db.flush()
+
     return {"message": "Đã đổi kho active", "warehouse_id": warehouse_id}
 
 

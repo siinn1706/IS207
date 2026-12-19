@@ -304,6 +304,14 @@ class StockController
             'name' => 'str', 'code' => 'str', 'address' => ['str', 'default' => ''], 'phone' => ['str', 'default' => ''],
             'managers' => self::MANAGER + ['default' => []], 'notes' => ['str', 'default' => ''],
         ]);
+        $data['name'] = trim($data['name']);
+        $data['code'] = trim($data['code']);
+        if ($data['name'] === '') {
+            Http::fail(400, 'Tên kho không được để trống');
+        }
+        if ($data['code'] === '') {
+            Http::fail(400, 'Mã kho không được để trống');
+        }
         if (DB::table('warehouses')->where('code', $data['code'])->exists()) {
             Http::fail(400, "Mã kho '{$data['code']}' đã tồn tại");
         }
@@ -326,15 +334,24 @@ class StockController
             'notes' => ['?str', 'default' => null],
         ]);
         $id = Http::pathInt($warehouseId, 'warehouse_id');
-        if ($data['code'] !== null && trim($data['code']) === '') {
-            Http::fail(400, 'Mã kho không được để trống');
+        if (array_key_exists('name', $set)) {
+            if ($data['name'] === null || trim($data['name']) === '') {
+                Http::fail(400, 'Tên kho không được để trống');
+            }
+            $data['name'] = trim($data['name']);
+        }
+        if (array_key_exists('code', $set)) {
+            if ($data['code'] === null || trim($data['code']) === '') {
+                Http::fail(400, 'Mã kho không được để trống');
+            }
+            $data['code'] = trim($data['code']);
         }
         $updated = DB::transaction(function () use ($id, $data, $set) {
             $w = DB::table('warehouses')->find($id);
             if (! $w) {
                 Http::fail(404, 'Không tìm thấy kho');
             }
-            $newCode = $data['code'];
+            $newCode = array_key_exists('code', $set) ? $data['code'] : null;
             if ($newCode !== null && $newCode !== '' && $newCode !== $w->code
                 && DB::table('warehouses')->where('code', $newCode)->where('id', '!=', $id)->exists()) {
                 Http::fail(400, "Mã kho '$newCode' đã tồn tại");
