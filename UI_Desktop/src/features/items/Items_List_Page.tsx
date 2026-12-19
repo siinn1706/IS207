@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { apiGetItems, apiCreateItem, apiUpdateItem, apiDeleteItem, Item } from '../../app/api_client';
+import { useEffect, useRef, useState } from 'react';
+import { ApiError, apiGetItems, apiCreateItem, apiUpdateItem, apiDeleteItem, Item } from '../../app/api_client';
 import Icon from '../../components/ui/Icon';
 import Modal from '../../components/ui/Modal';
 import CustomSelect from '../../components/ui/CustomSelect';
@@ -97,6 +97,10 @@ export default function Items_List_Page() {
   const [selectedItem, setSelectedItem] = useState<Item | null>(null);
   const [formData, setFormData] = useState<ItemFormData>(emptyFormData);
   const [formErrors, setFormErrors] = useState<Partial<ItemFormData>>({});
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [passkeyRetryAfter, setPasskeyRetryAfter] = useState<number | null>(null);
 
   const [filterCategory, setFilterCategory] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'expiring' | 'expired' | 'low-stock'>('all');
@@ -166,8 +170,8 @@ export default function Items_List_Page() {
       unit: item.unit,
       price: item.price.toString(),
       category: item.category,
-      expiry_date: item.expiry_date || '',
-      min_stock: item.min_stock?.toString() || '',
+      expiry_date: item.expiry_date ? item.expiry_date.slice(0, 10) : '',
+      min_stock: item.min_stock != null ? item.min_stock.toString() : '',
       description: item.description || '',
     });
     setFormErrors({});
@@ -180,7 +184,7 @@ export default function Items_List_Page() {
   };
 
   const handleAdd = async () => {
-    if (!validateForm()) return;
+    if (isSubmittingRef.current || !validateForm()) return;
 
     const newItem: Omit<Item, 'id'> = {
       name: formData.name.trim(),
@@ -190,70 +194,95 @@ export default function Items_List_Page() {
       price: parseFloat(formData.price),
       category: formData.category,
       expiry_date: formData.expiry_date || undefined,
-      min_stock: formData.min_stock ? parseInt(formData.min_stock) : undefined,
+      min_stock: formData.min_stock !== '' ? parseInt(formData.min_stock, 10) : undefined,
       description: formData.description.trim() || undefined,
     };
 
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
     try {
       const created = await apiCreateItem(newItem);
-      setItems([...items, created]);
+      setItems((prev) => [...prev, created]);
       setShowAddModal(false);
       showToast.success('Thêm hàng hoá thành công!');
     } catch (e: any) {
       console.error("Error creating item:", e);
       showToast.error('Lỗi khi lưu: ' + (e.message || "Unknown error"));
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   const handleUpdate = async () => {
-    if (!selectedItem || !validateForm()) return;
+    if (isSubmittingRef.current || !selectedItem || !validateForm()) return;
 
-    const updatedData: Partial<Item> = {
+    const updatedData: Record<string, unknown> = {
       name: formData.name.trim(),
       sku: formData.sku.trim().toUpperCase(),
       unit: capitalizeUnit(formData.unit),
       price: parseFloat(formData.price),
       category: formData.category,
-      expiry_date: formData.expiry_date || undefined,
-      min_stock: formData.min_stock ? parseInt(formData.min_stock) : undefined,
-      description: formData.description.trim() || undefined,
+      expiry_date: formData.expiry_date ? formData.expiry_date.slice(0, 10) : null,
+      min_stock: formData.min_stock !== '' ? parseInt(formData.min_stock, 10) : null,
+      description: formData.description.trim() || null,
     };
 
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
     try {
-      await apiUpdateItem(selectedItem.id.toString(), updatedData);
-      
-      const updatedItem = { ...selectedItem, ...updatedData };
-      setItems(items.map(item => item.id === selectedItem.id ? updatedItem : item));
+      const updatedItem = await apiUpdateItem(selectedItem.id.toString(), updatedData);
+      setItems((prev) => prev.map((item) => (item.id === selectedItem.id ? updatedItem : item)));
       setShowEditModal(false);
       showToast.success('Cập nhật thành công!');
     } catch (e: any) {
-       console.error("Error updating item:", e);
-       showToast.error('Không thể cập nhật: ' + (e.message || "Unknown error"));
+      console.error("Error updating item:", e);
+      showToast.error('Không thể cập nhật: ' + (e.message || "Unknown error"));
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   const handleDeleteClick = () => {
     setShowDeleteModal(false);
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
     setShowPasskeyModal(true);
   };
   
   const handlePasskeyConfirm = async (passkey: string) => {
-    if (!selectedItem) return;
+    if (isSubmittingRef.current || !selectedItem) return;
 
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
     try {
       await apiDeleteItem(selectedItem.id.toString(), passkey);
-      setItems(items.filter(item => item.id !== selectedItem.id));
+      setItems((prev) => prev.filter((item) => item.id !== selectedItem.id));
       setShowPasskeyModal(false);
+      setSelectedItem(null);
       showToast.success('Đã xóa hàng hoá khỏi DB!');
     } catch (e: any) {
-       console.error("Error deleting item:", e);
-       showToast.error('Không thể xóa: ' + (e.message || "Unknown error"));
+      console.error("Error deleting item:", e);
+      const msg = e?.message || 'Không thể xóa hàng hoá';
+      setPasskeyError(msg);
+      if (e instanceof ApiError && e.status === 429) {
+        setPasskeyRetryAfter(e.retryAfter ?? 60);
+      }
+      showToast.error('Không thể xóa: ' + msg);
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
   
   const handlePasskeyCancel = () => {
     setShowPasskeyModal(false);
     setSelectedItem(null);
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
   };
 
   // Filter items
@@ -283,7 +312,7 @@ export default function Items_List_Page() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <h1 className="text-[24px] font-semibold text-[var(--text-1)]">Danh sách hàng hoá</h1>
-        <button onClick={handleOpenAdd} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity flex items-center gap-2">
+        <button data-shortcut="add" onClick={handleOpenAdd} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity flex items-center gap-2">
           <Icon name="plus" size="sm" className="text-white" />
           Thêm hàng hoá
         </button>
@@ -427,9 +456,9 @@ export default function Items_List_Page() {
                 <div><label className={labelClass}>Giá bán (₫) <span className="text-[var(--danger)]">*</span></label><input type="number" value={formData.price} onChange={(e) => setFormData({ ...formData, price: e.target.value })} className={inputClass} placeholder="VD: 100000" min="0" />{formErrors.price && <p className={errorClass}>{formErrors.price}</p>}</div>
                 <div><label className={labelClass}>Mức tồn kho tối thiểu</label><input type="number" value={formData.min_stock} onChange={(e) => setFormData({ ...formData, min_stock: e.target.value })} className={inputClass} placeholder="VD: 10" min="0" /></div>
             </div>
-            <div><label className={labelClass}>Hạn sử dụng</label><DatePicker value={formData.expiry_date} onChange={(date) => setFormData({ ...formData, expiry_date: date })} placeholder="Chọn ngày" className="w-full md:w-1/2" /></div>
+            <div><label className={labelClass}>Hạn sử dụng</label><DatePicker value={formData.expiry_date} onChange={(date) => setFormData({ ...formData, expiry_date: date })} allowFuture={true} placeholder="Chọn ngày" className="w-full md:w-1/2" /></div>
             <div><label className={labelClass}>Mô tả</label><textarea value={formData.description} onChange={(e) => setFormData({ ...formData, description: e.target.value })} rows={3} className={`${inputClass} h-auto min-h-[80px] py-3 resize-none`} placeholder="Mô tả..." /></div>
-            <div className="flex gap-3 justify-end pt-2"><button type="button" onClick={() => setShowAddModal(false)} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors">Hủy</button><button type="button" onClick={handleAdd} className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity">Thêm hàng hoá</button></div>
+            <div className="flex gap-3 justify-end pt-2"><button type="button" onClick={() => setShowAddModal(false)} disabled={isSubmitting} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors disabled:opacity-50">Hủy</button><button type="button" onClick={handleAdd} disabled={isSubmitting} className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--success)] text-white font-medium hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed">{isSubmitting ? 'Đang lưu...' : 'Thêm hàng hoá'}</button></div>
         </div>
       </Modal>
 
@@ -447,9 +476,9 @@ export default function Items_List_Page() {
                 <div><label className={labelClass}>Giá bán (₫) <span className="text-[var(--danger)]">*</span></label><input type="number" value={formData.price} onChange={(e) => setFormData({ ...formData, price: e.target.value })} className={inputClass} min="0" />{formErrors.price && <p className={errorClass}>{formErrors.price}</p>}</div>
                 <div><label className={labelClass}>Mức tồn kho tối thiểu</label><input type="number" value={formData.min_stock} onChange={(e) => setFormData({ ...formData, min_stock: e.target.value })} className={inputClass} min="0" /></div>
             </div>
-            <div><label className={labelClass}>Hạn sử dụng</label><DatePicker value={formData.expiry_date} onChange={(date) => setFormData({ ...formData, expiry_date: date })} placeholder="Chọn ngày" className="w-full md:w-1/2" /></div>
+            <div><label className={labelClass}>Hạn sử dụng</label><DatePicker value={formData.expiry_date} onChange={(date) => setFormData({ ...formData, expiry_date: date })} allowFuture={true} placeholder="Chọn ngày" className="w-full md:w-1/2" /></div>
             <div><label className={labelClass}>Mô tả</label><textarea value={formData.description} onChange={(e) => setFormData({ ...formData, description: e.target.value })} rows={3} className={`${inputClass} h-auto min-h-[80px] py-3 resize-none`} /></div>
-            <div className="flex gap-3 justify-end pt-2"><button type="button" onClick={() => setShowEditModal(false)} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors">Hủy</button><button type="button" onClick={handleUpdate} className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--primary)] text-white font-medium hover:opacity-90 transition-opacity">Lưu thay đổi</button></div>
+            <div className="flex gap-3 justify-end pt-2"><button type="button" onClick={() => setShowEditModal(false)} disabled={isSubmitting} className="h-11 px-6 rounded-[var(--radius-md)] bg-[var(--surface-2)] text-[var(--text-2)] font-medium border border-[var(--border)] hover:border-[var(--border-hover)] transition-colors disabled:opacity-50">Hủy</button><button type="button" onClick={handleUpdate} disabled={isSubmitting} className="h-11 px-8 rounded-[var(--radius-md)] bg-[var(--primary)] text-white font-medium hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed">{isSubmitting ? 'Đang lưu...' : 'Lưu thay đổi'}</button></div>
         </div>
       </Modal>
 
@@ -468,6 +497,9 @@ export default function Items_List_Page() {
         isOpen={showPasskeyModal}
         onClose={handlePasskeyCancel}
         onConfirm={handlePasskeyConfirm}
+        loading={isSubmitting}
+        error={passkeyError}
+        retryAfter={passkeyRetryAfter}
         title="Xác nhận xóa hàng hóa"
         message={`Nhập Passkey 6 chữ số để xóa "${selectedItem?.name}"`}
       />

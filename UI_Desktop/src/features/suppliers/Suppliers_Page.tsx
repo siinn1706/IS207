@@ -1,8 +1,7 @@
 /** Suppliers_Page.tsx - Quản lý nhà cung cấp */
 
-import { useEffect, useState } from 'react';
-import { apiGetSuppliers, apiCreateSupplier, apiUpdateSupplier, apiDeleteSupplier, apiGetSupplierTransactions, Supplier, SupplierTransactions } from '../../app/api_client';
-import { useUIStore } from '../../state/ui_store';
+import { useEffect, useRef, useState } from 'react';
+import { ApiError, apiGetSuppliers, apiCreateSupplier, apiUpdateSupplier, apiDeleteSupplier, apiGetSupplierTransactions, Supplier, SupplierTransactions } from '../../app/api_client';
 import Modal from '../../components/ui/Modal';
 import PasskeyModal from '../../components/ui/PasskeyModal';
 import Icon from '../../components/ui/Icon';
@@ -47,9 +46,16 @@ export default function Suppliers_Page() {
   const [showDeletePasskeyModal, setShowDeletePasskeyModal] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<number | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [passkeyRetryAfter, setPasskeyRetryAfter] = useState<number | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     loadSuppliers();
+    return () => {
+      detailAbortRef.current?.abort();
+    };
   }, []);
   
   const loadSuppliers = async () => {
@@ -103,21 +109,23 @@ export default function Suppliers_Page() {
   };
   
   const handleSubmit = async () => {
+    if (isSubmittingRef.current) return;
     if (!formData.name.trim()) {
       showToast.warning('Vui lòng nhập tên nhà cung cấp!');
       return;
     }
     
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       if (editingSupplier) {
         // Call API update
         const updated = await apiUpdateSupplier(Number(editingSupplier.id), formData);
-        setSuppliers(suppliers.map(s => s.id === editingSupplier.id ? updated : s));
+        setSuppliers((prev) => prev.map((s) => (s.id === editingSupplier.id ? updated : s)));
         showToast.success('Đã cập nhật nhà cung cấp thành công!');
       } else {
         const newSupplier = await apiCreateSupplier(formData);
-        setSuppliers([...suppliers, newSupplier]);
+        setSuppliers((prev) => [...prev, newSupplier]);
         showToast.success('Đã thêm nhà cung cấp thành công!');
       }
       setShowFormModal(false);
@@ -126,11 +134,16 @@ export default function Suppliers_Page() {
       console.error('Submit supplier error:', error);
       showToast.error(error instanceof Error ? error.message : 'Không thể lưu nhà cung cấp!');
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
   
   const handleViewDetail = async (supplier: Supplier) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+
     setSelectedSupplier(supplier);
     setShowDetailModal(true);
     setActiveTab('info');
@@ -139,35 +152,50 @@ export default function Suppliers_Page() {
     // Load transaction history
     setLoadingTransactions(true);
     try {
-      const transactions = await apiGetSupplierTransactions(Number(supplier.id));
+      const transactions = await apiGetSupplierTransactions(Number(supplier.id), controller.signal);
+      if (controller.signal.aborted) return;
       setSupplierTransactions(transactions);
-    } catch (error) {
+    } catch (error: any) {
+      if (error?.name === 'AbortError' || controller.signal.aborted) return;
       console.error('Load transactions error:', error);
     } finally {
-      setLoadingTransactions(false);
+      if (!controller.signal.aborted) {
+        setLoadingTransactions(false);
+      }
     }
   };
   
   const handleDelete = (_id: string) => {
     if (!confirm('Bạn có chắc muốn xóa nhà cung cấp này?')) return;
     setPendingDeleteId(Number(_id));
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
     setShowDeletePasskeyModal(true);
   };
   
   const handleDeleteConfirm = async (passkey: string) => {
-    if (!pendingDeleteId) return;
+    if (isSubmittingRef.current || !pendingDeleteId) return;
     
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
     try {
       await apiDeleteSupplier(pendingDeleteId, passkey);
-      setSuppliers(suppliers.filter(s => Number(s.id) !== pendingDeleteId));
+      setSuppliers((prev) => prev.filter((s) => Number(s.id) !== pendingDeleteId));
       showToast.success('Đã xóa nhà cung cấp thành công!');
       setShowDeletePasskeyModal(false);
       setPendingDeleteId(null);
-    } catch (error) {
+    } catch (error: any) {
       console.error('Delete supplier error:', error);
-      showToast.error(error instanceof Error ? error.message : 'Không thể xóa nhà cung cấp!');
+      const msg = error instanceof Error ? error.message : 'Không thể xóa nhà cung cấp!';
+      setPasskeyError(msg);
+      if (error instanceof ApiError && error.status === 429) {
+        setPasskeyRetryAfter(error.retryAfter ?? 60);
+      }
+      showToast.error(msg);
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -175,6 +203,8 @@ export default function Suppliers_Page() {
   const handleDeleteCancel = () => {
     setShowDeletePasskeyModal(false);
     setPendingDeleteId(null);
+    setPasskeyError(null);
+    setPasskeyRetryAfter(null);
   };
 
   return (
@@ -186,6 +216,7 @@ export default function Suppliers_Page() {
           <p className="text-[var(--text-3)] text-sm mt-1">Quản lý thông tin nhà cung cấp</p>
         </div>
         <button 
+          data-shortcut="add"
           onClick={handleOpenAddModal}
           className="h-11 px-6 rounded-[var(--radius-lg)] bg-[var(--primary)] text-white font-semibold transition-all duration-[180ms] hover:opacity-90 active:scale-[0.98] flex items-center gap-2"
         >
@@ -375,19 +406,23 @@ export default function Suppliers_Page() {
           {/* Buttons */}
           <div className="flex gap-3 pt-4">
             <button
+              type="button"
               onClick={() => {
                 setShowFormModal(false);
                 resetForm();
               }}
-              className="flex-1 h-10 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] hover:bg-[var(--surface-3)] transition-colors font-medium"
+              disabled={isSubmitting}
+              className="flex-1 h-10 rounded-xl border bg-[var(--surface-2)] border-[var(--border)] hover:bg-[var(--surface-3)] transition-colors font-medium disabled:opacity-50"
             >
               Hủy
             </button>
             <button
+              type="button"
               onClick={handleSubmit}
-              className="flex-1 h-10 rounded-xl bg-[var(--primary)] text-white font-semibold hover:opacity-90 transition-opacity"
+              disabled={isSubmitting}
+              className="flex-1 h-10 rounded-xl bg-[var(--primary)] text-white font-semibold hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {editingSupplier ? 'Cập nhật' : 'Thêm mới'}
+              {isSubmitting ? 'Đang lưu...' : editingSupplier ? 'Cập nhật' : 'Thêm mới'}
             </button>
           </div>
         </div>
@@ -396,7 +431,10 @@ export default function Suppliers_Page() {
       {/* Detail Modal - Chi tiết đầy đủ với lịch sử giao dịch */}
       <Modal
         isOpen={showDetailModal}
-        onClose={() => setShowDetailModal(false)}
+        onClose={() => {
+          detailAbortRef.current?.abort();
+          setShowDetailModal(false);
+        }}
         title={`Chi tiết nhà cung cấp: ${selectedSupplier?.name || ''}`}
         size="xl"
       >
@@ -659,6 +697,8 @@ export default function Suppliers_Page() {
         title="Xác nhận xóa nhà cung cấp"
         description="Nhập mã PIN bảo mật để xác nhận xóa nhà cung cấp này. Thao tác không thể hoàn tác."
         loading={isSubmitting}
+        error={passkeyError}
+        retryAfter={passkeyRetryAfter}
       />
     </div>
   );
