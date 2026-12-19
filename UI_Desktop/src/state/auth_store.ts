@@ -116,7 +116,7 @@ export const useAuthStore = create<AuthState>()(
       refreshUser: (user) =>
         set((state) => ({
           ...state,
-          user,
+          user: state.user ? { ...state.user, ...user } : user,
         })),
     }),
     {
