@@ -625,20 +625,19 @@ def create_item(
         raise HTTPException(status_code=400, detail="Giá nhập không hợp lệ")
     image_url = _validate_item_image_url(item.image_url)
     expiry_dt = _parse_item_expiry_date(item.expiry_date)
-    if item.supplier_id is not None and not db.query(SupplierModel).filter(SupplierModel.id == item.supplier_id).first():
-        raise HTTPException(status_code=400, detail="Không tìm thấy nhà cung cấp")
-    existing = db.query(ItemModel).filter(ItemModel.sku == item.sku).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="SKU đã tồn tại")
-    
     payload = item_schema_to_dict(item)
     payload["image_url"] = image_url
     payload["expiry_date"] = expiry_dt
     payload["description"] = payload.get("description") or ""
-    db_item = ItemModel(**payload)
-    db.add(db_item)
-    db.commit()
-    db.refresh(db_item)
+    with immediate_transaction(db):
+        if item.supplier_id is not None and not db.query(SupplierModel).filter(SupplierModel.id == item.supplier_id).first():
+            raise HTTPException(status_code=400, detail="Không tìm thấy nhà cung cấp")
+        existing = db.query(ItemModel).filter(ItemModel.sku == item.sku).first()
+        if existing:
+            raise HTTPException(status_code=400, detail="SKU đã tồn tại")
+        db_item = ItemModel(**payload)
+        db.add(db_item)
+        db.flush()
     return item_model_to_schema(db_item)
 
 
@@ -671,13 +670,16 @@ async def upload_item_image_for_item(
     filename = f"{uuid.uuid4()}.webp"
     dest = ITEM_IMAGES_DIR / filename
     _convert_item_image_to_webp(contents, dest)
-    old_url = db_item.image_url
     new_url = f"/uploads/items/{filename}"
     try:
-        db_item.image_url = new_url
-        db_item.updated_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(db_item)
+        with immediate_transaction(db):
+            target_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
+            if not target_item:
+                raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
+            old_url = target_item.image_url
+            target_item.image_url = new_url
+            target_item.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.flush()
     except Exception:
         dest.unlink(missing_ok=True)
         raise
@@ -686,7 +688,7 @@ async def upload_item_image_for_item(
     return {
         "image_url": new_url,
         "filename": filename,
-        "item": item_model_to_schema(db_item),
+        "item": item_model_to_schema(target_item),
     }
 
 
@@ -697,18 +699,7 @@ def update_item(
     db: Session = Depends(get_db),
     current_user: AuthUserModel = Depends(require_manager)
 ):
-    db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
-    if not db_item:
-        raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
-    
     update_data = item.model_dump(exclude_unset=True)
-    if (
-        "quantity" in update_data
-        and update_data["quantity"] is not None
-        and int(update_data["quantity"]) != int(db_item.quantity or 0)
-        and not has_permission(current_user.get("role", ""), "admin")
-    ):
-        raise HTTPException(status_code=403, detail="Chỉ admin mới được điều chỉnh trực tiếp số lượng tồn kho")
     for col in ("name", "sku", "unit", "price", "category"):
         if col in update_data and update_data[col] is None:
             raise HTTPException(status_code=400, detail=f"Trường '{col}' không được để trống")
@@ -717,25 +708,36 @@ def update_item(
     if "purchase_price" in update_data and update_data["purchase_price"] is not None:
         if not math.isfinite(update_data["purchase_price"]) or update_data["purchase_price"] < 0:
             raise HTTPException(status_code=400, detail="Giá nhập không hợp lệ")
-    if "supplier_id" in update_data and update_data["supplier_id"] is not None:
-        if not db.query(SupplierModel).filter(SupplierModel.id == update_data["supplier_id"]).first():
-            raise HTTPException(status_code=400, detail="Không tìm thấy nhà cung cấp")
     if "image_url" in update_data:
         update_data["image_url"] = _validate_item_image_url(update_data["image_url"])
     if "expiry_date" in update_data:
         update_data["expiry_date"] = _parse_item_expiry_date(update_data["expiry_date"])
-    if 'sku' in update_data and update_data['sku'] != db_item.sku:
-        existing = db.query(ItemModel).filter(ItemModel.sku == update_data['sku']).first()
-        if existing:
-            raise HTTPException(status_code=400, detail="SKU đã tồn tại")
-    
-    old_image_url = db_item.image_url
-    for key, value in update_data.items():
-        setattr(db_item, key, value)
-    
-    db_item.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(db_item)
+
+    with immediate_transaction(db):
+        db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
+        if not db_item:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
+        if (
+            "quantity" in update_data
+            and update_data["quantity"] is not None
+            and int(update_data["quantity"]) != int(db_item.quantity or 0)
+            and not has_permission(current_user.get("role", ""), "admin")
+        ):
+            raise HTTPException(status_code=403, detail="Chỉ admin mới được điều chỉnh trực tiếp số lượng tồn kho")
+        if "supplier_id" in update_data and update_data["supplier_id"] is not None:
+            if not db.query(SupplierModel).filter(SupplierModel.id == update_data["supplier_id"]).first():
+                raise HTTPException(status_code=400, detail="Không tìm thấy nhà cung cấp")
+        if 'sku' in update_data and update_data['sku'] != db_item.sku:
+            existing = db.query(ItemModel).filter(ItemModel.sku == update_data['sku']).first()
+            if existing:
+                raise HTTPException(status_code=400, detail="SKU đã tồn tại")
+
+        old_image_url = db_item.image_url
+        for key, value in update_data.items():
+            setattr(db_item, key, value)
+        db_item.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
+
     if "image_url" in update_data and old_image_url != db_item.image_url:
         _safe_unlink_item_image(db, old_image_url)
     return item_model_to_schema(db_item)
@@ -747,17 +749,18 @@ def delete_item(
     db: Session = Depends(get_db),
     current_user: AuthUserModel = Depends(require_manager_passkey)
 ):
-    db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
-    if not db_item:
-        raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
+    with immediate_transaction(db):
+        db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
+        if not db_item:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
 
-    has_tx = db.query(StockTransactionModel).filter(StockTransactionModel.item_id == item_id).first()
-    if has_tx:
-        raise HTTPException(status_code=409, detail="Không thể xóa hàng hoá đã có lịch sử giao dịch")
+        has_tx = db.query(StockTransactionModel).filter(StockTransactionModel.item_id == item_id).first()
+        if has_tx:
+            raise HTTPException(status_code=409, detail="Không thể xóa hàng hoá đã có lịch sử giao dịch")
 
-    old_image_url = db_item.image_url
-    db.delete(db_item)
-    db.commit()
+        old_image_url = db_item.image_url
+        db.delete(db_item)
+        db.flush()
     if old_image_url:
         _safe_unlink_item_image(db, old_image_url)
     return None
@@ -1421,17 +1424,16 @@ def create_or_update_company_info(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
-    company = db.query(CompanyInfoModel).first()
-    if company is None:
-        company = CompanyInfoModel(**data.model_dump())
-        db.add(company)
-    else:
-        for key, value in data.model_dump(exclude_unset=True).items():
-            setattr(company, key, value)
-        company.updated_at = datetime.now(timezone.utc)
-    
-    db.commit()
-    db.refresh(company)
+    with immediate_transaction(db):
+        company = db.query(CompanyInfoModel).first()
+        if company is None:
+            company = CompanyInfoModel(**data.model_dump())
+            db.add(company)
+        else:
+            for key, value in data.model_dump(exclude_unset=True).items():
+                setattr(company, key, value)
+            company.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
     return company_info_model_to_schema(company)
 
 
@@ -1441,18 +1443,15 @@ def update_company_info(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
-    # Any authenticated user can update company info
-    company = db.query(CompanyInfoModel).first()
-    if company is None:
-        raise HTTPException(status_code=404, detail="Chưa có thông tin công ty")
-    
-    for key, value in data.model_dump(exclude_unset=True).items():
-        if value is not None:
-            setattr(company, key, value)
-    company.updated_at = datetime.now(timezone.utc)
-    
-    db.commit()
-    db.refresh(company)
+    with immediate_transaction(db):
+        company = db.query(CompanyInfoModel).first()
+        if company is None:
+            raise HTTPException(status_code=404, detail="Chưa có thông tin công ty")
+        for key, value in data.model_dump(exclude_unset=True).items():
+            if value is not None:
+                setattr(company, key, value)
+        company.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
     return company_info_model_to_schema(company)
 
 
@@ -1997,34 +1996,24 @@ def create_chat_message(
     if message.conversation_id != expected_conversation_id:
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
     
-    # Kiểm tra message đã tồn tại chưa (tránh duplicate)
-    existing = db.query(ChatMessageModel).filter(ChatMessageModel.id == message.id).first()
-    if existing:
-        if existing.conversation_id != expected_conversation_id:
-            raise HTTPException(status_code=403, detail="Access denied to this conversation")
-        return schemas.ChatMessage(
-            id=existing.id,
-            conversation_id=existing.conversation_id,
-            sender=existing.sender,
-            text=existing.text,
-            reply_to=schemas.ReplyInfo(**existing.reply_to) if existing.reply_to else None,
-            reactions=existing.reactions or [],
-            created_at=existing.created_at,
-            updated_at=existing.updated_at
-        )
-    
-    db_message = ChatMessageModel(
-        id=message.id,
-        conversation_id=message.conversation_id,
-        sender=message.sender,
-        text=message.text,
-        reply_to=message.reply_to.model_dump() if message.reply_to else None,
-        reactions=message.reactions or [],
-    )
-    db.add(db_message)
-    db.commit()
-    db.refresh(db_message)
-    
+    with immediate_transaction(db):
+        existing = db.query(ChatMessageModel).filter(ChatMessageModel.id == message.id).first()
+        if existing:
+            if existing.conversation_id != expected_conversation_id:
+                raise HTTPException(status_code=403, detail="Access denied to this conversation")
+            db_message = existing
+        else:
+            db_message = ChatMessageModel(
+                id=message.id,
+                conversation_id=message.conversation_id,
+                sender=message.sender,
+                text=message.text,
+                reply_to=message.reply_to.model_dump() if message.reply_to else None,
+                reactions=message.reactions or [],
+            )
+            db.add(db_message)
+            db.flush()
+
     return schemas.ChatMessage(
         id=db_message.id,
         conversation_id=db_message.conversation_id,
@@ -2054,21 +2043,18 @@ def update_message_reactions(
     - 404: { "detail": "Không tìm thấy tin nhắn" }
     Notes: Only owner of conversation can update reactions
     """
-    db_message = db.query(ChatMessageModel).filter(ChatMessageModel.id == message_id).first()
-    if not db_message:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn")
-    
     expected_conversation_id = f"bot_{current_user['id']}"
-    if db_message.conversation_id != expected_conversation_id:
-        raise HTTPException(status_code=403, detail="Access denied to this conversation")
-    
-    if update_data.reactions is not None:
-        db_message.reactions = update_data.reactions
-    
-    db_message.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(db_message)
-    
+    with immediate_transaction(db):
+        db_message = db.query(ChatMessageModel).filter(ChatMessageModel.id == message_id).first()
+        if not db_message:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn")
+        if db_message.conversation_id != expected_conversation_id:
+            raise HTTPException(status_code=403, detail="Access denied to this conversation")
+        if update_data.reactions is not None:
+            db_message.reactions = update_data.reactions
+        db_message.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
+
     return schemas.ChatMessage(
         id=db_message.id,
         conversation_id=db_message.conversation_id,
@@ -2097,11 +2083,12 @@ def clear_chat_messages(
     expected_conversation_id = f"bot_{current_user['id']}"
     if conversation_id != expected_conversation_id:
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
-    
-    db.query(ChatMessageModel).filter(
-        ChatMessageModel.conversation_id == conversation_id
-    ).delete()
-    db.commit()
+
+    with immediate_transaction(db):
+        db.query(ChatMessageModel).filter(
+            ChatMessageModel.conversation_id == conversation_id
+        ).delete()
+        db.flush()
     return None
 
 

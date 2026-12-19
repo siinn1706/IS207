@@ -397,12 +397,16 @@ async def upload_avatar(
         file_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Failed to process image")
 
-    old_url = user.avatar_url
     avatar_url = f"/uploads/avatars/{filename}"
     try:
-        user.avatar_url = avatar_url
-        user.updated_at = datetime.now(timezone.utc)
-        db.commit()
+        with immediate_transaction(db):
+            target_user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+            if not target_user:
+                raise HTTPException(status_code=404, detail="User not found")
+            old_url = target_user.avatar_url
+            target_user.avatar_url = avatar_url
+            target_user.updated_at = datetime.now(timezone.utc)
+            db.flush()
     except Exception:
         file_path.unlink(missing_ok=True)
         raise
@@ -423,14 +427,14 @@ def delete_avatar(
     db: Session = Depends(get_db)
 ):
     """Delete user avatar"""
-    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    old_url = user.avatar_url
-    user.avatar_url = None
-    user.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    with immediate_transaction(db):
+        user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        old_url = user.avatar_url
+        user.avatar_url = None
+        user.updated_at = datetime.now(timezone.utc)
+        db.flush()
 
     if old_url:
         ref_count = db.query(UserModel).filter(UserModel.avatar_url == old_url).count()

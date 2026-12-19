@@ -13,7 +13,7 @@ import uuid
 import aiofiles
 from typing import Optional
 
-from .database import get_db, ChatbotConfigModel, UploadedFileModel, get_datadir
+from .database import get_db, ChatbotConfigModel, UploadedFileModel, get_datadir, immediate_transaction
 from .auth_middleware import get_current_user
 from .rbac import require_min_role
 from .user_routes import safe_unlink_upload_url, MAX_UPLOAD_BYTES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS
@@ -46,15 +46,16 @@ def get_chatbot_config(db: Session = Depends(get_db)):
     config = db.query(ChatbotConfigModel).first()
     
     if not config:
-        # Tạo config mặc định nếu chưa có
-        config = ChatbotConfigModel(
-            bot_name="N3T Assistant",
-            bot_description="Trợ lý quản lý kho",
-            avatar_url=None
-        )
-        db.add(config)
-        db.commit()
-        db.refresh(config)
+        with immediate_transaction(db):
+            config = db.query(ChatbotConfigModel).first()
+            if not config:
+                config = ChatbotConfigModel(
+                    bot_name="N3T Assistant",
+                    bot_description="Trợ lý quản lý kho",
+                    avatar_url=None
+                )
+                db.add(config)
+                db.flush()
     
     return ChatbotConfigResponse(
         avatar_url=config.avatar_url,
@@ -113,18 +114,17 @@ async def upload_chatbot_avatar(
 
     new_url = f"/uploads/chatbot/{filename}"
     try:
-        config = db.query(ChatbotConfigModel).first()
-        if not config:
-            config = ChatbotConfigModel(
-                bot_name="N3T Assistant",
-                bot_description="Trợ lý quản lý kho"
-            )
-            db.add(config)
-
-        old_url = config.avatar_url
-        config.avatar_url = new_url
-        db.commit()
-        db.refresh(config)
+        with immediate_transaction(db):
+            config = db.query(ChatbotConfigModel).first()
+            if not config:
+                config = ChatbotConfigModel(
+                    bot_name="N3T Assistant",
+                    bot_description="Trợ lý quản lý kho"
+                )
+                db.add(config)
+            old_url = config.avatar_url
+            config.avatar_url = new_url
+            db.flush()
     except Exception as e:
         filepath.unlink(missing_ok=True)
         debug_mode = os.getenv("APP_DEBUG", "false").lower() == "true"
@@ -152,19 +152,17 @@ def update_chatbot_config(
 ):
     """Cập nhật tên và mô tả chatbot (chỉ admin)"""
     
-    config = db.query(ChatbotConfigModel).first()
-    if not config:
-        config = ChatbotConfigModel()
-        db.add(config)
-    
-    if bot_name is not None:
-        config.bot_name = bot_name
-    if bot_description is not None:
-        config.bot_description = bot_description
-    
-    db.commit()
-    db.refresh(config)
-    
+    with immediate_transaction(db):
+        config = db.query(ChatbotConfigModel).first()
+        if not config:
+            config = ChatbotConfigModel()
+            db.add(config)
+        if bot_name is not None:
+            config.bot_name = bot_name
+        if bot_description is not None:
+            config.bot_description = bot_description
+        db.flush()
+
     return {
         "success": True,
         "bot_name": config.bot_name,
@@ -222,17 +220,17 @@ async def upload_chatbot_file(
     print(f"[Chatbot Upload] File saved: {file_path} (exists: {file_path.exists()})")
 
     try:
-        db.add(
-            UploadedFileModel(
-                folder="chat_files",
-                filename=safe_filename,
-                owner_user_id=str(current_user["id"]),
-                created_at=datetime.now(timezone.utc),
+        with immediate_transaction(db):
+            db.add(
+                UploadedFileModel(
+                    folder="chat_files",
+                    filename=safe_filename,
+                    owner_user_id=str(current_user["id"]),
+                    created_at=datetime.now(timezone.utc),
+                )
             )
-        )
-        db.commit()
+            db.flush()
     except Exception:
-        db.rollback()
         file_path.unlink(missing_ok=True)
         raise
 

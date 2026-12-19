@@ -417,65 +417,60 @@ async def handle_msg_send(websocket: WebSocket, user_id: str, data: dict, db: Se
                 return
     
     # Check idempotency
-    existing_msg = db.query(RTMessageModel).filter(
-        RTMessageModel.sender_id == user_id,
-        RTMessageModel.client_message_id == client_message_id
-    ).first()
-    
-    if existing_msg:
-        # Resend ACK
-        await manager.send_to_socket(websocket, {
-            "type": "msg:ack",
-            "reqId": req_id,
-            "data": {
+    created_at_server = datetime.now(timezone.utc)
+    server_message_id = str(uuid.uuid4())
+    existing_ack = None
+    with immediate_transaction(db):
+        existing_msg = db.query(RTMessageModel).filter(
+            RTMessageModel.sender_id == user_id,
+            RTMessageModel.client_message_id == client_message_id
+        ).first()
+        if existing_msg:
+            existing_ack = {
                 "conversationId": conversation_id,
                 "clientMessageId": client_message_id,
                 "serverMessageId": existing_msg.id,
-                "createdAtServer": to_utc_iso(existing_msg.created_at)
+                "createdAtServer": to_utc_iso(existing_msg.created_at),
             }
+        else:
+            new_msg = RTMessageModel(
+                id=server_message_id,
+                conversation_id=conversation_id,
+                sender_id=user_id,
+                client_message_id=client_message_id,
+                content=content,
+                content_type=content_type,
+                attachments_json=attachments,
+                reply_to_id=reply_to_id,
+                created_at=created_at_server
+            )
+            db.add(new_msg)
+
+            members = db.query(RTConversationMemberModel).filter(
+                RTConversationMemberModel.conversation_id == conversation_id
+            ).all()
+            for member in members:
+                db.add(RTMessageReceiptModel(
+                    message_id=server_message_id,
+                    user_id=member.user_id,
+                    delivered_at=None if member.user_id != user_id else created_at_server,
+                    read_at=None
+                ))
+
+            conv = db.query(RTConversationModel).filter(RTConversationModel.id == conversation_id).first()
+            if conv:
+                conv.updated_at = created_at_server
+            db.flush()
+
+    if existing_ack is not None:
+        await manager.send_to_socket(websocket, {
+            "type": "msg:ack",
+            "reqId": req_id,
+            "data": existing_ack,
         })
         return
-    
-    # Create message
-    server_message_id = str(uuid.uuid4())
-    created_at_server = datetime.now(timezone.utc)
-    
-    new_msg = RTMessageModel(
-        id=server_message_id,
-        conversation_id=conversation_id,
-        sender_id=user_id,
-        client_message_id=client_message_id,
-        content=content,
-        content_type=content_type,
-        attachments_json=attachments,
-        reply_to_id=reply_to_id,  # NEW: Store reply reference
-        created_at=created_at_server
-    )
-    db.add(new_msg)
-    
-    # Create receipts for all members
-    members = db.query(RTConversationMemberModel).filter(
-        RTConversationMemberModel.conversation_id == conversation_id
-    ).all()
-    
-    for member in members:
-        receipt = RTMessageReceiptModel(
-            message_id=server_message_id,
-            user_id=member.user_id,
-            delivered_at=None if member.user_id != user_id else created_at_server,
-            read_at=None
-        )
-        db.add(receipt)
-    
-    # Update conversation updated_at
+
     conv = db.query(RTConversationModel).filter(RTConversationModel.id == conversation_id).first()
-    if conv:
-        conv.updated_at = created_at_server
-    
-    db.commit()
-    db.refresh(new_msg)
-    
-    # Load sender info and all members with user info
     sender = db.query(UserModel).filter(UserModel.id == user_id).first()
     members_with_users = db.query(RTConversationMemberModel).filter(
         RTConversationMemberModel.conversation_id == conversation_id
@@ -573,29 +568,37 @@ async def handle_msg_send(websocket: WebSocket, user_id: str, data: dict, db: Se
             "data": {"conversation": conv_dto}
         })
     
-    # Mark delivered for online members
-    for member in members_with_users:
-        if member.user_id == user_id:
-            continue
-        
-        if member.user_id in manager.user_connections:
-            receipt = db.query(RTMessageReceiptModel).filter(
-                RTMessageReceiptModel.message_id == server_message_id,
-                RTMessageReceiptModel.user_id == member.user_id
-            ).first()
-            if receipt:
-                receipt.delivered_at = datetime.now(timezone.utc)
-                db.commit()
-                
-                await manager.send_to_user(user_id, {
-                    "type": "msg:delivered",
-                    "data": {
-                        "conversationId": conversation_id,
-                        "messageId": server_message_id,
-                        "userId": member.user_id,
-                        "deliveredAt": to_utc_iso(receipt.delivered_at)
-                    }
-                })
+    # Mark delivered for online members atomically, then broadcast after commit
+    online_recipient_ids = [
+        member.user_id
+        for member in members_with_users
+        if member.user_id != user_id and member.user_id in manager.user_connections
+    ]
+    delivered_events: list[tuple[str, str]] = []
+    if online_recipient_ids:
+        delivered_at = datetime.now(timezone.utc)
+        delivered_at_iso = to_utc_iso(delivered_at)
+        with immediate_transaction(db):
+            for recipient_uid in online_recipient_ids:
+                receipt = db.query(RTMessageReceiptModel).filter(
+                    RTMessageReceiptModel.message_id == server_message_id,
+                    RTMessageReceiptModel.user_id == recipient_uid
+                ).first()
+                if receipt:
+                    receipt.delivered_at = delivered_at
+                    delivered_events.append((recipient_uid, delivered_at_iso))
+            db.flush()
+
+        for recipient_uid, delivered_iso in delivered_events:
+            await manager.send_to_user(user_id, {
+                "type": "msg:delivered",
+                "data": {
+                    "conversationId": conversation_id,
+                    "messageId": server_message_id,
+                    "userId": recipient_uid,
+                    "deliveredAt": delivered_iso
+                }
+            })
 
 
 async def handle_msg_read(websocket: WebSocket, user_id: str, data: dict, db: Session):
@@ -623,47 +626,41 @@ async def handle_msg_read(websocket: WebSocket, user_id: str, data: dict, db: Se
         })
         return
 
-    # Lookup the last read message strictly within this conversation
-    last_read_msg = db.query(RTMessageModel).filter(
-        RTMessageModel.id == last_read_message_id,
-        RTMessageModel.conversation_id == conversation_id,
-    ).first()
-
-    if not last_read_msg:
-        return
-    
-    last_read_timestamp = last_read_msg.created_at
-    
-    # Mark all messages with created_at <= last_read_timestamp as read
-    messages_to_mark = db.query(RTMessageModel).filter(
-        RTMessageModel.conversation_id == conversation_id,
-        RTMessageModel.created_at <= last_read_timestamp,
-        RTMessageModel.sender_id != user_id,
-        RTMessageModel.deleted_at.is_(None)
-    ).all()
-    
     read_at = datetime.now(timezone.utc)
-    
-    for msg in messages_to_mark:
-        receipt = db.query(RTMessageReceiptModel).filter(
-            RTMessageReceiptModel.message_id == msg.id,
-            RTMessageReceiptModel.user_id == user_id
+    read_at_iso = to_utc_iso(read_at)
+    read_events: list[tuple[str, str]] = []
+    with immediate_transaction(db):
+        last_read_msg = db.query(RTMessageModel).filter(
+            RTMessageModel.id == last_read_message_id,
+            RTMessageModel.conversation_id == conversation_id,
         ).first()
-        
-        if receipt and not receipt.read_at:
-            receipt.read_at = read_at
-            
-            await manager.send_to_user(msg.sender_id, {
-                "type": "msg:read",
-                "data": {
-                    "conversationId": conversation_id,
-                    "messageId": msg.id,
-                    "userId": user_id,
-                    "readAt": to_utc_iso(read_at)
-                }
-            })
-    
-    db.commit()
+        if last_read_msg:
+            messages_to_mark = db.query(RTMessageModel).filter(
+                RTMessageModel.conversation_id == conversation_id,
+                RTMessageModel.created_at <= last_read_msg.created_at,
+                RTMessageModel.sender_id != user_id,
+                RTMessageModel.deleted_at.is_(None)
+            ).all()
+            for msg in messages_to_mark:
+                receipt = db.query(RTMessageReceiptModel).filter(
+                    RTMessageReceiptModel.message_id == msg.id,
+                    RTMessageReceiptModel.user_id == user_id
+                ).first()
+                if receipt and not receipt.read_at:
+                    receipt.read_at = read_at
+                    read_events.append((msg.sender_id, msg.id))
+            db.flush()
+
+    for sender_uid, msg_id in read_events:
+        await manager.send_to_user(sender_uid, {
+            "type": "msg:read",
+            "data": {
+                "conversationId": conversation_id,
+                "messageId": msg_id,
+                "userId": user_id,
+                "readAt": read_at_iso
+            }
+        })
 
 
 async def handle_typing(websocket: WebSocket, user_id: str, data: dict, db: Session):
@@ -1188,7 +1185,8 @@ async def handle_msg_react(websocket: WebSocket, user_id: str, data: dict, db: S
     with immediate_transaction(db):
         msg = db.query(RTMessageModel).filter(
             RTMessageModel.id == message_id,
-            RTMessageModel.conversation_id == conversation_id
+            RTMessageModel.conversation_id == conversation_id,
+            RTMessageModel.deleted_at.is_(None),
         ).first()
         if not msg:
             not_found = True
@@ -1405,7 +1403,12 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                 continue
 
             req_id = None
+            db = SessionLocal()
             try:
+                if not _validate_ws_session(db, user_id, token_tv, token_exp):
+                    await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Session expired or revoked")
+                    return
+
                 data = json.loads(data_raw)
                 if not isinstance(data, dict):
                     await manager.send_to_socket(websocket, {
@@ -1420,54 +1423,45 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                 if not isinstance(event_data, dict):
                     event_data = {}
 
-                db = SessionLocal()
-                try:
-                    if not _validate_ws_session(db, user_id, token_tv, token_exp):
-                        await websocket.close(code=WS_CLOSE_AUTH_EVICT, reason="Session expired or revoked")
-                        return
-
-                    if event_type == "client:hello":
-                        await handle_client_hello(websocket, user_id, event_data, db)
-                    elif event_type == "conv:join":
-                        event_data["_reqId"] = req_id
-                        await handle_conv_join(websocket, user_id, event_data, db)
-                    elif event_type == "msg:send":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_send(websocket, user_id, event_data, db)
-                    elif event_type == "msg:edit":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_edit(websocket, user_id, event_data, db)
-                    elif event_type == "msg:delete":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_delete(websocket, user_id, event_data, db)
-                    elif event_type == "msg:react":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_react(websocket, user_id, event_data, db)
-                    elif event_type == "msg:pin":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_pin(websocket, user_id, event_data, db)
-                    elif event_type == "msg:unpin":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_unpin(websocket, user_id, event_data, db)
-                    elif event_type == "msg:read":
-                        event_data["_reqId"] = req_id
-                        await handle_msg_read(websocket, user_id, event_data, db)
-                    elif event_type == "typing":
-                        await handle_typing(websocket, user_id, event_data, db)
-                    elif event_type == "conv:sync":
-                        event_data["_reqId"] = req_id
-                        await handle_conv_sync(websocket, user_id, event_data, db, req_id=req_id)
-                    elif event_type == "pong":
-                        pass
-                    else:
-                        await manager.send_to_socket(websocket, {
-                            "type": "error",
-                            "reqId": req_id,
-                            "data": {"code": "UNKNOWN_EVENT", "message": f"Unknown event type: {event_type}"}
-                        })
-                finally:
-                    db.close()
-
+                if event_type == "client:hello":
+                    await handle_client_hello(websocket, user_id, event_data, db)
+                elif event_type == "conv:join":
+                    event_data["_reqId"] = req_id
+                    await handle_conv_join(websocket, user_id, event_data, db)
+                elif event_type == "msg:send":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_send(websocket, user_id, event_data, db)
+                elif event_type == "msg:edit":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_edit(websocket, user_id, event_data, db)
+                elif event_type == "msg:delete":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_delete(websocket, user_id, event_data, db)
+                elif event_type == "msg:react":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_react(websocket, user_id, event_data, db)
+                elif event_type == "msg:pin":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_pin(websocket, user_id, event_data, db)
+                elif event_type == "msg:unpin":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_unpin(websocket, user_id, event_data, db)
+                elif event_type == "msg:read":
+                    event_data["_reqId"] = req_id
+                    await handle_msg_read(websocket, user_id, event_data, db)
+                elif event_type == "typing":
+                    await handle_typing(websocket, user_id, event_data, db)
+                elif event_type == "conv:sync":
+                    event_data["_reqId"] = req_id
+                    await handle_conv_sync(websocket, user_id, event_data, db, req_id=req_id)
+                elif event_type == "pong":
+                    pass
+                else:
+                    await manager.send_to_socket(websocket, {
+                        "type": "error",
+                        "reqId": req_id,
+                        "data": {"code": "UNKNOWN_EVENT", "message": f"Unknown event type: {event_type}"}
+                    })
             except json.JSONDecodeError:
                 await manager.send_to_socket(websocket, {
                     "type": "error",
@@ -1484,6 +1478,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
                         "message": str(e) if debug_mode else "Internal server error",
                     }
                 })
+            finally:
+                db.close()
     
     except WebSocketDisconnect:
         pass

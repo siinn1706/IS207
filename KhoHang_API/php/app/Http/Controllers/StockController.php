@@ -318,13 +318,16 @@ class StockController
         if ($data['code'] === '') {
             Http::fail(400, 'Mã kho không được để trống');
         }
-        if (DB::table('warehouses')->where('code', $data['code'])->exists()) {
-            Http::fail(400, "Mã kho '{$data['code']}' đã tồn tại");
-        }
-        $active = DB::table('warehouses')->where('is_active', true)->count() === 0;
-        $now = Legacy::now();
         $data['managers'] = Legacy::toJson($data['managers']);
-        $id = DB::table('warehouses')->insertGetId($data + ['is_active' => $active, 'created_at' => $now, 'updated_at' => $now]);
+        $id = DB::transaction(function () use ($data) {
+            if (DB::table('warehouses')->where('code', $data['code'])->exists()) {
+                Http::fail(400, "Mã kho '{$data['code']}' đã tồn tại");
+            }
+            $active = DB::table('warehouses')->where('is_active', true)->count() === 0;
+            $now = Legacy::now();
+
+            return DB::table('warehouses')->insertGetId($data + ['is_active' => $active, 'created_at' => $now, 'updated_at' => $now]);
+        });
 
         return Http::json(S::warehouse(DB::table('warehouses')->find($id)));
     }
