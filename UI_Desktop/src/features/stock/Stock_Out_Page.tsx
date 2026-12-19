@@ -975,10 +975,10 @@ export default function Stock_Out_Page() {
                         {selectedRecord.purpose === 'Bán hàng' && (
                           <>
                             <td className="px-3 py-2.5 text-[13px] text-[var(--text-1)] text-right">
-                              {item.sell_price ? item.sell_price.toLocaleString('vi-VN') + 'đ' : '—'}
+                              {item.sell_price != null ? item.sell_price.toLocaleString('vi-VN') + 'đ' : '—'}
                             </td>
                             <td className="px-3 py-2.5 text-[13px] text-[var(--success)] text-right font-medium">
-                              {item.sell_price ? (item.quantity * item.sell_price).toLocaleString('vi-VN') + 'đ' : '—'}
+                              {item.sell_price != null ? (item.quantity * item.sell_price).toLocaleString('vi-VN') + 'đ' : '—'}
                             </td>
                           </>
                         )}
@@ -1027,12 +1027,19 @@ export default function Stock_Out_Page() {
 
             {/* Action Buttons */}
             <div className="flex justify-between pt-3 border-t border-[var(--border)]">
-              {/* Export buttons - NEW TEMPLATE-BASED */}
-              {selectedRecord && (
-                <ExportVoucherButtons 
-                  data={stockOutToVoucherData(selectedRecord, 'K01', 'Kho chính Thủ Đức', selectedRecord.tax_rate ?? 0)}
-                />
-              )}
+              {/* Export buttons */}
+              {selectedRecord && (() => {
+                const matchedWarehouse = warehouses.find(
+                  (wh) => wh.code === selectedRecord.warehouse_code
+                ) || activeWarehouse;
+                const warehouseCode = selectedRecord.warehouse_code || matchedWarehouse?.code || '';
+                const warehouseLocation = matchedWarehouse?.address || matchedWarehouse?.name || '';
+                return (
+                  <ExportVoucherButtons 
+                    data={stockOutToVoucherData(selectedRecord, warehouseCode, warehouseLocation, selectedRecord.tax_rate ?? 0)}
+                  />
+                );
+              })()}
 
               {/* Close button */}
               <button

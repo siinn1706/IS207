@@ -954,12 +954,19 @@ export default function Stock_In_Page() {
 
             {/* Export & Close buttons */}
             <div className="flex justify-between pt-3 border-t border-[var(--border)]">
-              {/* Export buttons - NEW TEMPLATE-BASED */}
-              {selectedRecord && (
-                <ExportVoucherButtons 
-                  data={stockInToVoucherData(selectedRecord, 'K01', 'Kho chính Thủ Đức', selectedRecord.tax_rate ?? 0)}
-                />
-              )}
+              {/* Export buttons */}
+              {selectedRecord && (() => {
+                const matchedWarehouse = warehouses.find(
+                  (wh) => wh.code === selectedRecord.warehouse_code
+                ) || activeWarehouse;
+                const warehouseCode = selectedRecord.warehouse_code || matchedWarehouse?.code || '';
+                const warehouseLocation = matchedWarehouse?.address || matchedWarehouse?.name || '';
+                return (
+                  <ExportVoucherButtons 
+                    data={stockInToVoucherData(selectedRecord, warehouseCode, warehouseLocation, selectedRecord.tax_rate ?? 0)}
+                  />
+                );
+              })()}
 
               {/* Close button */}
               <button
