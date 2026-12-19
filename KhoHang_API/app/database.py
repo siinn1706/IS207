@@ -1,9 +1,10 @@
 # app/database.py
 """SQLite database setup with SQLAlchemy"""
 
+from contextlib import contextmanager
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, relationship
+from sqlalchemy.orm import sessionmaker, relationship, Session
 from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, JSON, text
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,15 +47,53 @@ engine = create_engine(
     echo=False,
 )
 
+def _unicode_lower(val: str | None) -> str | None:
+    if val is None:
+        return None
+    return val.lower() if isinstance(val, str) else str(val).lower()
+
+
 if DATABASE_URL.startswith("sqlite"):
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, connection_record):
-        """Enable SQLite WAL mode, busy_timeout, and normal sync on every connection."""
+        """Enable SQLite WAL mode, busy_timeout, normal sync, and Unicode case folding."""
+        dbapi_connection.create_function("UNICODE_LOWER", 1, _unicode_lower)
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA busy_timeout=5000;")
         cursor.close()
+
+
+@contextmanager
+def immediate_transaction(db: Session):
+    """Acquire an explicit BEGIN IMMEDIATE write lock on SQLite for mutating blocks only."""
+    if getattr(db, "_in_immediate_tx", False):
+        yield db
+        return
+    if not DATABASE_URL.startswith("sqlite"):
+        db._in_immediate_tx = True
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db._in_immediate_tx = False
+        return
+    if db.in_transaction():
+        db.commit()
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    db._in_immediate_tx = True
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db._in_immediate_tx = False
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

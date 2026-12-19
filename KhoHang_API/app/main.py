@@ -42,7 +42,7 @@ from .inventory_service import (
     available_stock_in_warehouse,
     profit_analysis,
 )
-from .search_service import paginate_query, global_search
+from .search_service import paginate_query, global_search, unicode_ilike
 from .security import verify_password, rate_limiter
 from .auth_middleware import get_current_user, get_current_user_optional, security as bearer_security
 from .rbac import has_permission, require_min_role
@@ -418,12 +418,11 @@ def get_suppliers(
 ):
     query = db.query(SupplierModel)
     if q:
-        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                SupplierModel.name.ilike(pattern, escape="\\"),
-                SupplierModel.phone.ilike(pattern, escape="\\"),
-                SupplierModel.tax_id.ilike(pattern, escape="\\"),
+                unicode_ilike(SupplierModel.name, q),
+                unicode_ilike(SupplierModel.phone, q),
+                unicode_ilike(SupplierModel.tax_id, q),
             )
         )
 
@@ -560,11 +559,10 @@ def get_items(
 ):
     query = db.query(ItemModel)
     if q:
-        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                ItemModel.name.ilike(pattern, escape="\\"),
-                ItemModel.sku.ilike(pattern, escape="\\"),
+                unicode_ilike(ItemModel.name, q),
+                unicode_ilike(ItemModel.sku, q),
             )
         )
     if category:
@@ -1062,12 +1060,11 @@ def get_stock_in_records(
             )
         )
     if q:
-        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                StockInRecordModel.id.ilike(pattern, escape="\\"),
-                StockInRecordModel.note.ilike(pattern, escape="\\"),
-                StockInRecordModel.supplier.ilike(pattern, escape="\\"),
+                unicode_ilike(StockInRecordModel.id, q),
+                unicode_ilike(StockInRecordModel.note, q),
+                unicode_ilike(StockInRecordModel.supplier, q),
             )
         )
     if warehouse_code:
@@ -1166,12 +1163,11 @@ def get_stock_out_records(
             )
         )
     if q:
-        pattern = _like_escape(q)
         query = query.filter(
             or_(
-                StockOutRecordModel.id.ilike(pattern, escape="\\"),
-                StockOutRecordModel.note.ilike(pattern, escape="\\"),
-                StockOutRecordModel.recipient.ilike(pattern, escape="\\"),
+                unicode_ilike(StockOutRecordModel.id, q),
+                unicode_ilike(StockOutRecordModel.note, q),
+                unicode_ilike(StockOutRecordModel.recipient, q),
             )
         )
     if warehouse_code:

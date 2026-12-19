@@ -2,7 +2,7 @@
 
 from typing import Optional, Any
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from .database import ItemModel, SupplierModel, StockInRecordModel, StockOutRecordModel
@@ -25,15 +25,18 @@ def _escape_like(term: str) -> str:
     return f"%{escaped}%"
 
 
-def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[str, object]]]:
-    pattern = _escape_like(q)
+def unicode_ilike(column: Any, term: str) -> Any:
+    """Case-insensitive LIKE supporting Unicode diacritics via SQLite UNICODE_LOWER UDF."""
+    return func.unicode_lower(column).like(_escape_like(term.lower()), escape="\\")
 
+
+def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[str, object]]]:
     items = (
         db.query(ItemModel)
         .filter(
             or_(
-                ItemModel.name.ilike(pattern, escape="\\"),
-                ItemModel.sku.ilike(pattern, escape="\\"),
+                unicode_ilike(ItemModel.name, q),
+                unicode_ilike(ItemModel.sku, q),
             )
         )
         .order_by(ItemModel.updated_at.desc())
@@ -44,9 +47,9 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
         db.query(SupplierModel)
         .filter(
             or_(
-                SupplierModel.name.ilike(pattern, escape="\\"),
-                SupplierModel.phone.ilike(pattern, escape="\\"),
-                SupplierModel.tax_id.ilike(pattern, escape="\\"),
+                unicode_ilike(SupplierModel.name, q),
+                unicode_ilike(SupplierModel.phone, q),
+                unicode_ilike(SupplierModel.tax_id, q),
             )
         )
         .order_by(SupplierModel.updated_at.desc())
@@ -58,9 +61,9 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
         .filter(
             or_(StockInRecordModel.status.is_(None), StockInRecordModel.status != "cancelled"),
             or_(
-                StockInRecordModel.id.ilike(pattern, escape="\\"),
-                StockInRecordModel.supplier.ilike(pattern, escape="\\"),
-                StockInRecordModel.note.ilike(pattern, escape="\\"),
+                unicode_ilike(StockInRecordModel.id, q),
+                unicode_ilike(StockInRecordModel.supplier, q),
+                unicode_ilike(StockInRecordModel.note, q),
             ),
         )
         .order_by(StockInRecordModel.created_at.desc())
@@ -72,9 +75,9 @@ def global_search(db: Session, q: str, limit: int = 5) -> dict[str, list[dict[st
         .filter(
             or_(StockOutRecordModel.status.is_(None), StockOutRecordModel.status != "cancelled"),
             or_(
-                StockOutRecordModel.id.ilike(pattern, escape="\\"),
-                StockOutRecordModel.recipient.ilike(pattern, escape="\\"),
-                StockOutRecordModel.note.ilike(pattern, escape="\\"),
+                unicode_ilike(StockOutRecordModel.id, q),
+                unicode_ilike(StockOutRecordModel.recipient, q),
+                unicode_ilike(StockOutRecordModel.note, q),
             ),
         )
         .order_by(StockOutRecordModel.created_at.desc())

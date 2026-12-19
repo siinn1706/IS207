@@ -10,6 +10,8 @@ class Jwt
 {
     private const WEAK_SECRETS = [
         'your-super-secret-jwt-key-change-this-in-production',
+        'change-this-secret-key-in-production',
+        'your-secret-key-change-in-production',
         'change-me',
         'secret',
         'changeme',

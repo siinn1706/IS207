@@ -1,7 +1,38 @@
 <?php
 
+use Dotenv\Dotenv;
 use Illuminate\Support\Str;
 use Pdo\Mysql;
+
+$khohangRoot = dirname(base_path());
+$legacyEnv = [];
+$legacyEnvFile = $khohangRoot.'/.env';
+if (is_file($legacyEnvFile)) {
+    try {
+        $legacyEnv = Dotenv::parse((string) file_get_contents($legacyEnvFile));
+    } catch (Throwable) {
+        $legacyEnv = [];
+    }
+}
+
+$envDataDir = env('KHOHANG_DATA_DIR');
+if ($envDataDir !== null && trim((string) $envDataDir) !== '') {
+    $khohangDataDir = trim((string) $envDataDir);
+} elseif (isset($legacyEnv['KHOHANG_DATA_DIR']) && trim((string) $legacyEnv['KHOHANG_DATA_DIR']) !== '') {
+    $rawDataDir = trim((string) $legacyEnv['KHOHANG_DATA_DIR']);
+    $isAbsolute = $rawDataDir === ':memory:'
+        || str_starts_with($rawDataDir, '/')
+        || str_starts_with($rawDataDir, '\\')
+        || preg_match('/^[A-Za-z]:[\\\\\\/]/', $rawDataDir) === 1;
+    $khohangDataDir = $isAbsolute
+        ? $rawDataDir
+        : $khohangRoot.'/'.preg_replace('/^\.[\\\\\\/]/', '', $rawDataDir);
+} else {
+    $khohangDataDir = $khohangRoot.'/data';
+}
+if ($khohangDataDir !== ':memory:') {
+    $khohangDataDir = rtrim($khohangDataDir, "/\\");
+}
 
 return [
 
@@ -36,7 +67,7 @@ return [
             'driver' => 'sqlite',
             'url' => env('DB_URL'),
             // Same file the FastAPI backend used: KhoHang_API/data/data.db
-            'database' => env('DB_DATABASE', rtrim(env('KHOHANG_DATA_DIR', dirname(base_path()).'/data'), '/').'/data.db'),
+            'database' => env('DB_DATABASE') ?: ($khohangDataDir.'/data.db'),
             'prefix' => '',
             // SQLAlchemy never enabled FK enforcement; keep identical semantics.
             'foreign_key_constraints' => env('DB_FOREIGN_KEYS', false),

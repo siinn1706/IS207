@@ -31,7 +31,24 @@ $get = function (string $key, $default = null) use ($legacyEnv) {
     return $default;
 };
 
-$dataDir = $get('KHOHANG_DATA_DIR', dirname(__DIR__, 2).'/data');
+$envDataDir = env('KHOHANG_DATA_DIR');
+if ($envDataDir !== null && trim((string) $envDataDir) !== '') {
+    $dataDir = trim((string) $envDataDir);
+} elseif (isset($legacyEnv['KHOHANG_DATA_DIR']) && trim((string) $legacyEnv['KHOHANG_DATA_DIR']) !== '') {
+    $rawDataDir = trim((string) $legacyEnv['KHOHANG_DATA_DIR']);
+    $isAbsolute = $rawDataDir === ':memory:'
+        || str_starts_with($rawDataDir, '/')
+        || str_starts_with($rawDataDir, '\\')
+        || preg_match('/^[A-Za-z]:[\\\\\\/]/', $rawDataDir) === 1;
+    $dataDir = $isAbsolute
+        ? $rawDataDir
+        : dirname(__DIR__, 2).'/'.preg_replace('/^\.[\\\\\\/]/', '', $rawDataDir);
+} else {
+    $dataDir = dirname(__DIR__, 2).'/data';
+}
+if ($dataDir !== ':memory:') {
+    $dataDir = rtrim($dataDir, "/\\");
+}
 
 $defaultCorsOrigins = [
     'http://localhost:5173',
