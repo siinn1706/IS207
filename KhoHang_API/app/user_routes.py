@@ -130,12 +130,21 @@ def search_users(
             headers={"Retry-After": str(retry_after)},
         )
 
+    is_admin = has_permission(current_user.get("role", ""), "admin")
     if all:
-        if not has_permission(current_user.get("role", ""), "admin"):
+        if not is_admin:
             raise HTTPException(status_code=403, detail="Chỉ admin mới được xem toàn bộ danh sách người dùng")
+        query = db.query(UserModel).filter(UserModel.is_verified == True)
+        if search:
+            query = query.filter(
+                or_(
+                    unicode_ilike(UserModel.email, search),
+                    unicode_ilike(UserModel.display_name, search),
+                    unicode_ilike(UserModel.username, search),
+                )
+            )
         users = (
-            db.query(UserModel)
-            .filter(UserModel.is_verified == True)
+            query
             .order_by(UserModel.username.asc())
             .limit(limit)
             .all()
@@ -144,31 +153,35 @@ def search_users(
         if not search:
             return {"users": []}
 
-        escaped = search.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        search_term = f"%{escaped}%"
-
-        users = db.query(UserModel).filter(
-            or_(
-                UserModel.email.ilike(search_term, escape="\\"),
-                UserModel.display_name.ilike(search_term, escape="\\"),
-                UserModel.username.ilike(search_term, escape="\\")
+        users = (
+            db.query(UserModel)
+            .filter(
+                UserModel.is_verified == True,
+                or_(
+                    unicode_ilike(UserModel.email, search),
+                    unicode_ilike(UserModel.display_name, search),
+                    unicode_ilike(UserModel.username, search),
+                ),
             )
-        ).limit(limit).all()
+            .limit(limit)
+            .all()
+        )
 
-    return {
-        "users": [
-            {
-                "id": u.id,
-                "username": u.username,
-                "email": u.email,
-                "display_name": u.display_name,
-                "avatar_url": u.avatar_url,
-                "role": u.role,
-                "is_verified": bool(u.is_verified),
-            }
-            for u in users
-        ]
-    }
+    result_users = []
+    for u in users:
+        row = {
+            "id": u.id,
+            "username": u.username,
+            "email": u.email,
+            "display_name": u.display_name,
+            "avatar_url": u.avatar_url,
+        }
+        if is_admin:
+            row["role"] = normalize_role(u.role)
+            row["is_verified"] = bool(u.is_verified)
+        result_users.append(row)
+
+    return {"users": result_users}
 
 
 @router.patch("/{user_id}/role")
@@ -272,8 +285,8 @@ def get_current_user_profile(
         "email": user.email,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
-        "role": user.role,
-        "is_verified": user.is_verified,
+        "role": normalize_role(user.role),
+        "is_verified": bool(user.is_verified),
         "has_passkey": bool(user.passkey_hash),
         "created_at": user.created_at.isoformat(),
         "updated_at": user.updated_at.isoformat()
@@ -291,37 +304,41 @@ def update_profile(
         if not re.match(r"^https?://", data.avatar_url, re.IGNORECASE):
             raise HTTPException(status_code=400, detail="Invalid avatar_url: only http(s) URLs are allowed")
 
-    user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    with immediate_transaction(db):
+        user = db.query(UserModel).filter(UserModel.id == current_user["id"]).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
 
-    old_avatar = user.avatar_url
+        old_avatar = user.avatar_url
 
-    # Update fields
-    if data.display_name is not None:
-        user.display_name = data.display_name
+        if data.display_name is not None:
+            user.display_name = data.display_name
 
-    if data.avatar_url is not None:
-        user.avatar_url = data.avatar_url
+        if data.avatar_url is not None:
+            user.avatar_url = data.avatar_url
 
-    user.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(user)
+        user.updated_at = datetime.now(timezone.utc)
+        db.flush()
 
-    if data.avatar_url is not None and old_avatar and old_avatar != user.avatar_url:
-        ref_count = db.query(UserModel).filter(UserModel.avatar_url == old_avatar).count()
-        safe_unlink_upload_url(old_avatar, "/uploads/avatars/", UPLOAD_DIR, ref_count=ref_count)
-
-    return {
-        "message": "Profile updated successfully",
-        "user": {
+        new_avatar = user.avatar_url
+        response_user = {
             "id": user.id,
             "username": user.username,
             "email": user.email,
             "display_name": user.display_name,
             "avatar_url": user.avatar_url,
-            "role": user.role
+            "role": normalize_role(user.role),
+            "is_verified": bool(user.is_verified),
+            "has_passkey": bool(user.passkey_hash),
         }
+
+    if data.avatar_url is not None and old_avatar and old_avatar != new_avatar:
+        ref_count = db.query(UserModel).filter(UserModel.avatar_url == old_avatar).count()
+        safe_unlink_upload_url(old_avatar, "/uploads/avatars/", UPLOAD_DIR, ref_count=ref_count)
+
+    return {
+        "message": "Profile updated successfully",
+        "user": response_user,
     }
 
 

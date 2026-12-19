@@ -31,7 +31,8 @@ from .gemini_client import generate_reply, is_configured as gemini_ready, MODEL_
 from .export_service import VoucherExportRequest, export_to_excel, export_to_pdf
 from .database import (
     get_db, SupplierModel, ItemModel, StockTransactionModel, WarehouseModel,
-    CompanyInfoModel, StockInRecordModel, StockOutRecordModel, UserModel, get_datadir
+    CompanyInfoModel, StockInRecordModel, StockOutRecordModel, UserModel, get_datadir,
+    immediate_transaction
 )
 from .inventory_service import (
     create_stock_in_record,
@@ -1986,6 +1987,42 @@ def clear_chat_messages(
 # USER PREFERENCES (Theme settings)
 # -------------------------------------------------
 
+def _get_or_create_user_preferences(db: Session, user_id: str) -> UserPreferencesModel:
+    prefs = db.query(UserPreferencesModel).filter(
+        UserPreferencesModel.user_id == user_id
+    ).first()
+    if prefs:
+        return prefs
+    try:
+        with immediate_transaction(db):
+            prefs = UserPreferencesModel(
+                user_id=user_id,
+                accent_id="blue",
+                light_mode_gradient_id="default",
+                light_mode_pattern_id=None,
+                light_mode_pattern_opacity=0.1,
+                light_mode_pattern_size_px=300,
+                light_mode_pattern_tint=None,
+                dark_mode_gradient_id="default",
+                dark_mode_pattern_id=None,
+                dark_mode_pattern_opacity=0.1,
+                dark_mode_pattern_size_px=300,
+                dark_mode_pattern_tint=None,
+            )
+            db.add(prefs)
+            db.flush()
+    except IntegrityError:
+        db.rollback()
+        prefs = db.query(UserPreferencesModel).filter(
+            UserPreferencesModel.user_id == user_id
+        ).first()
+    if not prefs:
+        prefs = db.query(UserPreferencesModel).filter(
+            UserPreferencesModel.user_id == user_id
+        ).first()
+    return prefs
+
+
 @app.get("/user/preferences", response_model=schemas.UserPreferences)
 def get_user_preferences(
     db: Session = Depends(get_db),
@@ -2016,30 +2053,8 @@ def get_user_preferences(
         "updated_at": "2024-01-01T00:00:00Z"
     }
     """
-    prefs = db.query(UserPreferencesModel).filter(
-        UserPreferencesModel.user_id == current_user["id"]
-    ).first()
-    
-    if not prefs:
-        # Tạo preferences mặc định nếu chưa có
-        prefs = UserPreferencesModel(
-            user_id=current_user["id"],
-            accent_id="blue",
-            light_mode_gradient_id="default",
-            light_mode_pattern_id=None,
-            light_mode_pattern_opacity=0.1,
-            light_mode_pattern_size_px=300,
-            light_mode_pattern_tint=None,
-            dark_mode_gradient_id="default",
-            dark_mode_pattern_id=None,
-            dark_mode_pattern_opacity=0.1,
-            dark_mode_pattern_size_px=300,
-            dark_mode_pattern_tint=None,
-        )
-        db.add(prefs)
-        db.commit()
-        db.refresh(prefs)
-    
+    prefs = _get_or_create_user_preferences(db, current_user["id"])
+
     return schemas.UserPreferences(
         id=prefs.id,
         user_id=prefs.user_id,
@@ -2079,56 +2094,52 @@ def update_user_preferences(
     }
     Notes: Chỉ cần gửi các field cần cập nhật
     """
-    prefs = db.query(UserPreferencesModel).filter(
-        UserPreferencesModel.user_id == current_user["id"]
-    ).first()
-    
-    if not prefs:
-        # Tạo mới nếu chưa có
-        prefs = UserPreferencesModel(user_id=current_user["id"])
-        db.add(prefs)
-    
-    if update_data.accent_id is not None:
-        prefs.accent_id = update_data.accent_id
-    
-    if update_data.light_mode_theme is not None:
-        lt = update_data.light_mode_theme
-        prefs.light_mode_gradient_id = lt.gradient_id
-        prefs.light_mode_pattern_id = lt.pattern_id
-        prefs.light_mode_pattern_opacity = lt.pattern_opacity
-        prefs.light_mode_pattern_size_px = lt.pattern_size_px
-        prefs.light_mode_pattern_tint = lt.pattern_tint
-    
-    if update_data.dark_mode_theme is not None:
-        dt = update_data.dark_mode_theme
-        prefs.dark_mode_gradient_id = dt.gradient_id
-        prefs.dark_mode_pattern_id = dt.pattern_id
-        prefs.dark_mode_pattern_opacity = dt.pattern_opacity
-        prefs.dark_mode_pattern_size_px = dt.pattern_size_px
-        prefs.dark_mode_pattern_tint = dt.pattern_tint
-    
-    prefs.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(prefs)
-    
-    return schemas.UserPreferences(
-        id=prefs.id,
-        user_id=prefs.user_id,
-        accent_id=prefs.accent_id,
-        light_mode_theme=schemas.ChatThemeConfig(
-            gradient_id=prefs.light_mode_gradient_id,
-            pattern_id=prefs.light_mode_pattern_id,
-            pattern_opacity=prefs.light_mode_pattern_opacity,
-            pattern_size_px=prefs.light_mode_pattern_size_px,
-            pattern_tint=prefs.light_mode_pattern_tint,
-        ),
-        dark_mode_theme=schemas.ChatThemeConfig(
-            gradient_id=prefs.dark_mode_gradient_id,
-            pattern_id=prefs.dark_mode_pattern_id,
-            pattern_opacity=prefs.dark_mode_pattern_opacity,
-            pattern_size_px=prefs.dark_mode_pattern_size_px,
-            pattern_tint=prefs.dark_mode_pattern_tint,
-        ),
-        created_at=prefs.created_at,
-        updated_at=prefs.updated_at,
-    )
+    _get_or_create_user_preferences(db, current_user["id"])
+    with immediate_transaction(db):
+        prefs = db.query(UserPreferencesModel).filter(
+            UserPreferencesModel.user_id == current_user["id"]
+        ).first()
+        if update_data.accent_id is not None:
+            prefs.accent_id = update_data.accent_id
+
+        if update_data.light_mode_theme is not None:
+            lt = update_data.light_mode_theme
+            prefs.light_mode_gradient_id = lt.gradient_id
+            prefs.light_mode_pattern_id = lt.pattern_id
+            prefs.light_mode_pattern_opacity = lt.pattern_opacity
+            prefs.light_mode_pattern_size_px = lt.pattern_size_px
+            prefs.light_mode_pattern_tint = lt.pattern_tint
+
+        if update_data.dark_mode_theme is not None:
+            dt = update_data.dark_mode_theme
+            prefs.dark_mode_gradient_id = dt.gradient_id
+            prefs.dark_mode_pattern_id = dt.pattern_id
+            prefs.dark_mode_pattern_opacity = dt.pattern_opacity
+            prefs.dark_mode_pattern_size_px = dt.pattern_size_px
+            prefs.dark_mode_pattern_tint = dt.pattern_tint
+
+        prefs.updated_at = datetime.now(timezone.utc)
+        db.flush()
+        result = schemas.UserPreferences(
+            id=prefs.id,
+            user_id=prefs.user_id,
+            accent_id=prefs.accent_id,
+            light_mode_theme=schemas.ChatThemeConfig(
+                gradient_id=prefs.light_mode_gradient_id,
+                pattern_id=prefs.light_mode_pattern_id,
+                pattern_opacity=prefs.light_mode_pattern_opacity,
+                pattern_size_px=prefs.light_mode_pattern_size_px,
+                pattern_tint=prefs.light_mode_pattern_tint,
+            ),
+            dark_mode_theme=schemas.ChatThemeConfig(
+                gradient_id=prefs.dark_mode_gradient_id,
+                pattern_id=prefs.dark_mode_pattern_id,
+                pattern_opacity=prefs.dark_mode_pattern_opacity,
+                pattern_size_px=prefs.dark_mode_pattern_size_px,
+                pattern_tint=prefs.dark_mode_pattern_tint,
+            ),
+            created_at=prefs.created_at,
+            updated_at=prefs.updated_at,
+        )
+
+    return result

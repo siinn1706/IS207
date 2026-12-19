@@ -27,7 +27,8 @@ from .database import (
     UploadedFileModel,
     DATA_DIR,
     ensure_utc,  # Import timezone utility
-    to_utc_iso   # Import ISO string helper
+    to_utc_iso,  # Import ISO string helper
+    immediate_transaction,
 )
 from .auth_middleware import get_current_user
 from .security import rate_limiter
@@ -352,52 +353,48 @@ def create_or_get_direct_conversation(
     # Resolve other user
     if request.email:
         other_user = db.query(UserModel).filter(UserModel.email == request.email.lower().strip()).first()
-        if not other_user:
-            raise HTTPException(404, "Không tìm thấy người dùng")
     else:
         other_user = db.query(UserModel).filter(UserModel.id == request.other_user_id).first()
-        if not other_user:
-            raise HTTPException(404, "Không tìm thấy người dùng")
-    
+
+    if not other_user or not other_user.is_verified:
+        raise HTTPException(404, "Không tìm thấy người dùng")
+
     if other_user.id == current_user["id"]:
         raise HTTPException(400, "Không thể chat với chính bạn")
-    
-    # Find existing direct conversation
+
     user_ids = sorted([current_user["id"], other_user.id])
-    existing_convs = db.query(RTConversationModel).filter(
-        RTConversationModel.type == "direct"
-    ).options(joinedload(RTConversationModel.members)).all()
-    
-    for conv in existing_convs:
-        member_ids = sorted([m.user_id for m in conv.members])
-        if member_ids == user_ids:
-            return {"conversation_id": conv.id}
-    
-    # Create new
-    conv_id = str(uuid.uuid4())
-    new_conv = RTConversationModel(
-        id=conv_id,
-        type="direct",
-        title=None,
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc)
-    )
-    db.add(new_conv)
-    
-    # Add members: sender is_accepted=True, receiver is_accepted=False (pending)
-    for uid in [current_user["id"], other_user.id]:
-        is_sender = uid == current_user["id"]
-        member = RTConversationMemberModel(
-            conversation_id=conv_id,
-            user_id=uid,
-            role="member",
-            joined_at=datetime.now(timezone.utc),
-            is_accepted=is_sender  # Sender: True, Receiver: False
+    with immediate_transaction(db):
+        existing_convs = db.query(RTConversationModel).filter(
+            RTConversationModel.type == "direct"
+        ).options(joinedload(RTConversationModel.members)).all()
+
+        for conv in existing_convs:
+            member_ids = sorted([m.user_id for m in conv.members])
+            if member_ids == user_ids:
+                return {"conversation_id": conv.id}
+
+        conv_id = str(uuid.uuid4())
+        new_conv = RTConversationModel(
+            id=conv_id,
+            type="direct",
+            title=None,
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc)
         )
-        db.add(member)
-    
-    db.commit()
-    
+        db.add(new_conv)
+
+        for uid in [current_user["id"], other_user.id]:
+            is_sender = uid == current_user["id"]
+            member = RTConversationMemberModel(
+                conversation_id=conv_id,
+                user_id=uid,
+                role="member",
+                joined_at=datetime.now(timezone.utc),
+                is_accepted=is_sender
+            )
+            db.add(member)
+        db.flush()
+
     return {"conversation_id": conv_id}
 
 
@@ -720,7 +717,11 @@ def lookup_user_by_email(
         raise HTTPException(429, "Too many requests")
     
     normalized_email = email.lower().strip()
-    user = db.query(UserModel).filter(UserModel.email == normalized_email).first()
+    user = (
+        db.query(UserModel)
+        .filter(UserModel.email == normalized_email, UserModel.is_verified == True)
+        .first()
+    )
     
     if not user:
         raise HTTPException(404, "User not found")

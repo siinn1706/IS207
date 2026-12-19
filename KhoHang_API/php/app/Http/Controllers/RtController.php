@@ -94,7 +94,7 @@ class RtController
         $other = $d['email']
             ? DB::table('users')->where('email', strtolower(trim($d['email'])))->first()
             : DB::table('users')->find($d['other_user_id']);
-        if (! $other) {
+        if (! $other || ! $other->is_verified) {
             Http::fail(404, 'Không tìm thấy người dùng');
         }
         if ($other->id === $uid) {
@@ -255,7 +255,10 @@ class RtController
             Http::fail(429, 'Too many requests');
         }
         RateLimiter::hit($key, 60);
-        $user = DB::table('users')->where('email', strtolower(trim($q['email'])))->first();
+        $user = DB::table('users')
+            ->where('email', strtolower(trim($q['email'])))
+            ->where('is_verified', true)
+            ->first();
         if (! $user) {
             Http::fail(404, 'User not found');
         }

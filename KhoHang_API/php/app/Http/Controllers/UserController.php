@@ -34,12 +34,21 @@ class UserController
             'limit' => ['int', 'default' => 10, 'ge' => 1, 'le' => 50],
             'all' => ['bool', 'default' => false],
         ]);
+        $isAdmin = Auth::hasRole($cu['role'] ?? null, 'admin');
         if ($q['all']) {
-            if (! Auth::hasRole($cu['role'] ?? null, 'admin')) {
+            if (! $isAdmin) {
                 Http::fail(403, 'Chỉ admin mới được xem toàn bộ danh sách người dùng');
             }
-            $users = DB::table('users')
-                ->where('is_verified', true)
+            $query = DB::table('users')->where('is_verified', true);
+            if ($q['search'] !== null && $q['search'] !== '') {
+                $term = $q['search'];
+                $query->where(function ($w) use ($term) {
+                    Http::whereLike($w, 'email', $term);
+                    Http::orWhereLike($w, 'display_name', $term);
+                    Http::orWhereLike($w, 'username', $term);
+                });
+            }
+            $users = $query
                 ->orderBy('username')
                 ->limit($q['limit'])
                 ->get();
@@ -47,8 +56,9 @@ class UserController
             if (! $q['search']) {
                 return Http::json(['users' => []]);
             }
-            $term = mb_strtolower($q['search']);
+            $term = $q['search'];
             $users = DB::table('users')
+                ->where('is_verified', true)
                 ->where(function ($w) use ($term) {
                     Http::whereLike($w, 'email', $term);
                     Http::orWhereLike($w, 'display_name', $term);
@@ -57,11 +67,21 @@ class UserController
                 ->limit($q['limit'])->get();
         }
 
-        return Http::json(['users' => $users->map(fn ($u) => [
-            'id' => $u->id, 'username' => $u->username, 'email' => $u->email,
-            'display_name' => $u->display_name, 'avatar_url' => $u->avatar_url,
-            'role' => $u->role, 'is_verified' => (bool) $u->is_verified,
-        ])->all()]);
+        return Http::json(['users' => $users->map(static function ($u) use ($isAdmin): array {
+            $row = [
+                'id' => $u->id,
+                'username' => $u->username,
+                'email' => $u->email,
+                'display_name' => $u->display_name,
+                'avatar_url' => $u->avatar_url,
+            ];
+            if ($isAdmin) {
+                $row['role'] = Auth::normalizeRole($u->role ?? null);
+                $row['is_verified'] = (bool) $u->is_verified;
+            }
+
+            return $row;
+        })->all()]);
     }
 
     public function updateRole(Request $r, string $userId)
@@ -171,10 +191,7 @@ class UserController
 
         return Http::json([
             'message' => 'Profile updated successfully',
-            'user' => [
-                'id' => $user->id, 'username' => $user->username, 'email' => $user->email,
-                'display_name' => $user->display_name, 'avatar_url' => $user->avatar_url, 'role' => $user->role,
-            ],
+            'user' => AuthController::profile($user),
         ]);
     }
 
@@ -283,11 +300,8 @@ class UserController
     public function preferences(Request $r)
     {
         $cu = Auth::user($r);
+        DB::table('user_preferences')->insertOrIgnore(self::defaults($cu['id']));
         $p = DB::table('user_preferences')->where('user_id', $cu['id'])->first();
-        if (! $p) {
-            DB::table('user_preferences')->insert(self::defaults($cu['id']));
-            $p = DB::table('user_preferences')->where('user_id', $cu['id'])->first();
-        }
 
         return Http::json(S::preferences($p));
     }
@@ -300,9 +314,7 @@ class UserController
             'light_mode_theme' => ['?model', 'default' => null] + self::THEME,
             'dark_mode_theme' => ['?model', 'default' => null] + self::THEME,
         ]);
-        if (! DB::table('user_preferences')->where('user_id', $cu['id'])->exists()) {
-            DB::table('user_preferences')->insert(self::defaults($cu['id']));
-        }
+        DB::table('user_preferences')->insertOrIgnore(self::defaults($cu['id']));
         $update = [];
         if ($d['accent_id'] !== null) {
             $update['accent_id'] = $d['accent_id'];
