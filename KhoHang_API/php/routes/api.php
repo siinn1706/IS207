@@ -72,6 +72,8 @@ Route::get('/suppliers/{supplierId}/transactions', [C::class, 'supplierTransacti
 // ---- items ----
 Route::get('/items', [C::class, 'items']);
 Route::post('/items', [C::class, 'createItem']);
+Route::post('/items/upload-image', [C::class, 'uploadItemImage']);
+Route::post('/items/{itemId}/image', [C::class, 'uploadItemImage']);
 Route::get('/items/alerts', [C::class, 'alerts']);
 Route::get('/items/top-items', [C::class, 'topItems']);
 Route::get('/items/monthly-trend', [C::class, 'itemsMonthlyTrend']);

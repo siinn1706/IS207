@@ -77,7 +77,7 @@ class CoreController
 
     public function download(string $folder, string $filename)
     {
-        if (! in_array($folder, ['rt_files', 'chat_files', 'chatbot', 'logos', 'avatars'], true)) {
+        if (! in_array($folder, ['rt_files', 'chat_files', 'chatbot', 'logos', 'avatars', 'items'], true)) {
             Http::fail(400, 'Invalid folder');
         }
         $dir = realpath(config('khohang.uploads_dir').'/'.$folder);

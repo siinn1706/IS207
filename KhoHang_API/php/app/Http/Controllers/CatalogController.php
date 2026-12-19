@@ -5,10 +5,12 @@ namespace App\Http\Controllers;
 use App\Services\InventoryService;
 use App\Support\Auth;
 use App\Support\Http;
+use App\Support\Images;
 use App\Support\Legacy;
 use App\Support\Realtime;
 use App\Support\Serializers as S;
 use App\Support\Validate;
+use App\Support\ValidationFailed;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +23,29 @@ class CatalogController
     private static function isUniqueViolation(QueryException $e): bool
     {
         return str_contains(strtolower($e->getMessage()), 'unique constraint failed');
+    }
+
+    private const ITEM_IMAGE_PATTERN = '/^[0-9a-f-]{36}\.webp$/i';
+
+    private static function validateItemImageUrl(?string $raw): ?string
+    {
+        if ($raw === null || trim($raw) === '') {
+            return null;
+        }
+        if (! preg_match('#^/uploads/items/[0-9a-f-]{36}\.webp$#i', $raw)) {
+            Http::fail(400, 'Đường dẫn ảnh sản phẩm không hợp lệ');
+        }
+
+        return $raw;
+    }
+
+    private static function deleteItemImageFile(?string $url): void
+    {
+        if (! $url) {
+            return;
+        }
+        $refs = DB::table('items')->where('image_url', $url)->count();
+        Images::safeUnlinkUpload($url, 'items', self::ITEM_IMAGE_PATTERN, $refs);
     }
 
     private static function parseExpiryDate(?string $raw): ?string
@@ -219,11 +244,14 @@ class CatalogController
             'min_stock' => ['int', 'default' => 10, 'ge' => 0],
             'description' => ['?str', 'default' => ''],
             'expiry_date' => ['?str', 'default' => null],
+            'purchase_price' => ['?float', 'default' => null, 'ge' => 0],
+            'image_url' => ['?str', 'default' => null],
         ]);
         if ($data['supplier_id'] !== null && ! DB::table('suppliers')->where('id', $data['supplier_id'])->exists()) {
             Http::fail(400, 'Không tìm thấy nhà cung cấp');
         }
         $expiryDb = self::parseExpiryDate($data['expiry_date']);
+        $imageUrl = self::validateItemImageUrl($data['image_url']);
         if (DB::table('items')->where('sku', $data['sku'])->exists()) {
             Http::fail(400, 'SKU đã tồn tại');
         }
@@ -240,6 +268,8 @@ class CatalogController
                 'quantity' => 0,
                 'description' => $data['description'] ?? '',
                 'expiry_date' => $expiryDb,
+                'purchase_price' => $data['purchase_price'],
+                'image_url' => $imageUrl,
                 'created_at' => $now,
                 'updated_at' => $now,
             ]);
@@ -267,6 +297,8 @@ class CatalogController
             'min_stock' => ['?int', 'default' => null, 'ge' => 0],
             'description' => ['?str', 'default' => null],
             'expiry_date' => ['?str', 'default' => null],
+            'purchase_price' => ['?float', 'default' => null, 'ge' => 0],
+            'image_url' => ['?str', 'default' => null],
         ]);
         $id = Http::pathInt($itemId, 'item_id');
         $update = array_intersect_key($data, $set);
@@ -282,10 +314,14 @@ class CatalogController
         if (array_key_exists('expiry_date', $update)) {
             $update['expiry_date'] = self::parseExpiryDate($update['expiry_date']);
         }
+        if (array_key_exists('image_url', $update)) {
+            $update['image_url'] = self::validateItemImageUrl($update['image_url']);
+        }
         $item = DB::table('items')->find($id);
         if (! $item) {
             Http::fail(404, 'Không tìm thấy hàng hoá');
         }
+        $oldImageUrl = $item->image_url ?? null;
         if (array_key_exists('sku', $update) && $update['sku'] !== $item->sku
             && DB::table('items')->where('sku', $update['sku'])->exists()) {
             Http::fail(400, 'SKU đã tồn tại');
@@ -299,16 +335,95 @@ class CatalogController
             }
             throw $e;
         }
+        if (array_key_exists('image_url', $update) && $oldImageUrl !== $update['image_url']) {
+            self::deleteItemImageFile($oldImageUrl);
+        }
 
         return Http::json(S::item(DB::table('items')->find($id)));
+    }
+
+    public function uploadItemImage(Request $r, ?string $itemId = null)
+    {
+        Auth::user($r);
+        $item = null;
+        if ($itemId !== null) {
+            $id = Http::pathInt($itemId, 'item_id');
+            $item = DB::table('items')->find($id);
+            if (! $item) {
+                Http::fail(404, 'Không tìm thấy hàng hoá');
+            }
+        }
+        $file = $r->file('file');
+        if (! $file) {
+            throw new ValidationFailed([['type' => 'missing', 'loc' => ['body', 'file'], 'msg' => 'Field required', 'input' => null]]);
+        }
+        if (! $file->isValid()) {
+            $err = $file->getError();
+            if (in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                Http::fail(413, 'Kích thước ảnh vượt quá 10MB');
+            }
+            Http::fail(400, 'File tải lên không hợp lệ');
+        }
+        $size = (int) $file->getSize();
+        if ($size <= 0 || $size > 10 * 1024 * 1024) {
+            Http::fail($size > 10 * 1024 * 1024 ? 413 : 400, 'Kích thước ảnh vượt quá 10MB');
+        }
+        $realPath = $file->getRealPath();
+        if (! is_string($realPath) || ! is_file($realPath)) {
+            Http::fail(400, 'File tải lên không hợp lệ');
+        }
+        $bytes = (string) file_get_contents($realPath);
+        if (strlen($bytes) > 10 * 1024 * 1024) {
+            Http::fail(413, 'Kích thước ảnh vượt quá 10MB');
+        }
+
+        $dir = config('khohang.uploads_dir').'/items';
+        @mkdir($dir, 0775, true);
+        $filename = Legacy::uuid4().'.webp';
+        $target = "$dir/$filename";
+        try {
+            Images::toWebpAvatar($bytes, $target);
+        } catch (\Throwable) {
+            @unlink($target);
+            Http::fail(400, 'File không phải ảnh hợp lệ');
+        }
+
+        $url = "/uploads/items/$filename";
+        if ($item !== null) {
+            $oldUrl = $item->image_url ?? null;
+            try {
+                DB::table('items')->where('id', $item->id)->update([
+                    'image_url' => $url,
+                    'updated_at' => Legacy::now(),
+                ]);
+            } catch (\Throwable $e) {
+                @unlink($target);
+                throw $e;
+            }
+            if ($oldUrl !== $url) {
+                self::deleteItemImageFile($oldUrl);
+            }
+
+            return Http::json([
+                'image_url' => $url,
+                'filename' => $filename,
+                'item' => S::item(DB::table('items')->find($item->id)),
+            ]);
+        }
+
+        return Http::json([
+            'image_url' => $url,
+            'filename' => $filename,
+        ]);
     }
 
     public function deleteItem(Request $r, string $itemId)
     {
         Auth::passkey($r);
         $id = Http::pathInt($itemId, 'item_id');
-        DB::transaction(function () use ($id) {
-            if (! DB::table('items')->where('id', $id)->exists()) {
+        $oldImageUrl = DB::transaction(function () use ($id): ?string {
+            $item = DB::table('items')->find($id);
+            if (! $item) {
                 Http::fail(404, 'Không tìm thấy hàng hoá');
             }
             // FastAPI tried to NULL stock_transactions.item_id (NOT NULL) and crashed with 500,
@@ -317,7 +432,10 @@ class CatalogController
                 Http::fail(409, 'Không thể xóa hàng hoá đã có giao dịch kho');
             }
             DB::table('items')->where('id', $id)->delete();
+
+            return $item->image_url ?? null;
         });
+        self::deleteItemImageFile($oldImageUrl);
 
         return Http::noContent();
     }

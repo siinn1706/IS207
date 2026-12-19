@@ -2,8 +2,10 @@
 from typing import List, Any, Dict, Optional
 import shutil
 from pathlib import Path
+import re
 import uuid
 import io
+import math
 import asyncio
 from datetime import datetime, timezone
 
@@ -95,6 +97,86 @@ CHAT_FILES_DIR = UPLOADS_DIR / "chat_files"
 CHAT_FILES_DIR.mkdir(parents=True, exist_ok=True)
 CHATBOT_AVATAR_DIR = UPLOADS_DIR / "chatbot"
 CHATBOT_AVATAR_DIR.mkdir(parents=True, exist_ok=True)
+ITEM_IMAGES_DIR = UPLOADS_DIR / "items"
+ITEM_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+
+ITEM_IMAGE_URL_RE = re.compile(r"^/uploads/items/[0-9a-f-]{36}\.webp$", re.IGNORECASE)
+MAX_ITEM_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_ITEM_IMAGE_DIM = 8192
+MAX_ITEM_IMAGE_PIXELS = 25_000_000
+
+
+def _validate_item_image_url(raw: Optional[str]) -> Optional[str]:
+    if raw is None or raw.strip() == "":
+        return None
+    if not ITEM_IMAGE_URL_RE.match(raw):
+        raise HTTPException(status_code=400, detail="Đường dẫn ảnh sản phẩm không hợp lệ")
+    return raw
+
+
+def _parse_item_expiry_date(raw: Optional[str]) -> Optional[datetime]:
+    if raw is None or raw.strip() == "":
+        return None
+    val = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(val)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Ngày hết hạn không hợp lệ (định dạng YYYY-MM-DD)")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _safe_unlink_item_image(db: Session, image_url: Optional[str]) -> None:
+    if not image_url or not ITEM_IMAGE_URL_RE.match(image_url):
+        return
+    refs = db.query(ItemModel).filter(ItemModel.image_url == image_url).count()
+    if refs > 0:
+        return
+    filename = image_url.split("/")[-1]
+    base = ITEM_IMAGES_DIR.resolve()
+    target = ITEM_IMAGES_DIR / filename
+    if target.is_symlink():
+        return
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return
+    if resolved.parent == base and resolved.is_file():
+        try:
+            resolved.unlink()
+        except OSError:
+            pass
+
+
+def _convert_item_image_to_webp(contents: bytes, dest: Path) -> None:
+    if len(contents) == 0 or len(contents) > MAX_ITEM_IMAGE_BYTES:
+        raise HTTPException(status_code=413 if len(contents) > MAX_ITEM_IMAGE_BYTES else 400, detail="Kích thước ảnh vượt quá 10MB")
+    try:
+        img = Image.open(io.BytesIO(contents))
+        w, h = img.size
+        if w <= 0 or h <= 0 or w > MAX_ITEM_IMAGE_DIM or h > MAX_ITEM_IMAGE_DIM or (w * h) > MAX_ITEM_IMAGE_PIXELS:
+            raise ValueError("image dimensions exceed safety limits")
+        img.load()
+        if img.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            if img.mode == "P":
+                img = img.convert("RGBA")
+            bg.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        max_dim = 800
+        if img.width > max_dim or img.height > max_dim:
+            ratio = min(max_dim / img.width, max_dim / img.height)
+            new_size = (max(1, round(img.width * ratio)), max(1, round(img.height * ratio)))
+            img = img.resize(new_size, Image.Resampling.LANCZOS)
+        img.save(dest, "WEBP", quality=85, method=6)
+    except HTTPException:
+        raise
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="File không phải ảnh hợp lệ")
 
 print(f"[Startup] DATA_DIR: {DATA_DIR}")
 print(f"[Startup] UPLOADS_DIR: {UPLOADS_DIR}")
@@ -152,7 +234,7 @@ async def download_file(folder: str, filename: str):
     Supports folders: rt_files, chat_files, chatbot, logos, avatars
     """
     # Validate folder to prevent directory traversal
-    allowed_folders = ["rt_files", "chat_files", "chatbot", "logos", "avatars"]
+    allowed_folders = ["rt_files", "chat_files", "chatbot", "logos", "avatars", "items"]
     if folder not in allowed_folders:
         raise HTTPException(status_code=400, detail="Invalid folder")
     
@@ -364,15 +446,75 @@ def create_item(
     db: Session = Depends(get_db),
     current_user: AuthUserModel = Depends(require_auth) 
 ):
+    if not math.isfinite(item.price) or item.price < 0:
+        raise HTTPException(status_code=400, detail="Giá bán không hợp lệ")
+    if item.purchase_price is not None and (not math.isfinite(item.purchase_price) or item.purchase_price < 0):
+        raise HTTPException(status_code=400, detail="Giá nhập không hợp lệ")
+    image_url = _validate_item_image_url(item.image_url)
+    expiry_dt = _parse_item_expiry_date(item.expiry_date)
+    if item.supplier_id is not None and not db.query(SupplierModel).filter(SupplierModel.id == item.supplier_id).first():
+        raise HTTPException(status_code=400, detail="Không tìm thấy nhà cung cấp")
     existing = db.query(ItemModel).filter(ItemModel.sku == item.sku).first()
     if existing:
         raise HTTPException(status_code=400, detail="SKU đã tồn tại")
     
-    db_item = ItemModel(**item_schema_to_dict(item))
+    payload = item_schema_to_dict(item)
+    payload["image_url"] = image_url
+    payload["expiry_date"] = expiry_dt
+    payload["description"] = payload.get("description") or ""
+    db_item = ItemModel(**payload)
     db.add(db_item)
     db.commit()
     db.refresh(db_item)
     return item_model_to_schema(db_item)
+
+
+@app.post("/items/upload-image")
+async def upload_item_image(
+    file: UploadFile = File(...),
+    current_user: AuthUserModel = Depends(require_auth),
+):
+    contents = await file.read(MAX_ITEM_IMAGE_BYTES + 1)
+    filename = f"{uuid.uuid4()}.webp"
+    dest = ITEM_IMAGES_DIR / filename
+    _convert_item_image_to_webp(contents, dest)
+    return {
+        "image_url": f"/uploads/items/{filename}",
+        "filename": filename,
+    }
+
+
+@app.post("/items/{item_id}/image")
+async def upload_item_image_for_item(
+    item_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: AuthUserModel = Depends(require_auth),
+):
+    db_item = db.query(ItemModel).filter(ItemModel.id == item_id).first()
+    if not db_item:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
+    contents = await file.read(MAX_ITEM_IMAGE_BYTES + 1)
+    filename = f"{uuid.uuid4()}.webp"
+    dest = ITEM_IMAGES_DIR / filename
+    _convert_item_image_to_webp(contents, dest)
+    old_url = db_item.image_url
+    new_url = f"/uploads/items/{filename}"
+    try:
+        db_item.image_url = new_url
+        db_item.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(db_item)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    if old_url != new_url:
+        _safe_unlink_item_image(db, old_url)
+    return {
+        "image_url": new_url,
+        "filename": filename,
+        "item": item_model_to_schema(db_item),
+    }
 
 
 @app.put("/items/{item_id}", response_model=schemas.Item)
@@ -387,17 +529,35 @@ def update_item(
         raise HTTPException(status_code=404, detail="Không tìm thấy hàng hoá")
     
     update_data = item.model_dump(exclude_unset=True)
+    for col in ("name", "sku", "unit", "price", "category"):
+        if col in update_data and update_data[col] is None:
+            raise HTTPException(status_code=400, detail=f"Trường '{col}' không được để trống")
+    if "price" in update_data and (not math.isfinite(update_data["price"]) or update_data["price"] < 0):
+        raise HTTPException(status_code=400, detail="Giá bán không hợp lệ")
+    if "purchase_price" in update_data and update_data["purchase_price"] is not None:
+        if not math.isfinite(update_data["purchase_price"]) or update_data["purchase_price"] < 0:
+            raise HTTPException(status_code=400, detail="Giá nhập không hợp lệ")
+    if "supplier_id" in update_data and update_data["supplier_id"] is not None:
+        if not db.query(SupplierModel).filter(SupplierModel.id == update_data["supplier_id"]).first():
+            raise HTTPException(status_code=400, detail="Không tìm thấy nhà cung cấp")
+    if "image_url" in update_data:
+        update_data["image_url"] = _validate_item_image_url(update_data["image_url"])
+    if "expiry_date" in update_data:
+        update_data["expiry_date"] = _parse_item_expiry_date(update_data["expiry_date"])
     if 'sku' in update_data and update_data['sku'] != db_item.sku:
         existing = db.query(ItemModel).filter(ItemModel.sku == update_data['sku']).first()
         if existing:
             raise HTTPException(status_code=400, detail="SKU đã tồn tại")
     
+    old_image_url = db_item.image_url
     for key, value in update_data.items():
         setattr(db_item, key, value)
     
     db_item.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(db_item)
+    if "image_url" in update_data and old_image_url != db_item.image_url:
+        _safe_unlink_item_image(db, old_image_url)
     return item_model_to_schema(db_item)
 
 

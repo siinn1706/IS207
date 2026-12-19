@@ -49,6 +49,8 @@ class Serializers
             'quantity' => (int) ($m->quantity ?? 0),
             'description' => (string) ($m->description ?? ''),
             'expiry_date' => self::dateOnly($m->expiry_date ?? null),
+            'purchase_price' => isset($m->purchase_price) ? (float) $m->purchase_price : null,
+            'image_url' => ! empty($m->image_url) ? (string) $m->image_url : null,
         ];
     }
 

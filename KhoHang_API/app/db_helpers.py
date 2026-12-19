@@ -43,6 +43,14 @@ def supplier_schema_to_dict(schema: schemas.SupplierCreate) -> dict:
 
 def item_model_to_schema(model: ItemModel) -> schemas.Item:
     """Convert ItemModel to Item schema"""
+    expiry_val = getattr(model, "expiry_date", None)
+    if isinstance(expiry_val, datetime):
+        expiry_str = expiry_val.strftime("%Y-%m-%d")
+    elif isinstance(expiry_val, str) and expiry_val:
+        expiry_str = expiry_val[:10]
+    else:
+        expiry_str = None
+    purchase_price = getattr(model, "purchase_price", None)
     return schemas.Item(
         id=model.id,
         name=model.name,
@@ -52,7 +60,11 @@ def item_model_to_schema(model: ItemModel) -> schemas.Item:
         category=model.category,
         supplier_id=model.supplier_id,
         min_stock=model.min_stock or 10,
-        quantity=getattr(model, 'quantity', 0),  # Current stock
+        quantity=getattr(model, 'quantity', 0) or 0,  # Current stock
+        description=getattr(model, "description", None) or "",
+        expiry_date=expiry_str,
+        purchase_price=float(purchase_price) if purchase_price is not None else None,
+        image_url=getattr(model, "image_url", None) or None,
     )
 
 
