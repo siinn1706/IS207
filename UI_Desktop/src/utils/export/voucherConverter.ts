@@ -67,6 +67,29 @@ function generateVoucherNo(recordId: string, type: 'PN' | 'PX'): string {
   return recordId.trim() || `${type}-000001`;
 }
 
+const INTERNAL_AUDIT_LINE_RE = /^\s*\[(SECURITY|SECURITY ALERT|AUDIT|CANCELLED)\b.*$/gm;
+
+function buildExportAttachments(
+  prefix: string,
+  rawNote?: string | null,
+  fallback?: string,
+  maxLen: number = 255
+): string | undefined {
+  const cleanNote = (rawNote || '')
+    .replace(INTERNAL_AUDIT_LINE_RE, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const composed = cleanNote ? `${prefix}${cleanNote}` : (fallback || '').trim();
+  if (!composed) {
+    return undefined;
+  }
+  if (composed.length > maxLen) {
+    return `${composed.slice(0, maxLen - 1)}…`;
+  }
+  return composed;
+}
+
 /**
  * Convert StockInRecord to VoucherExportData
  */
@@ -100,7 +123,7 @@ export function stockInToVoucherData(
     partner_name: record.supplier,
     warehouse_code: warehouseCode,
     warehouse_location: warehouseLocation,
-    attachments: record.note ? `Ghi chú: ${record.note}` : undefined,
+    attachments: buildExportAttachments('Ghi chú: ', record.note),
     tax_rate: taxRate ?? record.tax_rate ?? 0,
     items,
     ...additionalInfo,
@@ -140,7 +163,7 @@ export function stockOutToVoucherData(
     partner_name: record.recipient,
     warehouse_code: warehouseCode,
     warehouse_location: warehouseLocation,
-    attachments: record.note ? `Mục đích: ${record.purpose}. ${record.note}` : record.purpose,
+    attachments: buildExportAttachments(`Mục đích: ${record.purpose}. `, record.note, record.purpose),
     tax_rate: taxRate ?? record.tax_rate ?? 0,
     items,
     ...additionalInfo,
